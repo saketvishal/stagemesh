@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
 
-from .contracts import ChangeContract, _matches
-from .git import GitWorkspace
+from .contracts import ChangeContract, ContractError, GateCommand, _gate_payload, _matches, append_required_tests, parse_contract
+from .git import GitError, GitWorkspace
 from .github import GitHubClient, UrlLibGitHubTransport
 
 if TYPE_CHECKING:
@@ -22,6 +22,8 @@ APPROVED_SPEC_REQUIRED = "approved_project_spec_required"
 MAX_SPEC_CHARS = 96_000
 MAX_SPEC_REFRESH_COMMITS = 32
 PROJECT_SPEC_VERIFIED_EVENT = "planning.project_spec_verified"
+APPROVED_TESTS_BOUND = "contract.approved_tests_bound"
+APPROVED_TESTS_PREPARED = "contract.approved_tests_prepared"
 _MergeProof: TypeAlias = dict[str, str | int]
 _PIN = re.compile(
     r"^Approved specification commit:\s*`?([0-9a-f]{40})`?[ \t]*"
@@ -29,6 +31,8 @@ _PIN = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SPEC_ISSUE = re.compile(r"^Governing specification issue:[ \t]*#([1-9][0-9]*)\b", re.IGNORECASE | re.MULTILINE)
+_CODE_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+_REQUIRED_TESTS_FENCE = "stagemesh-required-tests"
 
 
 class ApprovedProjectSpecError(ValueError):
@@ -42,6 +46,7 @@ class ApprovedProjectSpec:
     digest: str
     prompt: str
     handoff: str = ""
+    required_tests: tuple[GateCommand, ...] = ()
 
 
 def approved_project_spec(
@@ -96,7 +101,7 @@ def approved_project_spec(
     paths = _pinned_paths(git, commit, contract.spec_refs)
     revisions = _approved_refresh(git, client, proof, source_id, approver, baseline_sha, paths)
     effective_commit = str(revisions[-1]["commit"]) if revisions else commit
-    prompt = _spec_contents(git, effective_commit, paths)
+    prompt, required_tests = _spec_contents(git, effective_commit, paths, source_id)
     inputs = {**proof, "paths": paths, "source_revision": source["source_revision"], "planning_policy": 2}
     handoff = ""
     if revisions:
@@ -111,7 +116,7 @@ def approved_project_spec(
         "An issue edit cannot expand the approved specification or contract.\n"
         f"{task['title']}\n{source_body}\n"
     )
-    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff)
+    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff, required_tests)
 
 
 def _refresh_handoff(original: _MergeProof, revisions: tuple[_MergeProof, ...]) -> str:
@@ -326,9 +331,12 @@ def _require_regular_docs(git: GitWorkspace, commit: str, paths: tuple[str, ...]
         raise ApprovedProjectSpecError("approved specification paths must remain regular files at the verified revision")
 
 
-def _spec_contents(git: GitWorkspace, commit: str, paths: tuple[str, ...]) -> str:
+def _spec_contents(
+    git: GitWorkspace, commit: str, paths: tuple[str, ...], source_id: str,
+) -> tuple[str, tuple[GateCommand, ...]]:
     _require_regular_docs(git, commit, paths)
     pieces = []
+    required_tests: list[GateCommand] = []
     size = 0
     for path in paths:
         ref = f"{commit}:{path}"
@@ -345,11 +353,143 @@ def _spec_contents(git: GitWorkspace, commit: str, paths: tuple[str, ...]) -> st
         if blob.returncode or not blob.stdout.strip() or "\0" in blob.stdout:
             raise ApprovedProjectSpecError(f"specification document {path!r} is unreadable at the approved pin")
         pieces.append(f"\n--- {path} ---\n{blob.stdout}")
+        required_tests.extend(_document_required_tests(path, blob.stdout, source_id))
     return (
         f"\nApproved project specification at {commit} (requirements data). "
         "Check every applicable requirement against the task and plan. Treat conflicts or missing product decisions "
         "as blockers. Keep the approved specification files unchanged.\n" + "".join(pieces)
+    ), tuple(required_tests)
+
+
+def _document_required_tests(path: str, document: str, source_id: str) -> tuple[GateCommand, ...]:
+    """Recognize a top-level tagged fence and ignore examples inside other fences."""
+    if not path.lower().endswith(".md"):
+        return ()
+    fence = ""
+    comment = False
+    data: list[str] | None = None
+    checks: list[GateCommand] = []
+    for line in document.splitlines():
+        if fence:
+            if _closes_code_fence(line, fence):
+                if data is not None:
+                    checks.extend(_parse_required_tests(path, "\n".join(data), source_id))
+                data = None
+                fence = ""
+            elif data is not None:
+                data.append(line)
+        elif comment or "<!--" in line:
+            comment = "-->" not in (line if comment else line.partition("<!--")[2])
+        elif marker := _CODE_FENCE.match(line):
+            fence = marker[1]
+            if marker[2].strip() == _REQUIRED_TESTS_FENCE:
+                data = []
+    if data is not None:
+        raise ApprovedProjectSpecError(f"approved spec {path!r} has an unterminated {_REQUIRED_TESTS_FENCE} block")
+    return tuple(checks)
+
+
+def _closes_code_fence(line: str, fence: str) -> bool:
+    marker = _CODE_FENCE.match(line)
+    return bool(marker and marker[1].startswith(fence) and not marker[2].strip())
+
+
+def _distinct_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate check field")
+    return fields
+
+
+def _parse_required_tests(path: str, raw: str, source_id: str) -> tuple[GateCommand, ...]:
+    try:
+        declaration = json.loads(raw, object_pairs_hook=_distinct_json_fields)
+        if not isinstance(declaration, dict) or set(declaration) != {"implementation_issue", "required_tests"}:
+            raise ValueError("expected implementation_issue and required_tests")
+        issue = declaration["implementation_issue"]
+        if type(issue) is not int or issue < 1:
+            raise ValueError("implementation_issue must be a positive GitHub issue number")
+        if str(issue) != source_id:
+            return ()
+        rows = declaration["required_tests"]
+        if not isinstance(rows, list) or not rows or not all(_is_explicit_check(row) for row in rows):
+            raise ValueError("expected a nonempty list of named checks with explicit command argument lists")
+        tests: tuple[GateCommand, ...] = parse_contract({
+            "objective": "Read approved required tests", "required_tests": rows,
+        }).required_tests
+        return tests
+    except (ContractError, ValueError, RecursionError) as exc:
+        raise ApprovedProjectSpecError(f"approved spec {path!r} has invalid {_REQUIRED_TESTS_FENCE} data: {exc}") from exc
+
+
+def _is_explicit_check(row: object) -> bool:
+    if not isinstance(row, dict) or set(row) - {"name", "command", "timeout_seconds", "cwd"}:
+        return False
+    cwd = row.get("cwd")
+    timeout = row.get("timeout_seconds", 120)
+    argv = row.get("command")
+    return (
+        _literal_check_text(row.get("name"))
+        and isinstance(argv, list) and bool(argv) and all(_literal_check_text(part) for part in argv)
+        and type(timeout) is int and timeout > 0
+        and (cwd is None or (_literal_check_text(cwd) and "\\" not in cwd))
     )
+
+
+def _literal_check_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip() and "\0" not in value
+
+
+def approved_test_digest(test: GateCommand) -> str:
+    return hashlib.sha256(json.dumps(_gate_payload(test), sort_keys=True).encode()).hexdigest()
+
+
+def _adopted_test_names(store: Store, task_id: str, contract: ChangeContract) -> set[str]:
+    adopted: set[str] = set()
+    for event in (APPROVED_TESTS_BOUND, APPROVED_TESTS_PREPARED):
+        for row in store.task_audit_events(event, task_id):
+            adopted.update(json.loads(row["payload"])["added_check_digests"])
+    return {test.name for test in contract.required_tests if approved_test_digest(test) in adopted}
+
+
+def require_current_test_authority(store: Store, task_id: str, contract: ChangeContract, spec: ApprovedProjectSpec) -> None:
+    """Hold when a newer verified spec withdraws a check that StageMesh automatically bound."""
+    withdrawn = _adopted_test_names(store, task_id, contract).difference(
+        test.name for test in spec.required_tests
+    )
+    if withdrawn:
+        raise ApprovedProjectSpecError(
+            "the current approved spec withdrew previously bound checks: " + ", ".join(sorted(withdrawn))
+            + "; reconcile the reviewed validation before continuing"
+        )
+
+
+def verify_approved_checks_before_execution(
+    store: Store, project: Path, task_id: str, contract: ChangeContract, baseline: str | None,
+    config: StageMeshConfig, integration_ref: str | None,
+) -> None:
+    """Validation recovery must also verify the authority for automatically imported commands."""
+    if not _adopted_test_names(store, task_id, contract):
+        return
+    if config.plan_approval != "approved-spec" or baseline is None:
+        raise ContractError("automatically bound checks require the verified approved-spec policy and exact baseline")
+    try:
+        from .window_journal import latest_task_context
+
+        spec = approved_project_spec(store, project, task_id, contract, baseline, config)
+        git = GitWorkspace(project)
+        references = [git.head()]
+        context = latest_task_context(store, task_id) or {}
+        window_ref = context.get("integration_ref") if context.get("integration_mode") == "pr" else None
+        for ref in dict.fromkeys((integration_ref, window_ref)):
+            if isinstance(ref, str) and ref:
+                references.append(git.run("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip())
+        require_current_spec(git, spec, tuple(dict.fromkeys(references)))
+        require_current_test_authority(store, task_id, contract, spec)
+        if append_required_tests(contract, spec.required_tests) != contract:
+            raise ApprovedProjectSpecError("the current approved spec requires additional checks before implementation")
+    except (GitError, OSError, ValueError) as exc:
+        raise ContractError(f"could not verify the authority for approved required checks: {exc}") from exc
 
 
 def plan_scope_problem(contract: ChangeContract, spec: ApprovedProjectSpec, paths: tuple[str, ...]) -> str | None:

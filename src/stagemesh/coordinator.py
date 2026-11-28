@@ -180,10 +180,10 @@ class Coordinator:
         self.store = store
         self.project = Path(project)
         self.executor = executor or FakeExecutor()
-        self.validator = validator or Validator()
         self.require_independent_review = require_independent_review
         self.reviewer = reviewer or Reviewer(require_independent=require_independent_review)
         self.integrator = integrator or Integrator(require_independent_review=require_independent_review)
+        self.validator = validator or Validator(integration_ref=getattr(self.integrator, "integration_ref", None))
         self.remediation_policy = remediation_policy or RemediationPolicy()
         self.target = target
         self.required_label: str | None = None  # the run's --label selector, enforced again at actual stage admission

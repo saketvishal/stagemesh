@@ -585,6 +585,8 @@ def source_contract_replacement(
         if contract.source_revision is None:
             return None  # legacy approvals remain bound to the verified ledger contract
         raise
+    if on_disk is not None:
+        on_disk = _retain_required_tests(on_disk, contract)
     if contract.source_revision is None:
         # Older contracts had no source pin. Only adopt a known generated file
         # matching the frozen binding, and preserve approvals for unchanged objectives.
@@ -604,16 +606,31 @@ def source_contract_replacement(
         raise AutoPlanError("source_input_changed", "the task source changed; this project does not enable governed replanning", fix)
 
     current = profile_payload(store, project, task_id)
-    payload = current[0] if current is not None else build_contract(store, project, task_id, detect_gates(project))
-    validate_generated(payload)
-    replacement = parse_contract(payload)
+    if current is not None:
+        payload = current[0]
+    else:
+        gates = detect_gates(project)
+        if not gates and load_config(project).plan_approval == "approved-spec":
+            gates = json.loads(canonical_contract_json(contract))["required_tests"]
+        payload = build_contract(store, project, task_id, gates)
+    replacement = _retain_required_tests(parse_contract(payload), contract)
     if on_disk is not None and on_disk not in (contract, replacement):
         raise AutoPlanError("source_input_changed", "the contract file has separate edits awaiting approval", fix)
     if replace(replacement, objective=contract.objective, source_revision=contract.source_revision) != contract:
         raise AutoPlanError("source_input_changed", "the task source changed the contract scope or validation policy", fix)
     if replacement.objective.endswith(" [truncated]"):
         raise AutoPlanError("source_input_changed", "the changed task requirements exceed the generated contract limit", fix)
+    payload["required_tests"] = json.loads(canonical_contract_json(replacement))["required_tests"]
+    validate_generated(payload)
     return payload
+
+
+def _retain_required_tests(generated: ChangeContract, frozen: ChangeContract) -> ChangeContract:
+    """Preserve reviewed appended checks when the generated validation prefix is unchanged."""
+    detected = generated.required_tests
+    if detected == frozen.required_tests[:len(detected)]:
+        return replace(generated, required_tests=frozen.required_tests)
+    return generated
 
 
 def refresh_source_contract(store: Store, project: Path, task_id: str) -> bool:
@@ -791,7 +808,11 @@ def plannable(store: Store, project: Path, task_id: str) -> str | None:
             return None
         gates = detect_gates(project)
         if not gates:
-            return "no validation gate can be generated"
+            payload = _contract_from_approved_tests(store, project, task_id)
+            if payload is None:
+                return "no validation gate can be generated"
+            validate_generated(payload)
+            return contract_admission_problem(parse_contract(payload))
         return contract_admission_problem(parse_contract(build_contract(store, project, task_id, gates)))
     except AutoPlanError as exc:
         return exc.message
@@ -808,13 +829,15 @@ def proposed_contract(
         gates = payload["required_tests"]
     else:
         gates = (gate_detector or detect_gates)(project)
-        if not gates:
+        payload = build_contract(store, project, task_id, gates) if gates else (
+            _contract_from_approved_tests(store, project, task_id) if gate_detector is None else None
+        )
+        if payload is None:
             raise AutoPlanError(
                 "no_validation_gates",
                 "no validation gate could be detected (looked for npm test, pytest, cargo test, go test at the project root)",
                 f"write {path} by hand with explicit required_tests, add a root-level test configuration, or add .stagemesh/profile.json",
             )
-        payload = build_contract(store, project, task_id, gates)
     size = validate_generated(payload)
     problem = contract_admission_problem(parse_contract(payload))
     if problem:
@@ -822,15 +845,55 @@ def proposed_contract(
     return payload, profile_info, size
 
 
+def _contract_from_approved_tests(store: Store, project: Path, task_id: str) -> dict[str, Any] | None:
+    """Bootstrap a generated exact-scope contract when the verified spec supplies the first check."""
+    from .approved_project_spec import approved_project_spec
+    from .contracts import append_required_tests
+
+    config = load_config(project)
+    if config.plan_approval != "approved-spec":
+        return None
+    if has_implementation_work(store, project, task_id):
+        raise AutoPlanError("approved_tests_implementation_exists", "spec-only contract generation found existing implementation work",
+                            "review the preserved work and bind an approved contract")
+    task = store.get_task(task_id)
+    scope = _github_scope(store, task) if task is not None and task["source"] == "github" else None
+    if not scope or any(any(char in path for char in "*?[") for path in scope):
+        raise AutoPlanError("approved_scope_required", "spec-only validation requires exact source file scope",
+                            "record the approved literal file scope in the implementation issue")
+    payload = build_contract(store, project, task_id, [])
+    try:
+        contract = parse_contract(payload)
+        baseline = store.task_baseline(task_id) or GitWorkspace(project).head()
+        spec = approved_project_spec(store, project, task_id, contract, baseline, config)
+        if not spec.required_tests:
+            return None
+        amended = append_required_tests(contract, spec.required_tests)
+    except (GitError, OSError, ValueError) as exc:
+        raise AutoPlanError("approved_tests_unavailable", str(exc), "verify the governing specification and its required checks") from exc
+    payload["required_tests"] = json.loads(canonical_contract_json(amended))["required_tests"]
+    payload["approved_tests_spec_commit"] = spec.commit
+    return payload
+
+
 def create_contract(store: Store, project: Path, task_id: str, *, gate_detector=None) -> AutoPlanResult:
     path = project / ".stagemesh" / "contracts" / f"{task_id}.json"
     if path.exists():
         raise AutoPlanError("contract_exists", f"refusing to overwrite existing contract {path}", "reuse the existing contract")
     payload, profile_info, size = proposed_contract(store, project, task_id, gate_detector=gate_detector)
+    names = tuple(str(g["name"]) for g in payload["required_tests"])
+    if "approved_tests_spec_commit" in payload:
+        from .approved_project_spec import APPROVED_TESTS_PREPARED, approved_test_digest
+
+        # Record provenance before the executable generated file can survive a stopped process.
+        record_audit(store, APPROVED_TESTS_PREPARED, {
+            "task_id": task_id,
+            "spec_commit": payload["approved_tests_spec_commit"],
+            "added_check_digests": [approved_test_digest(test) for test in parse_contract(payload).required_tests],
+        })
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(temp, path)
-    names = tuple(str(g["name"]) for g in payload["required_tests"])
     record_audit(store, "contract.auto_generated", {"task_id": task_id, "path": str(path), "gates": list(names), "canonical_chars": size})
     return AutoPlanResult(path, names, size, profile_info)

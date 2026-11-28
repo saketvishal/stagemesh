@@ -33,6 +33,7 @@ from .contracts import (
     ChangeContract,
     ContractError,
     _invariant_gate,
+    append_required_tests,
     bound_contract_from_record,
     canonical_contract_json,
     changed_files,
@@ -184,7 +185,7 @@ def resume_task(
     return {"unblocked": unblocked, "stage": store.get_task(task_id)["stage"]}
 
 
-def _revalidate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
+def _revalidate(store: Store, project: Path, task_id: str, *, integration_ref: str | None = None) -> dict[str, Any]:
     candidate = store.latest_candidate(task_id)
     if candidate is None:
         return {"ran": False, "reason": "task has no candidate"}
@@ -192,7 +193,7 @@ def _revalidate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
     stage = store.get_task(task_id)["stage"]
     if stage != Stage.VALIDATE:
         return {"ran": False, "reason": f"task is at {stage}, not VALIDATE", "candidate_sha": sha}
-    status = Validator().validate(store, task_id, sha, project)
+    status = Validator(integration_ref=integration_ref).validate(store, task_id, sha, project)
     result: dict[str, Any] = {"ran": True, "candidate_sha": sha, "status": str(status), "advanced": False}
     if status is EvidenceStatus.PASSED:
         bound = contract_for_candidate(store, task_id, sha, project)
@@ -288,20 +289,7 @@ def _append_test_contract(store: Store, project: Path, task_id: str, contract: C
     if not isinstance(document, list) or not document:
         raise ContractError("required test data must be a nonempty JSON list of check definitions")
     extra = parse_contract({"objective": "Append required tests", "required_tests": document}).required_tests
-    if any(not check.command for check in extra):
-        raise ContractError("each added required test must have a nonempty command")
-    by_name = {gate.name.casefold(): gate for gate in contract.gates}
-    appended = []
-    for gate in extra:
-        name = gate.name.casefold()
-        prior = by_name.get(name)
-        if prior is not None:
-            if prior != gate:
-                raise ContractError(f"required test {gate.name!r} is already bound to a different check")
-            continue
-        by_name[name] = gate
-        appended.append(gate)
-    return replace(contract, required_tests=contract.required_tests + tuple(appended))
+    return append_required_tests(contract, extra)
 
 
 def _rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool, reason: str | None,
@@ -922,6 +910,7 @@ def auto_revalidate_blocked_validation_gates(
     task_id: str | None = None,
     limit: int = 1,
     required_label: str | None = None,
+    integration_ref: str | None = None,
 ) -> list[dict[str, Any]]:
     """Re-run a validation candidate once after an environment/gate setup failure.
 
@@ -990,7 +979,7 @@ def auto_revalidate_blocked_validation_gates(
                     "reason": "missing gate executable is an environment failure, not a code defect",
                 },
             )
-        report = _revalidate(store, project, current_id)
+        report = _revalidate(store, project, current_id, integration_ref=integration_ref)
         closed_findings: list[str] = []
         cleared_remediations = 0
         if report.get("status") == str(EvidenceStatus.PASSED):

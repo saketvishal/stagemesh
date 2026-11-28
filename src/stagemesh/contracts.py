@@ -1358,6 +1358,28 @@ def _optional_bool(value: Any, field: str, *, default: bool) -> bool:
     return value
 
 
+def append_required_tests(contract: ChangeContract, extra: tuple[GateCommand, ...]) -> ChangeContract:
+    """Add exact check definitions while retaining every check already required."""
+    from dataclasses import replace
+
+    if not extra:
+        return contract
+    by_name = {gate.name.casefold(): gate for gate in contract.gates}
+    appended = []
+    for gate in extra:
+        if not gate.command:
+            raise ContractError("each added required test must have a nonempty command")
+        name = gate.name.casefold()
+        prior = by_name.get(name)
+        if prior is not None:
+            if prior != gate:
+                raise ContractError(f"required test {gate.name!r} is already bound to a different check")
+            continue
+        by_name[name] = gate
+        appended.append(gate)
+    return replace(contract, required_tests=contract.required_tests + tuple(appended)) if appended else contract
+
+
 def _commands(value: Any, field: str) -> tuple[GateCommand, ...]:
     if value is None:
         return ()

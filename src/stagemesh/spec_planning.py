@@ -2114,8 +2114,9 @@ def _approved_spec_boundary(
         approved_project_spec,
         plan_scope_problem,
         require_current_spec,
+        require_current_test_authority,
     )
-    from .contracts import bound_contract_from_record
+    from .contracts import append_required_tests, bound_contract_from_record
     from .git import GitError, GitWorkspace
     from .planning_execution import (
         CHALLENGER_RECEIPT,
@@ -2139,6 +2140,12 @@ def _approved_spec_boundary(
         contract = bound_contract_from_record(dict(bound)).contract
         project_spec = approved_project_spec(store, project, task_id, contract, baseline_sha, config)
         require_current_spec(GitWorkspace(project), project_spec, current_spec_baselines)
+        require_current_test_authority(store, task_id, contract, project_spec)
+        if append_required_tests(contract, project_spec.required_tests) != contract:
+            return _approval_block(
+                APPROVED_SPEC_REQUIRED, "the verified specification's required tests are missing from the frozen contract",
+                "refresh_approved_spec_tests",
+            )
     except (GitError, OSError, ValueError) as exc:
         return _approval_block(APPROVED_SPEC_REQUIRED, str(exc), "verify_approved_spec")
     problem = plan_scope_problem(contract, project_spec, gate.approved_scope)

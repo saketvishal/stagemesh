@@ -1684,6 +1684,10 @@ def _repair_command(args: argparse.Namespace, action) -> int:  # type: ignore[no
     store = Store(db_path(project))
     store.migrate()
     try:
+        if getattr(args, "validate", False):
+            config = load_config(project)
+            if config.plan_approval == "approved-spec":
+                _sync_all_sources(store, project, config, args.task, preserve_existing_dependencies=True)
         report = action(store, project)
     except RecoveryRefusal as exc:
         print(json.dumps(exc.to_dict(), indent=2, sort_keys=True) if args.json else f"refused ({exc.code}): {exc}", file=None if args.json else sys.stderr)
@@ -3714,6 +3718,7 @@ def command_run_ready(args: argparse.Namespace) -> int:
                 no_auto_retry=held_for_retry,
                 planning_runtime_config=config if getattr(args, "providers", None) else None,
                 planning_live_acceptance=getattr(args, "live_acceptance", None),
+                integration_ref=getattr(args, "integration_ref", None),
             )
             if blocked_tasks and summary.stop_reason == "REFUSED:no_eligible_task":
                 retryable = [item for item in blocked_tasks if can_auto_retry(store, str(item.task_id))]
@@ -3958,6 +3963,7 @@ def command_run_parallel(args: argparse.Namespace, *, queue: bool = False) -> in
         emit=emit,
         wait_for_providers=queue and not getattr(args, "no_wait_for_providers", False),
         sweep_worktrees=not queue or getattr(args, "sweep_worktrees", False),
+        integration_ref=getattr(args, "integration_ref", None),
         **(
             {"focus": getattr(args, "focus", None), "sprint": getattr(args, "sprint", None)}
             if queue
@@ -4294,6 +4300,10 @@ def command_adopt_candidate(args: argparse.Namespace) -> int:
     store = Store(db_path(project))
     store.migrate()
     try:
+        if args.validate:
+            config = load_config(project)
+            if config.plan_approval == "approved-spec":
+                _sync_all_sources(store, project, config, args.task, preserve_existing_dependencies=True)
         report = adopt_candidate(store, project, args.task, args.sha, args.producer, validate=args.validate)
     except (OperatorActionError, StoreValidationError) as exc:
         print(f"adopt-candidate rejected: {exc}", file=sys.stderr)

@@ -210,6 +210,12 @@ elif mode == "human":
         "findings": [{"kind": "scope-risk", "summary": "Authorization was not visible"}],
         "required_decisions": ["Confirm whether this task is authorized"],
     }))
+elif mode == "human-retention":
+    print(json.dumps({
+        "verdict": "needs-human-decision",
+        "findings": [{"kind": "scope-risk", "summary": "The retention period is unspecified"}],
+        "required_decisions": ["Choose the retention period"],
+    }))
 elif mode == "contract-aware":
     covered = "REQUIRED_CONTRACT_BEHAVIOR" in prompt
     print(json.dumps({
@@ -1470,7 +1476,9 @@ class _SpecSource(ConfiguredGitHubTaskSource):
         return self.tasks
 
 
-def _project_spec_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merger: str = "owner"):
+def _project_spec_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merger: str = "owner", extra_spec: str = "",
+):
     script = _script(tmp_path)
     settings = _governed_config(script)
     settings["github"] = {"owner": "test", "repo": "project"}
@@ -1493,7 +1501,9 @@ def _project_spec_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merge
     project = _project(tmp_path, [], config=settings)
     git = GitWorkspace(project)
     git.run("branch", "-M", "main")
-    (project / "SPEC.md").write_text("# Owner-approved project requirements\nUpdate README.md.\n", encoding="utf-8")
+    (project / "SPEC.md").write_text(
+        "# Owner-approved project requirements\nUpdate README.md.\n" + extra_spec, encoding="utf-8",
+    )
     git.run("add", "SPEC.md")
     git.run("commit", "-m", "Publish approved specification")
     commit = git.head()
@@ -1531,13 +1541,20 @@ def _project_spec_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merge
     return project, source
 
 
-def _refresh_project_spec(project: Path, monkeypatch: pytest.MonkeyPatch, *, bulk: bool = False):
+def _refresh_project_spec(
+    project: Path, monkeypatch: pytest.MonkeyPatch, *, bulk: bool = False, extra_spec: str = "",
+):
     git = GitWorkspace(project)
     git.run("switch", "-c", "spec-refresh")
-    (project / "SPEC.md").write_text("# Owner-approved project requirements\nRefresh the README text.\n", encoding="utf-8")
+    (project / "SPEC.md").write_text(
+        "# Owner-approved project requirements\nRefresh the README text.\n" + extra_spec, encoding="utf-8",
+    )
     if bulk:
         for index in range(33):
-            (project / f"other-{index}.md").write_text("OUTSIDE APPROVED TASK DOCS", encoding="utf-8")
+            (project / f"other-{index}.md").write_text(
+                "OUTSIDE APPROVED TASK DOCS\n~~~stagemesh-required-tests\ninvalid\n~~~\n",
+                encoding="utf-8",
+            )
     git.run("add", "SPEC.md", *(f"other-{index}.md" for index in range(33) if bulk))
     git.run("commit", "-m", "Revise spec")
     git.run("switch", "main")
@@ -1579,8 +1596,20 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
     git = GitWorkspace(project)
     pin = git.head()
     original_source = source.tasks[0].body
+    focused = {"name": "focused readme", "command": [
+        sys.executable, "-c", "from pathlib import Path; assert Path('README.md').read_text() == 'delivered\\n'; "
+        "assert '<!--keep-->' == '\\x3c!--keep-->'",
+    ]}
     if bulk_refresh:
-        _refresh_project_spec(project, monkeypatch, bulk=True)
+        _refresh_project_spec(
+            project, monkeypatch, bulk=True,
+            extra_spec=(
+                "\n~~~~markdown\n~~~stagemesh-required-tests\nexample, not a declaration\n~~~\n~~~~\n"
+                "<!--\n~~~stagemesh-required-tests\nhidden, not a declaration\n~~~\n-->\n"
+                "~~~stagemesh-required-tests\n" + json.dumps({"implementation_issue": 5, "required_tests": [focused]}) + "\n~~~\n"
+                "~~~stagemesh-required-tests\n" + json.dumps({"implementation_issue": 4, "required_tests": [focused]}) + "\n~~~\n"
+            ),
+        )
     original = git.head()
     git.run("branch", "wave/staging")
     published: list[str] = []
@@ -1613,6 +1642,8 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
             assert after.commit == original and after.paths == before.paths == ("SPEC.md",)
             assert after.digest != before.digest and "Refresh the README text." in after.prompt
             assert "OUTSIDE APPROVED TASK DOCS" not in after.prompt
+            assert [check.name for check in after.required_tests] == ["focused readme"]
+            assert [check.name for check in contract.required_tests] == ["readme"]
         production_hooks = cli_module._wave_hooks(
             project, store, base_ref="refs/heads/main", staging_ref=STAGING_REF,
             advance_ref=STAGING_REF, local=False, no_pr=False,
@@ -1636,6 +1667,16 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
         )
         assert report.ok and len(published) == 1, json.dumps(report.to_dict())
         assert report.tasks[0].landing == "pr_opened"
+        if bulk_refresh:
+            revised = json.loads(store.task_contract("4")["canonical_json"])
+            assert revised["allowed_files"] == ["README.md"]
+            assert revised["required_tests"][-1]["command"] == focused["command"]
+            assert revised["required_tests"][-1]["name"] == focused["name"]
+            assert len(list(store.task_audit_events("contract.approved_tests_bound", "4"))) == 1
+            evidence = store.conn.execute(
+                "SELECT payload FROM evidence WHERE task_id='4' AND kind='VALIDATION' AND status='PASSED'",
+            ).fetchone()
+            assert focused["name"] in json.loads(evidence[0])["validation_reuse"]["ran"]
         assert not store.planning_approval_receipts("4")
         assert len(list(store.task_audit_events(PLANNER_RECEIPT, "4"))) == 3
         assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 3
@@ -1720,6 +1761,72 @@ def test_governed_approved_spec_refuses_before_planner_or_implementation(
         assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("declaration", [
+    "[{\"name\":\"readme\",\"command\":[\"echo\",\"different\"]}]",
+    "[{\"name\":\"invalid\",\"command\":[]}]",
+    "[{\"name\":\"invalid\",\"command\":\"echo guessed\"}]",
+    "[{\"name\":\"invalid\",\"name\":\"duplicate\",\"command\":[\"echo\",\"x\"]}]",
+    "[{\"name\":\"invalid\",\"command\":[\"echo\",\" padded \"]}]",
+    "[" * 3000 + "]" * 3000,
+])
+def test_governed_approved_spec_holds_invalid_or_conflicting_required_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declaration: str,
+) -> None:
+    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    _refresh_project_spec(
+        project, monkeypatch,
+        extra_spec="\n~~~stagemesh-required-tests\n{\"implementation_issue\":4,\"required_tests\":" + declaration + "}\n~~~\n",
+    )
+    code, result = _run(project, "--task", "4")
+    assert code != 0 and result["stop_reason"] == "REFUSED:planning_execution", result
+    assert result["detail"]["next_action"] == "approved_project_spec_required"
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+        assert not list(store.task_audit_events("contract.approved_tests_bound", "4"))
+
+
+def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    declaration = {"implementation_issue": 4, "required_tests": [
+        {"name": "focused", "command": [sys.executable, "-c", "pass"]},
+    ]}
+    project, _ = _project_spec_case(
+        tmp_path, monkeypatch, extra_spec="\n~~~stagemesh-required-tests\n" + json.dumps(declaration) + "\n~~~\n",
+    )
+    config_path = project / ".stagemesh" / "config.json"
+    settings = json.loads(config_path.read_text(encoding="utf-8"))
+    settings["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(_script(tmp_path)), "human-retention"])
+    config_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    verify = project_spec_module.approved_project_spec
+
+    def previous_runtime(*args, **kwargs):
+        return replace(verify(*args, **kwargs), required_tests=())
+
+    with monkeypatch.context() as old:
+        old.setattr(project_spec_module, "approved_project_spec", previous_runtime)
+        old.setattr("stagemesh.planning_execution.approved_project_spec", previous_runtime)
+        _, old_result = _run(project, "--task", "4")
+    assert old_result["stop_reason"] == "REFUSED:planning_gate", old_result
+    challenge = load_planning_challenge(project, "4")
+    assert challenge["required_decisions"] == ["Choose the retention period"]
+
+    config = load_config(project)
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        tasks, skipped = planned_selection(
+            store, WindowOptions(tasks=["4"]), project, config=config, base_ref="refs/heads/main",
+        )
+        assert not tasks and "Choose the retention period" in skipped["4"]
+        executions = store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0]
+        _, refusal = _run(project, "--task", "4")
+        assert "saved owner decision is still open" in refusal["message"], refusal
+        assert not list(store.task_audit_events("contract.approved_tests_bound", "4"))
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == executions
+    assert load_planning_challenge(project, "4") == challenge
+
+
 def test_governed_approved_spec_binds_same_pin_source_updates_and_rejects_scope_expansion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1751,12 +1858,22 @@ def test_governed_approved_spec_binds_same_pin_source_updates_and_rejects_scope_
 def test_governed_approved_spec_preview_can_use_an_unwritten_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, bulk_refresh: bool,
 ) -> None:
-    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    project, source = _project_spec_case(tmp_path, monkeypatch)
     if bulk_refresh:
-        _refresh_project_spec(project, monkeypatch, bulk=True)
+        source.tasks[0] = replace(source.tasks[0], body=source.tasks[0].body + "\n\n## Allowed files\n- README.md")
+        _refresh_project_spec(
+            project, monkeypatch, bulk=True,
+            extra_spec=(
+                "\n~~~stagemesh-required-tests\n"
+                + json.dumps({"implementation_issue": 4, "required_tests": [
+                    {"name": "focused", "command": [sys.executable, "-c", "pass"]},
+                ]}) + "\n~~~\n"
+            ),
+        )
     contract = project / ".stagemesh" / "contracts" / "4.json"
     contract.unlink()
-    (project / "package.json").write_text('{"scripts": {"test": "node --test"}}', encoding="utf-8")
+    if not bulk_refresh:
+        (project / "package.json").write_text('{"scripts": {"test": "node --test"}}', encoding="utf-8")
     config_path = project / ".stagemesh" / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     config["integration_ref"] = "refs/heads/main"
@@ -1769,6 +1886,72 @@ def test_governed_approved_spec_preview_can_use_an_unwritten_contract(
     assert report["would_run"] == ["4"], report
     assert not contract.exists()
     assert not (project / ".stagemesh" / "stagemesh.sqlite3").exists()
+    if bulk_refresh:
+        config["integration_ref"] = STAGING_REF
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        GitWorkspace(project).run("branch", "wave/staging")
+        cli_module.main(["--project", str(project), "run-ready", "--task", "4", "--max-steps", "1", "--json"])
+        result = json.loads(capsys.readouterr().out)
+        assert result["auto_plan"]["occurred"], result
+        with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+            binding = json.loads(store.task_contract("4")["canonical_json"])
+            assert [check["name"] for check in binding["required_tests"]] == ["focused"]
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_governed_approved_spec_checks_survive_source_refresh_or_hold_on_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withdraw: bool,
+) -> None:
+    from stagemesh import auto_plan as auto_plan_module
+    from stagemesh.auto_plan import create_contract, refresh_source_contract
+
+    def declaration(*names: str) -> str:
+        checks = [{"name": name, "command": [sys.executable, "-c", "pass"]} for name in names]
+        return "\n~~~stagemesh-required-tests\n" + json.dumps({"implementation_issue": 4, "required_tests": checks}) + "\n~~~\n"
+
+    original = "ghp_fixture_check"
+    project, source = _project_spec_case(tmp_path, monkeypatch, extra_spec=declaration(original))
+    source.tasks[0] = replace(source.tasks[0], body=source.tasks[0].body + "\n\n## Allowed files\n- README.md")
+    (project / ".stagemesh" / "contracts" / "4.json").unlink()
+    git = GitWorkspace(project)
+    config = load_config(project)
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        store.migrate()
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        if withdraw:
+            audit = auto_plan_module.record_audit
+
+            def interrupted_after_publish(store, event, payload):
+                if event == "contract.auto_generated":
+                    raise OSError("stop after publishing the generated file")
+                return audit(store, event, payload)
+
+            with monkeypatch.context() as crash:
+                crash.setattr(auto_plan_module, "record_audit", interrupted_after_publish)
+                with pytest.raises(OSError, match="stop after publishing"):
+                    create_contract(store, project, "4")
+            assert not list(store.task_audit_events("contract.auto_generated", "4"))
+            assert len(list(store.task_audit_events("contract.approved_tests_prepared", "4"))) == 1
+        else:
+            create_contract(store, project, "4")
+        bound = bind_task_contract(store, project, "4", git.head()).contract
+        assert [check.name for check in bound.required_tests] == [original]
+        revision, _, _ = _refresh_project_spec(
+            project, monkeypatch, extra_spec="" if withdraw else declaration(original, "new focused"),
+        )
+        source.tasks[0] = replace(source.tasks[0], body=source.tasks[0].body + "\n\nCheck documentation examples.")
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        assert refresh_source_contract(store, project, "4")
+        refreshed = bind_task_contract(store, project, "4", git.head()).contract
+        assert [check.name for check in refreshed.required_tests] == [original]
+        assert refreshed.allowed_files == bound.allowed_files
+        effective = project_spec_module.approved_project_spec(store, project, "4", refreshed, revision, config)
+        if withdraw:
+            with pytest.raises(project_spec_module.ApprovedProjectSpecError, match=f"withdrew previously bound checks: {original}"):
+                project_spec_module.require_current_test_authority(store, "4", refreshed, effective)
+        else:
+            project_spec_module.require_current_test_authority(store, "4", refreshed, effective)
+            assert [check.name for check in effective.required_tests] == [original, "new focused"]
 
 
 def test_governed_approved_spec_cannot_publish_through_alternate_delivery(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -1776,6 +1959,75 @@ def test_governed_approved_spec_cannot_publish_through_alternate_delivery(tmp_pa
     code = cli_module.main(["--project", str(project), "autonomy", "deliver", "--task", "4"])
     assert code == 2
     assert "use stagemesh run-window --pr-only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_governed_approved_checks_recheck_authority_on_validation_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, withdraw: bool,
+) -> None:
+    from stagemesh.coordinator import Coordinator
+    from stagemesh.domain import EvidenceStatus
+    from stagemesh.integration import Integrator
+    from stagemesh.validation import Validator
+    from stagemesh.window_journal import record_task_context
+
+    marker = tmp_path / "approved-test-ran"
+    declaration = {"implementation_issue": 4, "required_tests": [{
+        "name": "focused", "command": [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"],
+    }]}
+    project, _ = _project_spec_case(
+        tmp_path, monkeypatch, extra_spec="\n~~~stagemesh-required-tests\n" + json.dumps(declaration) + "\n~~~\n",
+    )
+    git = GitWorkspace(project)
+    baseline = git.head()
+    git.run("branch", "wave/staging")
+    config_path = project / ".stagemesh" / "config.json"
+    settings = json.loads(config_path.read_text(encoding="utf-8"))
+    settings["integration_ref"] = "refs/heads/main"
+    config_path.write_text(json.dumps(settings), encoding="utf-8")
+    git.run("switch", "-c", "implementation")
+    (project / "README.md").write_text("delivered\n", encoding="utf-8")
+    git.run("add", "README.md")
+    git.run("commit", "-m", "Implement the approved change")
+    candidate = git.head()
+    git.run("switch", "main")
+    db = project / ".stagemesh" / "stagemesh.sqlite3"
+    with contextlib.closing(Store(db)) as store:
+        store.migrate()
+        config = load_config(project)
+        cli_module._sync_all_sources(store, project, config, None)
+        store.set_task_baseline("4", baseline)
+        bound = bind_task_contract(store, project, "4", baseline)
+        spec = project_spec_module.approved_project_spec(store, project, "4", bound.contract, baseline, config)
+        from stagemesh.planning_execution import _bind_spec_tests
+
+        _bind_spec_tests(store, project, "4", spec, bound.contract, bound.digest, bound.canonical_json, baseline)
+    if not withdraw:
+        assert cli_module.main([
+            "--project", str(project), "adopt-candidate", "--task", "4", "--sha", candidate, "--validate", "--json",
+        ]) == 0
+        assert json.loads(capsys.readouterr().out)["validation"] == "PASSED"
+        assert marker.is_file()
+        return
+
+    revised, _, _ = _refresh_project_spec(project, monkeypatch)
+    git.run("update-ref", STAGING_REF, revised, baseline)
+    git.run("switch", "-c", "before-spec-refresh", baseline)
+    git.run("update-ref", "refs/heads/main", baseline, revised)
+    with contextlib.closing(Store(db)) as store:
+        cli_module._sync_all_sources(store, project, config, None)
+        store.add_candidate("4", candidate, "test-implementation", True)
+        coordinator = Coordinator(store, project, integrator=Integrator(integration_ref=STAGING_REF))
+        assert coordinator.validator.validate(store, "4", candidate, project) is EvidenceStatus.FAILED
+        record_task_context(store, "fixture-window", "4", {"integration_mode": "pr", "integration_ref": STAGING_REF})
+        for i in range(201):
+            record_task_context(store, "unrelated-window", str(i + 100), {"integration_mode": "pr"})
+        assert Validator().validate(store, "4", candidate, project) is EvidenceStatus.FAILED
+        rows = store.conn.execute("SELECT payload FROM evidence WHERE kind='VALIDATION'").fetchall()
+        assert len(rows) == 2
+        for row in rows:
+            assert "specification documents changed on the current PR base or staging ref" in json.loads(row[0])["findings"][0]["message"]
+    assert not marker.exists()
 
 
 def test_governed_planning_recovers_advanced_baseline_and_ineligible_preference(tmp_path: Path):

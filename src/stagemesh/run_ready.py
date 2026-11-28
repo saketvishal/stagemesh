@@ -419,7 +419,7 @@ def _enforce_planning_gate(
         if approved is not None and approved.allowed:
             return
     try:
-        ensure_executed_planning(
+        contract_hash = ensure_executed_planning(
             store,
             project,
             task_id,
@@ -1068,6 +1068,7 @@ def run_ready(
     planning_gate: bool | None = None,
     planning_runtime_config: StageMeshConfig | None = None,
     planning_live_acceptance: str | None = None,
+    integration_ref: str | None = None,
     adverse_policy: AdverseReviewPolicy | None = None,
     adverse_override: dict[str, str] | None = None,
 ) -> RunSummary:
@@ -1093,7 +1094,9 @@ def run_ready(
         label = policy.required_label if policy is not None else None
         recovered.extend(auto_rebaseline_blocked_stale_baselines(store, project, task_id=task_id, required_label=label))
         recovered.extend(auto_rebind_blocked_missing_validation_gates(store, project, task_id=task_id, required_label=label))
-        recovered.extend(auto_revalidate_blocked_validation_gates(store, project, task_id=task_id, required_label=label))
+        recovered.extend(auto_revalidate_blocked_validation_gates(
+            store, project, task_id=task_id, required_label=label, integration_ref=integration_ref,
+        ))
         recovered.extend(auto_reintegrate_blocked_runtime_failures(store, project, task_id=task_id, required_label=label))
         recovered.extend(auto_retry_blocked_provider_failures(store, project, task_id=task_id, exclude=no_auto_retry, required_label=label))
         selection = choose_task(store, project, task_id, policy or TaskSelectionConfig(), auto_plan, chooser)

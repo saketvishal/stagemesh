@@ -178,6 +178,23 @@ receipts for the previous specification. Tasks without implementation candidates
 their existing file scope. Existing candidates are preserved for review when their governing inputs
 change. Publication also compares the approved documents with the live PR base and current staging ref.
 
+Put task-specific checks in the reviewed Markdown specification when approving the requirements.
+For example, this binds a focused Node test to implementation issue 42:
+
+````markdown
+```stagemesh-required-tests
+{"implementation_issue":42,"required_tests":[{"name":"focused contract tests","command":["node","--test","test/contract.test.mjs"]}]}
+```
+````
+
+StageMesh reads these commands from the verified Git revision and binds them at normal pickup.
+They use explicit argument arrays, with optional `cwd` and `timeout_seconds`. Preview checks the
+binding without writing it. A literal source file scope and an approved check can supply the
+initial contract when there is no detected root test command. StageMesh retains existing checks
+and exact file scope, then challenges the plan against the resulting contract. A conflict, a
+withdrawn check, or existing implementation work that uses different inputs holds the task.
+An unresolved owner decision remains held while its governing inputs are identical.
+
 A project that sets `planning_gate.approval_authority` in its protected project-root `.stagemesh/config.json`
 (`{"version":1,"authority_id":"...","approver_id":"..."}`, strict, lowercase identity grammar, no extra keys) makes approval an
 explicit operator action: `stagemesh approve-planning --task <id>`. It requires the approved-spec gate, and also the accepted

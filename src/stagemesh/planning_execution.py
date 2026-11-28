@@ -18,15 +18,27 @@ from typing import Any
 
 from .approved_project_spec import (
     APPROVED_SPEC_REQUIRED,
+    APPROVED_TESTS_BOUND,
+    approved_test_digest,
     ApprovedProjectSpec,
     approved_project_spec,
     plan_scope_problem,
     require_current_spec,
+    require_current_test_authority,
 )
-from .auto_plan import AutoPlanError, proposed_contract
+from .auto_plan import AutoPlanError, has_implementation_work, proposed_contract
 from .concurrency import IntegrationLockTimeout
 from .config import StageMeshConfig
-from .contracts import _matches, bound_contract_from_record, parse_contract, task_contract_path
+from .contracts import (
+    CONTRACT_VERSION,
+    ChangeContract,
+    _matches,
+    append_required_tests,
+    bound_contract_from_record,
+    canonical_contract_json,
+    parse_contract,
+    task_contract_path,
+)
 from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import CallRecorder
 from .execution import (
@@ -38,7 +50,7 @@ from .execution import (
 )
 from .execution_ownership import RESEARCH_PROCESS_TREE
 from .git import GitError, GitWorkspace
-from .persistence import Store
+from .persistence import MAX_CANONICAL_CONTRACT_CHARS, Store
 from .process_identity import owner_execution_fields, popen_identity
 from .provider_pool import REVIEW, ProviderPool, default_pools, describe_verdicts
 from .providers import (
@@ -215,6 +227,7 @@ def governed_pickup_error(
     contract = store.task_contract(task_id)
     contract_hash = str(contract["digest"]) if contract is not None else None
     project_spec_digest = None
+    pending_spec_tests = False
     if config.plan_approval == "approved-spec":
         try:
             if contract is not None:
@@ -229,6 +242,7 @@ def governed_pickup_error(
             if current_baseline is not None and current_baseline != baseline_sha:
                 require_current_spec(GitWorkspace(project), project_spec, (current_baseline,))
             project_spec_digest = project_spec.digest
+            pending_spec_tests = _contract_with_spec_tests(store, project, task_id, task_contract, project_spec) != task_contract
         except (AutoPlanError, GitError, OSError, ValueError) as exc:
             return PlanningExecutionError(APPROVED_SPEC_REQUIRED, str(exc))
     approved = check_accountable_approval(
@@ -269,7 +283,7 @@ def governed_pickup_error(
                             "planning_decision_required",
                             "independent planning challenge requires a human decision: " + json.dumps(decisions, ensure_ascii=False),
                         )
-                    if plan_baseline == baseline_sha and (
+                    if not pending_spec_tests and plan_baseline == baseline_sha and (
                         frozen.challenge.verdict != "revise" or decisions
                         or automatic_planning_revision_count(store, task_id, plan_digest) >= MAX_AUTOMATIC_PLANNING_REVISIONS
                     ):
@@ -341,7 +355,7 @@ def ensure_executed_planning(
     config: StageMeshConfig,
     *,
     live_acceptance: str | None = None,
-) -> None:
+) -> str:
     """Serialize and produce configured planning evidence for one task."""
     entered = False
     try:
@@ -354,9 +368,12 @@ def ensure_executed_planning(
             project_spec = None
             if config.plan_approval == "approved-spec":
                 try:
+                    contract = parse_contract(json.loads(contract_json))
                     project_spec = approved_project_spec(
-                        store, project, task_id, parse_contract(json.loads(contract_json)),
-                        baseline_sha, config, record=True,
+                        store, project, task_id, contract, baseline_sha, config, record=True,
+                    )
+                    contract_hash, contract_json = _bind_spec_tests(
+                        store, project, task_id, project_spec, contract, contract_hash, contract_json, baseline_sha,
                     )
                 except (GitError, OSError, ValueError) as exc:
                     raise PlanningExecutionError(APPROVED_SPEC_REQUIRED, str(exc)) from exc
@@ -372,6 +389,7 @@ def ensure_executed_planning(
                 if config.governance_profile == "governed-sdd" else None,
                 project_spec,
             )
+            return contract_hash
     except (IntegrationLockTimeout, OSError) as exc:
         if entered:
             raise
@@ -379,6 +397,75 @@ def ensure_executed_planning(
             "planning_stage_active",
             f"task {task_id} planning is already entering or running",
         ) from exc
+
+
+def _contract_with_spec_tests(
+    store: Store, project: Path, task_id: str, contract: ChangeContract, spec: ApprovedProjectSpec,
+) -> ChangeContract:
+    require_current_test_authority(store, task_id, contract, spec)
+    if not spec.required_tests:
+        return contract
+    amended = append_required_tests(contract, spec.required_tests)
+    if amended != contract and has_implementation_work(store, project, task_id):
+        raise ValueError("approved required tests changed after implementation started; review the preserved work before rebinding")
+    return amended
+
+
+def _bind_spec_tests(
+    store: Store, project: Path, task_id: str, spec: ApprovedProjectSpec, contract: ChangeContract,
+    contract_hash: str, contract_json: str, baseline: str,
+) -> tuple[str, str]:
+    amended = _contract_with_spec_tests(store, project, task_id, contract, spec)
+    if amended == contract:
+        return contract_hash, contract_json
+    current = store.task_contract(task_id)
+    if current is None or current["digest"] != contract_hash or current["baseline_sha"] != baseline:
+        raise ValueError("the frozen contract or baseline changed during validation refresh; rerun the window")
+    if _preserve_existing_spec_decision(store, project, task_id, spec, current, baseline):
+        raise ValueError("the saved owner decision is still open for this approved specification; resolve it in the governing inputs")
+    if store.has_active_claim(task_id) or store.active_execution_kinds(task_id):
+        raise ValueError("the task has a live claim or execution; rerun once it is idle")
+    from .scope_manifest import validate_manifest_binding
+
+    validate_manifest_binding(project, baseline, amended)
+    canonical = canonical_contract_json(amended)
+    if len(canonical) > MAX_CANONICAL_CONTRACT_CHARS:
+        raise ValueError("approved required tests would exceed the frozen contract size limit")
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    store.rebind_task_contract(
+        task_id, CONTRACT_VERSION, digest, canonical,
+        audit_event=(APPROVED_TESTS_BOUND, {
+            "task_id": task_id,
+            "spec_commit": spec.commit,
+            "project_spec_digest": spec.digest,
+            "old_contract_digest": contract_hash,
+            "new_contract_digest": digest,
+            "added_check_digests": [approved_test_digest(check) for check in amended.required_tests[len(contract.required_tests):]],
+        }),
+    )
+    return digest, canonical
+
+
+def _preserve_existing_spec_decision(
+    store: Store, project: Path, task_id: str, spec: ApprovedProjectSpec, record: Any, baseline: str,
+) -> bool:
+    payload, _ = load_planning_artifacts(project, task_id)
+    challenge_payload = load_planning_challenge(project, task_id)
+    if payload is None or challenge_payload is None:
+        return False
+    try:
+        plan = freeze_planning_spec(payload)
+        challenge = freeze_planning_challenge(challenge_payload)
+    except PlanningSpecError:
+        return False
+    receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task_id, challenge.digest)
+    return (
+        bool(challenge.challenge.required_decisions)
+        and receipt is not None and receipt.get("project_spec_digest") == spec.digest
+        and receipt.get("planning_spec_hash") == plan.digest
+        and plan.spec.contract_hash == record["digest"]
+        and _decision_inputs_unchanged(project, plan.spec, baseline, record)
+    )
 
 
 def _ensure_executed_planning_owned(
