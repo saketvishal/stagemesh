@@ -197,7 +197,7 @@ def _pinned_paths(git: GitWorkspace, commit: str, refs: tuple[str, ...]) -> tupl
 
 
 def _spec_diff(git: GitWorkspace, old: str, new: str, paths: tuple[str, ...]) -> bool:
-    code = git.run(
+    code: int = git.run(
         "--no-replace-objects", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
         "--quiet", old, new, "--", *paths, check=False,
     ).returncode
