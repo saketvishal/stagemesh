@@ -370,22 +370,18 @@ def test_cli_human_plan_compacts_left_alone_tasks(
     store.close()
     monkeypatch.setattr(rw, "check_runtime", lambda project: FRESH)
 
-    code = cli_module.main(
-        [
-            "--project",
-            str(project),
-            "run-window",
-            "--plan",
-            "--label",
-            "mobile",
-        ]
-    )
+    argv = ["--project", str(project), "run-window", "--plan", "--label", "mobile"]
+    assert cli_module.main(argv) in (0, 2)
 
     output = capsys.readouterr().out
-    assert code in (0, 2)
-    assert output.count("left alone:") == 1
-    assert "... (+11 more)" in output
-    assert "left alone 2:" not in output
+    assert "would run: 1" in output
+    assert "left alone: 19 task(s)" in output
+    assert "[ok]" not in output and "... (+11 more)" not in output
+
+    assert cli_module.main([*argv, "--verbose"]) in (0, 2)
+    verbose = capsys.readouterr().out
+    assert "[ok]" in verbose and "... (+11 more)" in verbose
+
 
 
 def test_selection_picks_only_runnable_tasks_and_never_blocked_parked_or_claimed_ones(tmp_path: Path) -> None:
@@ -708,6 +704,27 @@ def test_a_window_runs_eligible_tasks_opens_prs_and_reports_everything(tmp_path:
     text = rw.format_window_report(report)
     for needle in ("run window", "preflight:", "what ran: 2 task(s)", "provider health:", "ledger:", "left behind: 0 running", "next:"):
         assert needle in text
+
+
+def test_compact_report_keeps_actionable_stops_and_saves_full_diagnostics(tmp_path: Path) -> None:
+    report, _, _, options = go(tmp_path, ["1"])
+    report.preflight.append(rw.Check("review", False, "independent review unavailable", fatal=False))
+    report.not_selected = {
+        **{str(task_id): f"source contract declares BLOCKED - dependency {task_id}" for task_id in range(3, 153)},
+        "2": "revise the frozen plan; next: read the approved spec",
+    }
+
+    output = rw.format_window_report(report, verbose=False)
+
+    assert f"report: {options.report_path}" in output
+    assert "what ran: 1 task(s)" in output and "PR opened" in output
+    assert "[warn] review: independent review unavailable" in output and "next:" in output
+    assert "left alone: 151 task(s)" in output and "read the approved spec" in output
+    assert "dependency 152" not in output and len(output.splitlines()) < 16
+    for detail in ("[ok]", "bounded work", "provider health:", "ledger:", "left behind:"):
+        assert detail not in output
+    assert "dependency 152" in rw.format_window_report(report)
+    assert report.to_dict()["not_selected"]["152"] == "source contract declares BLOCKED - dependency 152"
 
 
 def test_window_report_includes_bounded_task_capability_evidence(tmp_path: Path) -> None:
