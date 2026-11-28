@@ -124,8 +124,8 @@ class GoogleAxTaskSource(LocalBacklogSource):
     """Google AX export source using the local backlog task schema."""
 
 
-def task_sources_from_config(config: StageMeshConfig) -> list[object]:
-    sources: list[object] = []
+def task_sources_from_config(config: StageMeshConfig) -> list[LocalBacklogSource | ConfiguredGitHubTaskSource]:
+    sources: list[LocalBacklogSource | ConfiguredGitHubTaskSource] = []
     for source in config.task_sources:
         if source.kind == "github":
             if not config.github.owner or not config.github.repo:
@@ -276,6 +276,20 @@ class ConfiguredGitHubTaskSource:
                 )
             )
         return discovered
+
+
+def discover_for_admission(store: Store, source: LocalBacklogSource | ConfiguredGitHubTaskSource) -> list[DiscoveredTask]:
+    if not isinstance(source, ConfiguredGitHubTaskSource):
+        return source.discover()
+    try:
+        tasks = source.discover()
+    except (OSError, TaskSourceValidationError) as exc:
+        reason = f"GitHub task source {source.name} unavailable ({type(exc).__name__})"
+        store.mark_source_unavailable("github", reason)
+        return []
+    if source.last_status != "OK":
+        store.mark_source_unavailable("github", source.last_error or "GitHub task source unavailable")
+    return tasks
 
 
 def _github_issue_to_task(issue: dict[str, object]) -> DiscoveredTask:
@@ -558,6 +572,9 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
             cached["labels"] = list(task.labels)
         if task.created_at:
             cached["created_at"] = task.created_at
+        cached["source_revision"] = hashlib.sha256(
+            json.dumps([task.title.strip(), task.body.strip()], ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
         if task.body:
             # Lets auto-planning build a contract from the issue text.
             cached["objective"] = task.body[:SOURCE_OBJECTIVE_LIMIT]

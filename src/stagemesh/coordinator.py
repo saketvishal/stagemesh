@@ -416,6 +416,8 @@ class Coordinator:
         record_task(self.store, task_id)
         if self.store.task_contract(task_id) is not None or task_contract_path(self.project, task_id) is not None:
             state = contract_state(self.store, self.project, task_id, auto_plan=False)
+            if state == "needs_source_refresh":
+                return 0  # the next normal admission can rebuild the plan; never start the stale stage
             if state != "valid":
                 record_block(self.store, task_id, BlockKind.HUMAN_DECISION,
                     f"invalid_contract: {state}; code remediation cannot change the frozen contract",

@@ -1427,6 +1427,15 @@ class Store:
                     ),
                 )
 
+    def mark_source_unavailable(self, source: str, reason: str) -> None:
+        """Fence the last known snapshot until each affected task is published again."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE source_cache SET state=json_set(CASE WHEN json_valid(state) THEN state ELSE '{}' END, "
+                "'$.source_unavailable', ?) WHERE source=?",
+                (_validate_text(reason, "source outage reason"), _validate_text(source, "source")),
+            )
+
     def source_admission_pending(self, source: str, source_id: str | None) -> bool:
         # Presence is fail-closed, including malformed/falsey marker values; successful publication removes it.
         return source_id is not None and "admission_pending" in self.source_state(source, source_id)

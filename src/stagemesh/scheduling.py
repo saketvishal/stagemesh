@@ -53,6 +53,8 @@ def _source_refusal_reason(store: Store, task: Any) -> str | None:
     if source_id is None:
         return None
     state = store.source_state(str(task["source"]), str(source_id))
+    if "source_unavailable" in state:
+        return "source unavailable"
     source_state = state.get("state")
     if isinstance(source_state, str) and source_state.upper() != "OPEN":
         return "source closed"

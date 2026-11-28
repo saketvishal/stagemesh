@@ -18,6 +18,7 @@ from typing import Any
 
 from .concurrency import IntegrationLockTimeout
 from .config import StageMeshConfig
+from .contracts import _matches, bound_contract_from_record
 from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import CallRecorder
 from .execution import (
@@ -28,6 +29,7 @@ from .execution import (
     provider_timeout_seconds,
 )
 from .execution_ownership import RESEARCH_PROCESS_TREE
+from .git import GitError, GitWorkspace
 from .persistence import Store
 from .process_identity import owner_execution_fields, popen_identity
 from .provider_pool import REVIEW, ProviderPool, default_pools, describe_verdicts
@@ -58,6 +60,7 @@ from .spec_planning import (
     PlanningChallenge,
     PlanningChallengeRefreshRefusal,
     PlanningRevisionRefusal,
+    PlanningSpec,
     PlanningSpecError,
     _validated_planning_history,
     automatic_planning_revision_count,
@@ -166,6 +169,35 @@ def governed_planning_error(
     return None
 
 
+def _decision_inputs_unchanged(
+    project: Path, spec: PlanningSpec, baseline_sha: str | None, record: Any,
+) -> bool:
+    if baseline_sha == spec.baseline_sha:
+        return True
+    if baseline_sha is None or record is None:
+        return False
+    workspace = GitWorkspace(project)
+    try:
+        if workspace.run("merge-base", "--is-ancestor", spec.baseline_sha, baseline_sha, check=False).returncode:
+            return False
+        contract = bound_contract_from_record(dict(record)).contract
+        changed = workspace.run(
+            "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", spec.baseline_sha, baseline_sha, "--",
+            encoding="utf-8",
+        ).stdout.split("\0")
+    except (GitError, OSError, ValueError):
+        return False
+    context = (*spec.spec_refs, *spec.affected_paths, *contract.spec_refs, *contract.skill_refs)
+    scope = (
+        *contract.allowed_files, *contract.allowed_read_files, *contract.allowed_generated_files,
+        *contract.approved_scope_expansions, ".stagemesh/**", "AGENTS.md", "**/AGENTS.md",
+    )
+    return not any(_matches(path, scope) or any(
+        path.casefold() == ref.casefold() or path.casefold().startswith(ref.casefold().rstrip("/") + "/")
+        for ref in context
+    ) for path in changed if path)
+
+
 def governed_pickup_error(
     store: Store, project: Path, task_id: str, config: StageMeshConfig, pool: ProviderPool,
     baseline_sha: str | None,
@@ -182,9 +214,11 @@ def governed_pickup_error(
 
     planner = None
     spec, _ = load_planning_artifacts(project, task_id)
-    if spec is not None and spec.get("baseline_sha") == baseline_sha and spec.get("contract_hash") == contract_hash:
+    if spec is not None and spec.get("contract_hash") == contract_hash:
         try:
-            plan_digest = freeze_planning_spec(spec).digest
+            plan = freeze_planning_spec(spec)
+            plan_digest = plan.digest
+            plan_baseline = plan.spec.baseline_sha
             planner = _trusted_receipt(store, PLANNER_RECEIPT, task_id, plan_digest)
             challenge = load_planning_challenge(project, task_id)
             if planner is not None and challenge is not None:
@@ -193,25 +227,27 @@ def governed_pickup_error(
                 if receipt is not None and receipt.get("planning_spec_hash") == plan_digest:
                     decisions = frozen.challenge.required_decisions
                     if (
-                        decisions and baseline_sha is not None and contract_hash is not None
+                        decisions and contract_hash is not None
                         and frozen.challenge.planning_spec_hash == plan_digest
-                        and _receipt_matches(planner, provider=str(planner["provider"]), baseline_sha=baseline_sha, contract_hash=contract_hash)
-                        and _receipt_matches(receipt, provider=str(receipt["provider"]), baseline_sha=baseline_sha, contract_hash=contract_hash)
+                        and _receipt_matches(planner, provider=str(planner["provider"]), baseline_sha=plan_baseline, contract_hash=contract_hash)
+                        and _receipt_matches(receipt, provider=str(receipt["provider"]), baseline_sha=plan_baseline, contract_hash=contract_hash)
                         and _independent_challenge_roles(frozen.challenge, planner, receipt)
+                        and _decision_inputs_unchanged(project, plan.spec, baseline_sha, contract)
                     ):
                         return PlanningExecutionError(
                             "planning_decision_required",
                             "independent planning challenge requires a human decision: " + json.dumps(decisions, ensure_ascii=False),
                         )
-                    if (
-                        frozen.challenge.verdict != "revise"
-                        or decisions
+                    if plan_baseline == baseline_sha and (
+                        frozen.challenge.verdict != "revise" or decisions
                         or automatic_planning_revision_count(store, task_id, plan_digest) >= MAX_AUTOMATIC_PLANNING_REVISIONS
                     ):
                         return None
                     planner = None  # an automatic revision needs a new independent pair
         except PlanningSpecError:
             return None  # the planning gate will give the specific artifact error
+        if plan_baseline != baseline_sha:
+            planner = None  # a new baseline requires a new independent pair
     return governed_planning_error(store, config, task_id=task_id, pool=pool, planner=planner)
 
 
@@ -980,7 +1016,11 @@ def _write_new_bytes(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temporary, path)
+        if os.name == "nt":
+            # Windows rename is atomic and fails if the destination exists.
+            os.rename(temporary, path)
+        else:
+            os.link(temporary, path)
     except FileExistsError as exc:
         raise PlanningExecutionError(
             "planning_artifact_race", f"planning artifact appeared concurrently: {path.name}"

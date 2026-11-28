@@ -16,8 +16,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .auto_plan import (
+    AutoPlanError,
+    outside_label_selector,
+    plannable,
+    source_contract_replacement,
+    source_file_scope_problem,
+    task_labels,
+)
 from .auto_plan import cached_state as _cached_state
-from .auto_plan import outside_label_selector, plannable, source_file_scope_problem, task_labels
 from .config import TaskSelectionConfig
 from .contracts import (
     ContractError,
@@ -215,6 +222,13 @@ def contract_state(store: Store, project: Path, task_id: str, auto_plan: bool) -
         problem = source_file_scope_problem(store, task_id, contract)
         if problem:
             return f"unplannable:{problem}"
+        try:
+            if source_contract_replacement(store, project, task_id, contract) is not None:
+                return "needs_source_refresh"
+        except AutoPlanError as exc:
+            return f"unplannable:{exc.message}; next: {exc.next_action}"
+        except (OSError, ValueError, ContractError) as exc:
+            return f"unplannable:cannot verify changed source requirements ({exc}); next: inspect the task contract"
         if size > MAX_CANONICAL_CONTRACT_CHARS:
             return "unplannable:contract exceeds the size limit"
         if store.latest_candidate(task_id) is None:  # before any implementation: a contract that cannot be satisfied is not admitted
@@ -233,7 +247,10 @@ def contract_state(store: Store, project: Path, task_id: str, auto_plan: bool) -
         return "unplannable:no contract and auto-planning is disabled"
     why = plannable(store, project, task_id)
     if why is not None:
-        return f"unplannable:no contract and cannot auto-plan: {why}"
+        return (
+            f"unplannable:no contract and cannot auto-plan: {why}; "
+            f"next: fix contract generation or provide an approved .stagemesh/contracts/{task_id}.json"
+        )
     return "needs_auto_plan"
 
 

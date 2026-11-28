@@ -98,6 +98,7 @@ class ChangeContract:
     scope_manifest_ref: str | None = None
     agent_policy_exceptions: tuple[str, ...] = ()
     agent_policy_owner: str | None = None
+    source_revision: str | None = None
 
     @property
     def gates(self) -> tuple[GateCommand, ...]:
@@ -423,6 +424,7 @@ def parse_contract(payload: dict[str, Any]) -> ChangeContract:
         scope_manifest_ref=_optional_text(payload.get("scope_manifest_ref"), "scope_manifest_ref"),
         agent_policy_exceptions=_texts(payload.get("agent_policy_exceptions", ()), "agent_policy_exceptions"),
         agent_policy_owner=_optional_text(payload.get("agent_policy_owner"), "agent_policy_owner"),
+        source_revision=_optional_text(payload.get("source_revision"), "source_revision"),
     )
 
 
@@ -1467,6 +1469,8 @@ def _contract_payload(contract: ChangeContract) -> dict[str, Any]:
     if contract.scope_manifest_ref:
         payload["scope_manifest_ref"] = contract.scope_manifest_ref
         payload["scope_file_operations"] = dict(contract.scope_file_operations)
+    if contract.source_revision:
+        payload["source_revision"] = contract.source_revision
     return payload
 
 

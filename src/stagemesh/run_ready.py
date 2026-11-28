@@ -12,7 +12,9 @@ from .auto_plan import (
     AutoPlanError,
     create_contract,
     outside_label_selector,
+    refresh_source_contract,
     refresh_stale_generated_contract,
+    source_contract_replacement,
     source_file_scope_problem,
 )
 from .blocked_recovery import auto_retry_blocked_provider_failures, exhaustion_message
@@ -272,6 +274,20 @@ def select_task(store: Store, requested: str | None) -> str:
 def _ensure_contract(
     store: Store, project: Path, task_id: str, auto_plan: bool, plan_info: dict[str, Any], note: Callable[[str], None]
 ) -> None:
+    state = contract_state(store, project, task_id, auto_plan=auto_plan)
+    if state == "needs_source_refresh":
+        if not auto_plan:
+            raise RunReadyRefusal(
+                "source_contract_refresh", f"task {task_id} needs a fresh plan for updated requirements",
+                task_id=task_id, next_action="rerun without --no-auto-plan",
+            )
+        try:
+            if refresh_source_contract(store, project, task_id):
+                plan_info.update(occurred=True, refreshed_existing=True)
+                note(f"task {task_id}: refreshed requirements from its current source")
+        except (OSError, ValueError, AutoPlanError) as exc:
+            next_action = exc.next_action if isinstance(exc, AutoPlanError) else "inspect the task contract and rerun"
+            raise RunReadyRefusal("source_contract_refresh", str(exc), task_id=task_id, next_action=next_action) from exc
     refreshed = refresh_stale_generated_contract(store, project, task_id)
     if refreshed is not None:
         plan_info.update(occurred=True, refreshed_existing=True, **refreshed.to_dict())
@@ -315,6 +331,8 @@ def _ensure_contract(
         problem = contract_admission_problem(contract) or source_file_scope_problem(store, task_id, contract)
         if problem:
             raise ContractError(problem)
+        if source_contract_replacement(store, project, task_id, contract) is not None:
+            raise ContractError("task requirements changed during admission; rerun to refresh the generated contract")
         size = len(canonical_contract_json(contract))
         feasibility = check_contract_feasibility(project, contract)
         if not feasibility.feasible:
@@ -322,6 +340,8 @@ def _ensure_contract(
                 "contract_policy_conflict", feasibility.message(task_id, contract), task_id=task_id,
                 conflicts=[conflict.to_dict() for conflict in feasibility.conflicts],
             )
+    except AutoPlanError as exc:
+        raise RunReadyRefusal("source_contract_refresh", exc.message, task_id=task_id, next_action=exc.next_action) from exc
     except (OSError, ValueError, ContractError) as exc:
         raise RunReadyRefusal("invalid_contract", f"contract for {task_id} is invalid: {exc}", task_id=task_id) from exc
     if size > MAX_CANONICAL_CONTRACT_CHARS:

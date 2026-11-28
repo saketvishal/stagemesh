@@ -12,17 +12,21 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from .audit import record_audit
 from .capabilities import capability_policy_snapshot
+from .concurrency import IntegrationLockTimeout
+from .config import load_config
 from .contracts import (
     CONTRACT_VERSION,
     ChangeContract,
     ContractError,
     _matches,
+    bound_contract_from_record,
     canonical_contract_json,
     contract_admission_problem,
     parse_contract,
@@ -31,6 +35,8 @@ from .contracts import (
 from .persistence import MAX_CANONICAL_CONTRACT_CHARS, Store
 from .profile import ProfileError, load_profile, resolve_type
 from .profile import build_contract as build_profile_contract
+from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
+from .workspaces import task_workspace
 
 GENERATED_BY = "stagemesh-auto-plan"
 LEGACY_PYTEST_GATE = {
@@ -224,6 +230,12 @@ def task_objective(store: Store, task_id: str) -> str:
     if len(objective) > MAX_OBJECTIVE_CHARS:
         objective = objective[: MAX_OBJECTIVE_CHARS - 15].rstrip() + " [truncated]"
     return objective
+
+
+def _source_revision(store: Store, task_id: str) -> str | None:
+    task = store.get_task(task_id)
+    revision = cached_state(store, task).get("source_revision") if task is not None else None
+    return revision if isinstance(revision, str) else None
 
 
 def _heading_text(line: str) -> str:
@@ -433,6 +445,7 @@ def build_contract(store: Store, project: Path, task_id: str, gates: list[dict[s
         "max_diff_lines": 6000,
         "generated_by": GENERATED_BY,
         "source_task": task_id,
+        "source_revision": _source_revision(store, task_id),
     }
 
 
@@ -493,6 +506,84 @@ def _is_refreshable_generated_contract(payload: dict[str, Any], replacement_gate
 
 def _task_has_passed_evidence(store: Store, task_id: str) -> bool:
     return store.conn.execute("SELECT 1 FROM evidence WHERE task_id=? AND status='PASSED' LIMIT 1", (task_id,)).fetchone() is not None
+
+
+def source_contract_replacement(
+    store: Store, project: Path, task_id: str, contract: ChangeContract,
+) -> dict[str, Any] | None:
+    """Propose a fresh source objective while preserving the reviewed write and validation policy."""
+    revision = _source_revision(store, task_id)
+    if revision is None or revision == contract.source_revision:
+        return None
+    path = task_contract_path(project, task_id)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+        on_disk = parse_contract(raw) if isinstance(raw, dict) and raw.get("generated_by") == GENERATED_BY else None
+    except (OSError, ValueError):
+        if contract.source_revision is None:
+            return None  # legacy approvals remain bound to the verified ledger contract
+        raise
+    if contract.source_revision is None:
+        # Older contracts had no source pin. Only adopt a known generated file
+        # matching the frozen binding, and preserve approvals for unchanged objectives.
+        if on_disk is None or (on_disk != contract and on_disk.source_revision != revision):
+            return None
+        objective = {**json.loads(canonical_contract_json(contract)), "objective": task_objective(store, task_id)}
+        _fit_objective(objective)
+        if objective["objective"] == contract.objective:
+            return None
+
+    fix = f"review the updated task and rebind its approved contract for {task_id}"
+    if contract.scope_manifest_ref or (path is not None and on_disk is None):
+        raise AutoPlanError("source_input_changed", "the task source changed after an explicit contract revision", fix)
+    if store.latest_candidate(task_id) is not None or task_workspace(project, task_id).exists():
+        raise AutoPlanError("source_input_changed", "the task source changed after implementation started; existing work is preserved", fix)
+    if load_config(project).governance_profile != "governed-sdd":
+        raise AutoPlanError("source_input_changed", "the task source changed; this project does not enable governed replanning", fix)
+
+    current = profile_payload(store, project, task_id)
+    payload = current[0] if current is not None else build_contract(store, project, task_id, detect_gates(project))
+    validate_generated(payload)
+    replacement = parse_contract(payload)
+    if on_disk is not None and on_disk not in (contract, replacement):
+        raise AutoPlanError("source_input_changed", "the contract file has separate edits awaiting approval", fix)
+    if replace(replacement, objective=contract.objective, source_revision=contract.source_revision) != contract:
+        raise AutoPlanError("source_input_changed", "the task source changed the contract scope or validation policy", fix)
+    if replacement.objective.endswith(" [truncated]"):
+        raise AutoPlanError("source_input_changed", "the changed task requirements exceed the generated contract limit", fix)
+    return payload
+
+
+def refresh_source_contract(store: Store, project: Path, task_id: str) -> bool:
+    """Refresh a still-unimplemented generated contract while holding the task's dispatch lock."""
+    database = connected_dispatch_database(store.conn)
+    lock = stage_dispatch_lock(database, task_id).hold("source contract refresh") if database else nullcontext()
+    try:
+        with lock:
+            record = store.task_contract(task_id)
+            path = task_contract_path(project, task_id)
+            if record is None and path is None:
+                return False
+            contract = (bound_contract_from_record(dict(record)).contract if record is not None
+                        else parse_contract(json.loads(path.read_text(encoding="utf-8"))))
+            payload = source_contract_replacement(store, project, task_id, contract)
+            if payload is None:
+                return False
+            if store.has_active_claim(task_id) or any(row["task_id"] == task_id for row in store.running_executions()):
+                raise AutoPlanError("active_dispatch", "the task still has an active execution", "wait for its next safe stop")
+            if path is not None:
+                temp = path.with_suffix(".json.refresh.tmp")
+                temp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(temp, path)
+            if record is not None:
+                canonical = canonical_contract_json(parse_contract(payload))
+                store.rebind_task_contract(
+                    task_id, CONTRACT_VERSION, hashlib.sha256(canonical.encode("utf-8")).hexdigest(), canonical,
+                    audit_event=("contract.source_refreshed", {"task_id": task_id, "previous_digest": record["digest"]}),
+                )
+            return True
+    except IntegrationLockTimeout as exc:
+        raise AutoPlanError("active_dispatch", "the task is currently dispatching", "retry the window after its next safe stop") from exc
 
 
 def refresh_stale_generated_contract(store: Store, project: Path, task_id: str) -> AutoPlanResult | None:
@@ -587,6 +678,7 @@ def profile_payload(store: Store, project: Path, task_id: str) -> tuple[dict[str
         decision = resolve_type(profile, task_labels(store, task), title, body)
         objective = task_objective(store, task_id)
         payload = build_profile_contract(profile, decision, objective, task_id, GENERATED_BY)
+        payload["source_revision"] = _source_revision(store, task_id)
         source_scope = _scope_for_task(store, task_id, body)
         if source_scope:
             profile_scope = tuple(str(path) for path in payload["allowed_files"])

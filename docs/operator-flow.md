@@ -128,7 +128,14 @@ reviewed manifest commit reachable from the integration ref.
 
 An independently confirmed unanswered planning decision holds its exact plan before a later window
 claims it. The report keeps the question and the task's next action visible, and the window can
-select other work. A changed baseline or contract goes through fresh planning checks.
+select other work. The hold survives an unrelated staging advance when the declared planning inputs
+and contract scope are unchanged. Changes to those inputs go through fresh planning checks.
+
+For a governed task with a generated contract, an updated task description with the same write
+scope and validation policy refreshes the contract before implementation. StageMesh archives the
+old planning artifacts and requests approval of the new independently challenged plan. An update
+that changes approved scope or arrives after implementation starts holds the task for an operator
+to reconcile the contract with the revised requirements. Existing work is preserved.
 
 This discipline lives in `src/stagemesh/providers.py` so it applies to Codex, Claude, Grok, Agy and any configured command provider. It is covered by `tests/test_canary_regression.py`.
 

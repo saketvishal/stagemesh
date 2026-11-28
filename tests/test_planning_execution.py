@@ -575,7 +575,7 @@ def test_window_skips_verified_decision_wait_and_selects_independent_work(tmp_pa
             store.upsert_task(task_id, source_id=task_id)
         baseline = store.set_task_baseline("T-1", GitWorkspace(project).head())
         bound = bind_task_contract(store, project, "T-1", baseline)
-        spec = _spec(baseline_sha=baseline, contract_hash=bound.digest)
+        spec = _spec(baseline_sha=baseline, contract_hash=bound.digest, spec_refs=["README.md"])
         question = "Confirm whether this task is authorized"
         challenge = _challenge(spec, planner_provider="planner", challenger_provider="challenger", verdict="revise",
                                findings=[{"kind": "scope-risk", "summary": "The governing scope depends on an owner decision"}],
@@ -600,8 +600,16 @@ def test_window_skips_verified_decision_wait_and_selects_independent_work(tmp_pa
         assert question in skipped["T-1"]
         assert "record the decision in the governing task/spec" in skipped["T-1"]
         assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+        (project / "unrelated.json").write_text("{}\n", encoding="utf-8")
+        git = GitWorkspace(project)
+        git.run("add", "unrelated.json")
+        git.run("commit", "-m", "Deliver unrelated work")
+        picked, skipped = planned_selection(store, options, project, config=config)
+        assert picked == ["T-2"] and question in skipped["T-1"]
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
         (project / "README.md").write_text("updated approved context\n", encoding="utf-8")
-        GitWorkspace(project).commit_all("revise baseline")
+        git.run("add", "README.md")
+        git.run("commit", "-m", "Revise governing context")
         revised, _ = planned_selection(store, options, project, config=config)
         assert revised == ["T-1", "T-2"]
     finally:
@@ -1004,7 +1012,8 @@ def test_new_planning_artifact_is_published_atomically(
     def fail_link(*_args, **_kwargs):
         raise OSError("simulated publication interruption")
 
-    monkeypatch.setattr(planning_execution.os, "link", fail_link, raising=False)
+    publish = "rename" if planning_execution.os.name == "nt" else "link"
+    monkeypatch.setattr(planning_execution.os, publish, fail_link)
 
     with pytest.raises(PlanningExecutionError) as exc:
         planning_execution._write_new(target, '{"valid":true}')
@@ -1327,6 +1336,66 @@ def _governed_config(script: Path, *, challenger_mode: str = "challenger") -> di
         "approver_id": "owner:test",
     }
     return settings
+
+
+def test_governed_source_revision_replaces_plan_without_moving_git_head(tmp_path: Path, capsys) -> None:
+    project = _project(tmp_path, ["T-1"], contracts=[], config=_governed_config(_script(tmp_path)))
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    git = GitWorkspace(project)
+    git.run("add", "pytest.ini")
+    git.run("commit", "-m", "Configure project checks")
+    backlog_path = project / ".stagemesh" / "backlog.json"
+    backlog = json.loads(backlog_path.read_text(encoding="utf-8"))
+    backlog["tasks"][0]["description"] = "Write blue.\n\n## Allowed files\n- `README.md`"
+    backlog_path.write_text(json.dumps(backlog), encoding="utf-8")
+    _, first = _run(project)
+    assert first["detail"]["next_action"] == "obtain_planning_approval", first
+    assert cli_module.main(["--project", str(project), "approve-planning", "--task", "T-1", "--json"]) == 0
+    capsys.readouterr()
+    old_spec, old_approval = load_planning_artifacts(project, "T-1")
+    old_challenge = load_planning_challenge(project, "T-1")
+
+    backlog["tasks"][0]["description"] = "Write green.\n\n## Allowed files\n- `README.md`"
+    backlog_path.write_text(json.dumps(backlog), encoding="utf-8")
+    _, second = _run(project)
+    assert second["detail"]["next_action"] == "obtain_planning_approval", second
+    new_spec, approval = load_planning_artifacts(project, "T-1")
+    assert new_spec["baseline_sha"] == old_spec["baseline_sha"] == git.head()
+    assert new_spec["contract_hash"] != old_spec["contract_hash"] and approval is None
+    history = project / ".stagemesh" / "planning" / "history"
+    archived = [json.loads(path.read_text(encoding="utf-8")) for path in history.glob("*.stale.json")]
+    assert old_spec in archived and old_challenge in archived and old_approval in archived
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        contract = json.loads(store.task_contract("T-1")["canonical_json"])
+        assert "Write green." in contract["objective"] and contract["allowed_files"] == ["README.md"]
+        assert len(list(store.task_audit_events(PLANNER_RECEIPT, "T-1"))) == 2
+        assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "T-1"))) == 2
+        assert store.latest_candidate("T-1") is None
+    finally:
+        store.close()
+
+
+def test_governed_source_scope_change_cannot_reuse_generated_approval(tmp_path: Path) -> None:
+    from stagemesh.auto_plan import create_contract
+    from stagemesh.task_selection import contract_state
+    from stagemesh.task_sources import DiscoveredTask, sync_source
+
+    project = _project(tmp_path, [], config=_governed_config(_script(tmp_path)))
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    store.migrate()
+    try:
+        source = "local-backlog"
+        sync_source(store, [DiscoveredTask(source, "T-1", "Update text", body="## Allowed files\n- `README.md`")])
+        create_contract(store, project, "T-1")
+        binding = bind_task_contract(store, project, "T-1", GitWorkspace(project).head())
+        sync_source(store, [DiscoveredTask(source, "T-1", "Update text", body="## Allowed files\n- `pytest.ini`")])
+        state = contract_state(store, project, "T-1", auto_plan=True)
+        assert "changed the contract scope" in state and "review the updated task" in state
+        assert store.task_contract("T-1")["digest"] == binding.digest
+    finally:
+        store.close()
 
 
 def test_governed_planning_recovers_advanced_baseline_and_ineligible_preference(tmp_path: Path):

@@ -202,6 +202,7 @@ from .task_sources import (
     GitHubOutboundSync,
     LocalBacklogSource,
     TaskSourceValidationError,
+    discover_for_admission,
     reconcile_project_spec_dependencies,
     sync_source,
     task_sources_from_config,
@@ -1251,7 +1252,7 @@ def _sync_all_sources(
     sync_source(store, _filter_targeted_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
                 preserve_existing_dependencies=preserve_existing_dependencies)
     for source in task_sources_from_config(config):
-        discovered = reconcile_project_spec_dependencies(source.discover(), project, integration_ref)
+        discovered = reconcile_project_spec_dependencies(discover_for_admission(store, source), project, integration_ref)
         sync_source(store, _filter_targeted_tasks(discovered, targeted_task_id),
                     preserve_existing_dependencies=preserve_existing_dependencies)
 
@@ -2070,8 +2071,8 @@ def command_run_window(args: argparse.Namespace) -> int:
     missing_source = _missing_github_task_source_check(config, project)
     if missing_source is not None:
         payload = {"preflight": [missing_source], "would_run": [], "left_alone": {}, "ok": False}
-        early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-        if not args.plan or args.report:
+        if not args.plan:
+            early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now(tz=UTC).astimezone():%Y%m%d-%H%M%S}.json"
             early_report.parent.mkdir(parents=True, exist_ok=True)
             early_report.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         if args.json:
@@ -2090,7 +2091,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     if not local and not base_ref.startswith("refs/heads/"):
         print(f"PR mode needs the integration branch to be a local branch (refs/heads/...), got {base_ref}; use --integration local or set integration_ref", file=sys.stderr)
         return 2
-    report_path = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
+    report_path = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now(tz=UTC).astimezone():%Y%m%d-%H%M%S}.json"
     options = WindowOptions(
         duration_seconds=duration,
         **merge_defaults,
@@ -2199,11 +2200,15 @@ def command_run_window(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(payload, indent=2, sort_keys=True))
             else:
-                for c in checks:
-                    print(f"[{'ok' if c.ok else 'FAIL' if c.fatal else 'warn'}] {c.name}: {c.detail}")
+                for check in checks:
+                    if args.verbose or not check.ok:
+                        status = "ok" if check.ok else "FAIL" if check.fatal else "warn"
+                        print(f"[{status}] {check.name}: {check.detail}")
+                        if not args.verbose and check.fix:
+                            print(f"  fix: {check.fix}")
                 print("would run: " + (", ".join(picked) or "nothing (no eligible work)"))
                 if skipped:
-                    print(format_left_alone(skipped))
+                    print(format_left_alone(skipped, verbose=args.verbose))
             return 0 if payload["ok"] else 2
         if not args.no_progress:  # progress goes to stderr, so the report (and --json) on stdout is unchanged
             from .progress import ProgressReporter, with_progress
@@ -2246,7 +2251,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True, default=str))
     else:
-        print(format_window_report(report))
+        print(format_window_report(report, verbose=args.verbose))
     if report.report_error:
         print(f"report not written: {report.report_error}", file=sys.stderr)
     return report.exit_code
@@ -6630,6 +6635,7 @@ def build_parser() -> argparse.ArgumentParser:
     window.add_argument("--allow-stale-runtime", action="store_true", help="Start even though the installed CLI is stale (development only; reported in the output)")
     window.add_argument("--plan", action="store_true", help="Read-only: run the preflight checks and show what would be picked, start nothing")
     window.add_argument("--report", metavar="PATH", help="Write the JSON report here (default: .stagemesh/reports/run-window/<timestamp>.json, created automatically)")
+    window.add_argument("--verbose", action="store_true", help="Show full terminal diagnostics, including all preflight and task exclusions")
     window.add_argument("--no-progress", action="store_true", help="Do not stream live progress lines to stderr")
     window.add_argument("--heartbeat", type=float, default=60.0, metavar="SECONDS", help="Seconds of silence before a running step prints a heartbeat line (default 60, 0 = off)")
     window.add_argument(

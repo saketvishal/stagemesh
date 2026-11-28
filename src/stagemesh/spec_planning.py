@@ -1785,6 +1785,9 @@ def _record_planning_approval_owned(
         raise PlanningApprovalRefusal(
             "task_identity_unbound", f"task {task_id} has no bound contract and baseline to approve against"
         )
+    source_problem = _source_revision_problem(store, project, task_id, contract)
+    if source_problem:
+        raise PlanningApprovalRefusal(APPROVAL_BINDING_STALE, source_problem, NEXT_REVISE_SPEC)
     contract_hash = str(contract["digest"])
     active = sorted(store.active_execution_kinds(task_id) & _APPROVAL_BLOCKING_EXECUTIONS)
     if active:
@@ -1963,6 +1966,26 @@ def check_accountable_approval(
     return decision
 
 
+def _source_revision_problem(store: Store, project: Path, task_id: str, record: Any) -> str | None:
+    from .auto_plan import AutoPlanError, source_contract_replacement
+    from .contracts import bound_contract_from_record
+
+    task = store.get_task(task_id)
+    if task is not None and task["source"] == "github" and task["source_id"] is not None:
+        source = store.source_state("github", str(task["source_id"]))
+        if "source_unavailable" in source:
+            return f"{source['source_unavailable']}; restore GitHub access and refresh the task source"
+    try:
+        bound = bound_contract_from_record(dict(record)).contract
+        if source_contract_replacement(store, project, task_id, bound) is not None:
+            return "task requirements changed; rerun the window to rebuild the plan"
+    except AutoPlanError as exc:
+        return f"{exc.message}; {exc.next_action}"
+    except (OSError, ValueError) as exc:
+        return f"could not verify the current task contract: {exc}"
+    return None
+
+
 def _boundary_decision(
     store: Store,
     project: Path,
@@ -1977,8 +2000,12 @@ def _boundary_decision(
     contract_hash: str | None,
     baseline_sha: str | None,
 ) -> AccountableApprovalDecision:
+    contract = store.task_contract(task_id)
+    if contract is not None:
+        problem = _source_revision_problem(store, project, task_id, contract)
+        if problem is not None:
+            return _approval_block(APPROVAL_BINDING_STALE, problem, NEXT_REVISE_SPEC)
     if contract_hash is None:
-        contract = store.task_contract(task_id)
         contract_hash = str(contract["digest"]) if contract is not None else None
     if baseline_sha is None:
         baseline_sha = store.task_baseline(task_id)

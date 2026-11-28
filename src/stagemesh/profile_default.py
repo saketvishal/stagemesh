@@ -170,7 +170,11 @@ def ensure_profile(project: Path, test_command: Sequence[str] | None = None) -> 
         parse_profile(payload)  # never write a profile this version would reject
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.link(tmp, path)  # fails if a profile appeared meanwhile, so a concurrent init cannot be overwritten
+        # Both operations fail if a profile appeared meanwhile.
+        if os.name == "nt":
+            os.rename(tmp, path)
+        else:
+            os.link(tmp, path)
     except FileExistsError:
         return "kept", str(path)
     except (OSError, ProfileError) as exc:
