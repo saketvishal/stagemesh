@@ -1564,16 +1564,18 @@ def test_cli_help_shows_the_defaults(capsys: pytest.CaptureFixture[str]) -> None
     assert "pr (default" in out and ".stagemesh/reports/run-window/<timestamp>.json" in out
 
 
-def test_cli_default_report_path_is_auto_created(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store, project = make_store(tmp_path, ["1"])
+def test_cli_default_report_path_is_created_only_for_a_real_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, project = make_store(tmp_path, [])
     store.close()
     monkeypatch.setattr(rw, "check_runtime", lambda project: FRESH)
+    argv = ["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--json"]
+    report_dir = project / ".stagemesh" / "reports" / "run-window"
 
-    cli_module.main(["--project", str(project), "run-window", "--plan", "--json"])
+    cli_module.main([*argv, "--plan"])
+    assert not report_dir.exists()
 
-    # --plan is read-only, but its preflight proves the default report location is creatable
-    reports = list((project / ".stagemesh" / "reports" / "run-window").glob("*.json"))
-    assert len(reports) == 1
+    cli_module.main(argv)
+    assert len(list(report_dir.glob("*.json"))) == 1
 
 
 @pytest.mark.parametrize("strict", [False, True])

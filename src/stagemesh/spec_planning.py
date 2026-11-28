@@ -1785,16 +1785,16 @@ def _record_planning_approval_owned(
         raise PlanningApprovalRefusal(
             "task_identity_unbound", f"task {task_id} has no bound contract and baseline to approve against"
         )
-    source_problem = _source_revision_problem(store, project, task_id, contract)
-    if source_problem:
-        raise PlanningApprovalRefusal(APPROVAL_BINDING_STALE, source_problem, NEXT_REVISE_SPEC)
-    contract_hash = str(contract["digest"])
     active = sorted(store.active_execution_kinds(task_id) & _APPROVAL_BLOCKING_EXECUTIONS)
     if active:
         raise PlanningApprovalRefusal(
             "execution_active",
             f"task {task_id} has active {', '.join(kind.lower() for kind in active)} execution; approve after it finishes",
         )
+    source_problem = _source_revision_problem(store, project, task_id, contract)
+    if source_problem:
+        raise PlanningApprovalRefusal(APPROVAL_BINDING_STALE, source_problem, NEXT_REVISE_SPEC)
+    contract_hash = str(contract["digest"])
 
     spec_payload, _ = load_planning_artifacts(project, task_id)
     challenge_payload = load_planning_challenge(project, task_id)
@@ -1971,10 +1971,13 @@ def _source_revision_problem(store: Store, project: Path, task_id: str, record: 
     from .contracts import bound_contract_from_record
 
     task = store.get_task(task_id)
-    if task is not None and task["source"] == "github" and task["source_id"] is not None:
-        source = store.source_state("github", str(task["source_id"]))
-        if "source_unavailable" in source:
-            return f"{source['source_unavailable']}; restore GitHub access and refresh the task source"
+    if task is None or task["source_id"] is None:
+        return None
+    source = store.source_state(str(task["source"]), str(task["source_id"]))
+    if "source_unavailable" in source:
+        return f"{source['source_unavailable']}; restore GitHub access and refresh the task source"
+    if "source_revision" not in source:
+        return None
     try:
         bound = bound_contract_from_record(dict(record)).contract
         if source_contract_replacement(store, project, task_id, bound) is not None:

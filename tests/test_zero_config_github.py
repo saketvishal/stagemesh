@@ -606,8 +606,9 @@ def test_init_preserves_explicit_github_classification_opt_out(tmp_path: Path) -
     assert migrated["task_sources"] == []
 
 
-def test_run_window_unmigratable_missing_source_refuses_with_one_fix_and_writes_report(
-    tmp_path: Path, monkeypatch, capsys
+@pytest.mark.parametrize("preview", [False, True])
+def test_run_window_unmigratable_missing_source_refuses_with_one_fix(
+    tmp_path: Path, monkeypatch, capsys, preview: bool,
 ) -> None:
     project = _github_project(tmp_path)
     (project / ".stagemesh").mkdir()
@@ -615,15 +616,19 @@ def test_run_window_unmigratable_missing_source_refuses_with_one_fix_and_writes_
         json.dumps({"github": {"owner": "acme", "repo": "widgets"}}), encoding="utf-8"
     )
     monkeypatch.setattr(cli_module, "_ensure_default_github_task_source", lambda project: False)
-    report = tmp_path / "plan.json"
+    report = tmp_path / "window.json"
 
-    code = cli_module.main(["--project", str(project), "run-window", "--plan", "--json", "--report", str(report)])
+    options = ["--plan"] if preview else []
+    code = cli_module.main(["--project", str(project), "run-window", *options, "--json", "--report", str(report)])
 
     payload = json.loads(capsys.readouterr().out)
     failed = [check for check in payload["preflight"] if not check["ok"] and check["fatal"]]
     assert code == 2
     assert [check["fix"] for check in failed] == ["stagemesh init"]
-    assert json.loads(report.read_text(encoding="utf-8")) == payload
+    if preview:
+        assert not report.exists()
+    else:
+        assert json.loads(report.read_text(encoding="utf-8")) == payload
 
 
 @pytest.mark.parametrize("sources", [[], [{"name": "local", "type": "json", "path": ".stagemesh/backlog.json"}]])
