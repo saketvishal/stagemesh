@@ -132,6 +132,22 @@ Release rule:
    process ownership. Keep the previous verified wheel for rollback; inspect
    persisted-state compatibility before downgrading and preserve state backups.
 
+Before replacing a development runtime, record its `stagemesh --version` build
+commit and inventory any supported project settings or behavior carried by local
+patches. Carry those patches into reviewed StageMesh source before qualifying a
+successor. Run `python scripts/development_journey_acceptance.py` on the exact
+replacement revision. It installs that wheel, checks both planning approval
+modes and drives the operator approval workflow. The governed planning CI suite
+checks approved-spec authorization, independent challenge, and PR publication.
+Treat a compatibility failure as a release blocker unless the owner approves
+the behavior change and its migration.
+
+The unpublished dev6 runtime inferred `approved-spec` for some governed GitHub
+projects when the key was omitted. The published default is `operator`. For
+those development installations, verify the effective approval mode on both
+builds and have the project owner explicitly select the intended mode before
+switching. `stagemesh config --json` reports the effective mode on the candidate.
+
 ## Version 0.3.0: focused defaults in every repository
 
 All implementation and review providers receive focused-reading and proportional

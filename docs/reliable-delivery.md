@@ -163,6 +163,12 @@ are omitted, and the whole policy remains disabled by default.
 
 ## Accountable planning approval
 
+A governed GitHub project can set `planning_gate.plan_approval` to `approved-spec`. StageMesh checks the
+current implementation and governing issues, the exact specification commit in the task baseline, and
+the merge by the configured `github:<owner-login>` approver. The planner and independent challenger
+must both produce successful receipts for those inputs. StageMesh rechecks the binding before review,
+integration, and PR publication. Use `operator` for per-plan approval receipts. This is the default.
+
 A project that sets `planning_gate.approval_authority` in its protected project-root `.stagemesh/config.json`
 (`{"version":1,"authority_id":"...","approver_id":"..."}`, strict, lowercase identity grammar, no extra keys) makes approval an
 explicit operator action: `stagemesh approve-planning --task <id>`. It requires the approved-spec gate, and also the accepted

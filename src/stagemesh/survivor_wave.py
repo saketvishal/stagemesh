@@ -238,6 +238,7 @@ class WaveHooks:
     leftover: Callable[[str], tuple[int, int]] = lambda task_id: (0, 0)
     retarget: Callable[[str], WaveHooks] | None = None
     on_capacity: Callable[[dict[str, Any]], None] | None = None
+    verify_publication: Callable[[list[TaskRecord]], None] | None = None
 
 
 def _safe_state(hooks: WaveHooks) -> RepoState | None:
@@ -789,6 +790,8 @@ def run_wave(
             halt(reason)
         else:
             try:
+                if hooks.verify_publication is not None:
+                    hooks.verify_publication(done_records)
                 combined.pr_url = hooks.open_pr(combined)  # type: ignore[misc]
             except Exception as exc:  # noqa: BLE001 - retain verified work for a normal delivery retry
                 combined.pr_error = f"{type(exc).__name__}: {exc}"
@@ -863,6 +866,8 @@ def run_wave(
                     halt(reason)
             else:
                 try:
+                    if hooks.verify_publication is not None:
+                        hooks.verify_publication([record])
                     record.pr_url = hooks.open_pr(record)  # type: ignore[misc]
                 except Exception as exc:  # noqa: BLE001 - retain verified work for a normal delivery retry
                     record.pr_error = f"{type(exc).__name__}: {exc}"

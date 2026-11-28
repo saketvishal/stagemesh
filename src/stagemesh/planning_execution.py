@@ -16,9 +16,16 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from .approved_project_spec import (
+    APPROVED_SPEC_REQUIRED,
+    ApprovedProjectSpec,
+    approved_project_spec,
+    plan_scope_problem,
+)
+from .auto_plan import AutoPlanError, proposed_contract
 from .concurrency import IntegrationLockTimeout
 from .config import StageMeshConfig
-from .contracts import _matches, bound_contract_from_record
+from .contracts import _matches, bound_contract_from_record, parse_contract, task_contract_path
 from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import CallRecorder
 from .execution import (
@@ -205,6 +212,20 @@ def governed_pickup_error(
     """Only require live providers for planning work that remains to be done."""
     contract = store.task_contract(task_id)
     contract_hash = str(contract["digest"]) if contract is not None else None
+    project_spec_digest = None
+    if config.plan_approval == "approved-spec":
+        try:
+            if contract is not None:
+                task_contract = bound_contract_from_record(dict(contract)).contract
+            elif (path := task_contract_path(project, task_id)) is not None:
+                task_contract = parse_contract(json.loads(path.read_text(encoding="utf-8")))
+            else:
+                task_contract = parse_contract(proposed_contract(store, project, task_id)[0])
+            project_spec_digest = approved_project_spec(
+                store, project, task_id, task_contract, baseline_sha or GitWorkspace(project).head(), config,
+            ).digest
+        except (AutoPlanError, GitError, OSError, ValueError) as exc:
+            return PlanningExecutionError(APPROVED_SPEC_REQUIRED, str(exc))
     approved = check_accountable_approval(
         store, project, task_id, BOUNDARY_PICKUP, contract_hash=contract_hash, baseline_sha=baseline_sha,
         record_refusal=False,
@@ -220,6 +241,10 @@ def governed_pickup_error(
             plan_digest = plan.digest
             plan_baseline = plan.spec.baseline_sha
             planner = _trusted_receipt(store, PLANNER_RECEIPT, task_id, plan_digest)
+            if project_spec_digest is not None and (planner or {}).get("project_spec_digest") != project_spec_digest:
+                if store.latest_candidate(task_id) is not None:
+                    return PlanningExecutionError(APPROVED_SPEC_REQUIRED, "approved inputs changed after implementation; review the preserved candidate")
+                return governed_planning_error(store, config, task_id=task_id, pool=pool)
             challenge = load_planning_challenge(project, task_id)
             if planner is not None and challenge is not None:
                 frozen = freeze_planning_challenge(challenge)
@@ -232,6 +257,7 @@ def governed_pickup_error(
                         and _receipt_matches(planner, provider=str(planner["provider"]), baseline_sha=plan_baseline, contract_hash=contract_hash)
                         and _receipt_matches(receipt, provider=str(receipt["provider"]), baseline_sha=plan_baseline, contract_hash=contract_hash)
                         and _independent_challenge_roles(frozen.challenge, planner, receipt)
+                        and (project_spec_digest is None or receipt.get("project_spec_digest") == project_spec_digest)
                         and _decision_inputs_unchanged(project, plan.spec, baseline_sha, contract)
                     ):
                         return PlanningExecutionError(
@@ -253,16 +279,18 @@ def governed_pickup_error(
 
 def _retire_stale_governed_plan(
     store: Store, project: Path, task_id: str, payload: dict[str, Any],
-    baseline_sha: str, contract_hash: str,
+    baseline_sha: str, contract_hash: str, project_spec_digest: str | None = None,
 ) -> bool:
     """Archive the previous baseline's exact artifacts before making any of them inactive."""
     try:
         frozen = freeze_planning_spec(payload)
     except PlanningSpecError:
         return False  # existing validation reports the malformed artifact
-    if (frozen.spec.baseline_sha, frozen.spec.contract_hash) == (baseline_sha, contract_hash):
-        return False
     receipt = _trusted_receipt(store, PLANNER_RECEIPT, task_id, frozen.digest)
+    if (frozen.spec.baseline_sha, frozen.spec.contract_hash) == (baseline_sha, contract_hash) and (
+        project_spec_digest is None or (receipt or {}).get("project_spec_digest") == project_spec_digest
+    ):
+        return False
     if receipt is None or not _receipt_matches(
         receipt, provider=str(receipt["provider"]), baseline_sha=frozen.spec.baseline_sha,
         contract_hash=frozen.spec.contract_hash,
@@ -318,6 +346,15 @@ def ensure_executed_planning(
             admission = stage_dispatch_lock(database, task_id).hold(f"planning:{task_id}")
         with admission:
             entered = True
+            project_spec = None
+            if config.plan_approval == "approved-spec":
+                try:
+                    project_spec = approved_project_spec(
+                        store, project, task_id, parse_contract(json.loads(contract_json)),
+                        baseline_sha, config, record=True,
+                    )
+                except (GitError, OSError, ValueError) as exc:
+                    raise PlanningExecutionError(APPROVED_SPEC_REQUIRED, str(exc)) from exc
             _ensure_executed_planning_owned(
                 store,
                 project,
@@ -328,6 +365,7 @@ def ensure_executed_planning(
                 config,
                 governed_planning_pool(config, live_acceptance=live_acceptance)
                 if config.governance_profile == "governed-sdd" else None,
+                project_spec,
             )
     except (IntegrationLockTimeout, OSError) as exc:
         if entered:
@@ -347,6 +385,7 @@ def _ensure_executed_planning_owned(
     baseline_sha: str,
     config: StageMeshConfig,
     pool: ProviderPool | None = None,
+    project_spec: ApprovedProjectSpec | None = None,
 ) -> None:
     """Produce missing evidence and preserve a governed plan when its bindings expire."""
     try:
@@ -355,6 +394,17 @@ def _ensure_executed_planning_owned(
     except (PlanningChallengeRefreshRefusal, PlanningRevisionRefusal) as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
     spec_payload, _approval = load_planning_artifacts(project, task_id)
+    project_spec_digest = project_spec.digest if project_spec is not None else None
+    spec_prompt = project_spec.prompt if project_spec is not None else ""
+    contract = parse_contract(json.loads(contract_json)) if project_spec is not None else None
+
+    def freeze_plan(payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        frozen, normalized = _freeze_planner(payload, contract_hash, baseline_sha, project)
+        if project_spec is not None and contract is not None:
+            problem = plan_scope_problem(contract, project_spec, frozen.spec.affected_paths)
+            if problem is not None:
+                raise PlanningExecutionError("planner_invalid", problem)
+        return frozen, normalized
     spec_path, _ = planning_artifact_paths(project, task_id)
     if spec_payload is None and spec_path.is_file():
         raise PlanningExecutionError(
@@ -363,9 +413,15 @@ def _ensure_executed_planning_owned(
     if pool is not None and spec_payload is not None:
         frozen = validate_planning_spec(spec_payload)[0]
         stale = frozen is not None and (frozen.baseline_sha, frozen.contract_hash) != (baseline_sha, contract_hash)
+        if frozen is not None and project_spec is not None:
+            prior = _trusted_receipt(store, PLANNER_RECEIPT, task_id, freeze_planning_spec(spec_payload).digest)
+            changed = (prior or {}).get("project_spec_digest") != project_spec_digest
+            if changed and store.latest_candidate(task_id) is not None:
+                raise PlanningExecutionError(APPROVED_SPEC_REQUIRED, "approved inputs changed after implementation; review the preserved candidate")
+            stale = stale or changed
         if stale:
             _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True)
-            if _retire_stale_governed_plan(store, project, task_id, spec_payload, baseline_sha, contract_hash):
+            if _retire_stale_governed_plan(store, project, task_id, spec_payload, baseline_sha, contract_hash, project_spec_digest):
                 spec_payload = None
     if spec_payload is None and (pool is not None or config.planner_provider is not None):
         if pool is None:
@@ -378,8 +434,8 @@ def _ensure_executed_planning_owned(
         task = store.get_task(task_id)
         planned, execution = _run_planning_candidates(
             store, project, task_id, baseline_sha, providers, "planner",
-            _planner_prompt(task_id, str(task["title"]), contract_json),
-            lambda _adapter, payload: _freeze_planner(payload, contract_hash, baseline_sha, project),
+            _planner_prompt(task_id, str(task["title"]), contract_json) + spec_prompt,
+            lambda _adapter, payload: freeze_plan(payload),
             protocol_role="planner", pool=pool,
         )
         frozen, normalized = planned
@@ -391,6 +447,7 @@ def _ensure_executed_planning_owned(
             contract_hash,
             frozen.digest,
             execution,
+            project_spec_digest=project_spec_digest,
         )
         _write_new(spec_path, json.dumps(normalized, sort_keys=True, separators=(",", ":")))
         spec_payload = normalized
@@ -405,6 +462,8 @@ def _ensure_executed_planning_owned(
             store, config, pool, PLANNER_RECEIPT, task_id, frozen_spec.digest,
             config.planner_provider, baseline_sha, contract_hash,
         )
+        if project_spec_digest is not None and planner.get("project_spec_digest") != project_spec_digest:
+            raise PlanningExecutionError("planner_execution_unverified", "saved plan is missing execution evidence for the approved specification")
 
     if pool is None and not (config.require_plan_challenge and config.challenger_provider):
         return
@@ -441,6 +500,8 @@ def _ensure_executed_planning_owned(
             store, config, pool, CHALLENGER_RECEIPT, task_id, frozen_existing.digest,
             config.challenger_provider, baseline_sha, contract_hash, spec_hash=frozen_spec.digest,
         )
+        if project_spec_digest is not None and challenger.get("project_spec_digest") != project_spec_digest:
+            raise PlanningExecutionError("challenger_execution_unverified", "saved challenge is missing execution evidence for the approved specification")
         if pool is not None and not _independent_challenge_roles(frozen_existing.challenge, planner, challenger):
             raise PlanningExecutionError("planning_roles_not_independent", "planning receipts are not independent")
         revision_count = automatic_planning_revision_count(
@@ -463,8 +524,8 @@ def _ensure_executed_planning_owned(
                 _planner_revision_prompt(
                     task_id, str(task["title"]), frozen_spec.canonical_json,
                     frozen_existing.canonical_json, contract_json,
-                ),
-                lambda _adapter, payload: _freeze_planner(payload, contract_hash, baseline_sha, project),
+                ) + spec_prompt,
+                lambda _adapter, payload: freeze_plan(payload),
                 protocol_role="planner", pool=pool,
             )
             revised_frozen, revised_normalized = revised
@@ -476,6 +537,7 @@ def _ensure_executed_planning_owned(
                 contract_hash,
                 revised_frozen.digest,
                 execution,
+                project_spec_digest=project_spec_digest,
             )
             try:
                 publish_automatic_planning_revision(
@@ -497,6 +559,7 @@ def _ensure_executed_planning_owned(
                 baseline_sha,
                 config,
                 pool,
+                project_spec,
             )
         return
     providers = (
@@ -512,7 +575,7 @@ def _ensure_executed_planning_owned(
         _challenger_prompt(
             task_id, frozen_spec.canonical_json, contract_json,
             automatic_planning_revision_count(store, task_id, frozen_spec.digest),
-        ),
+        ) + spec_prompt,
         lambda adapter, payload: _freeze_challenge(
             payload, frozen_spec.digest, str(planner["provider"]), adapter.name
         ),
@@ -528,6 +591,7 @@ def _ensure_executed_planning_owned(
         execution,
         planning_spec_hash=frozen_spec.digest,
         review_protocol_version=PLANNING_CHALLENGE_REVIEW_PROTOCOL_VERSION,
+        project_spec_digest=project_spec_digest,
     )
     _write_new(challenge_path, frozen_challenge.canonical_json)
     if (
@@ -543,6 +607,7 @@ def _ensure_executed_planning_owned(
             baseline_sha,
             config,
             pool,
+            project_spec,
         )
 
 
@@ -1162,6 +1227,7 @@ def _record_receipt(
     *,
     planning_spec_hash: str | None = None,
     review_protocol_version: int | None = None,
+    project_spec_digest: str | None = None,
 ) -> None:
     store.add_audit_event(
         event_type,
@@ -1177,6 +1243,7 @@ def _record_receipt(
             "execution_id": execution["execution_id"],
             "provider_invoked": True,
             "review_protocol_version": review_protocol_version,
+            "project_spec_digest": project_spec_digest,
         },
     )
 
@@ -1244,6 +1311,7 @@ def _latest_receipt(
                 "contract_digest",
                 "provider_invoked",
                 "review_protocol_version",
+                "project_spec_digest",
             )
         }
     return None

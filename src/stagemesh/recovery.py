@@ -1328,6 +1328,8 @@ def _planning_summary(store: Store, project: Path, task_id: str) -> dict[str, An
         "reason": "" if required else "the approved-spec gate is disabled",
         "approved_scope": [],
     }
+    if config.plan_approval == "approved-spec":
+        summary["plan_approval"] = config.plan_approval
     if not required:
         return summary
     contract = store.task_contract(task_id)
@@ -1343,7 +1345,19 @@ def _planning_summary(store: Store, project: Path, task_id: str) -> dict[str, An
         baseline_sha=baseline,
         require_challenge=challenge_required,
         challenge_payload=challenge_payload,
+        require_operator_approval=config.plan_approval != "approved-spec",
     )
+    if decision.allowed and config.plan_approval == "approved-spec":
+        from .spec_planning import BOUNDARY_PICKUP, check_accountable_approval
+
+        trusted = check_accountable_approval(store, project, task_id, BOUNDARY_PICKUP, record_refusal=False)
+        if trusted is None or not trusted.allowed:
+            summary.update(
+                status="blocked",
+                reason=trusted.detail if trusted is not None else "project specification approval is unavailable",
+                next_action=trusted.next_action if trusted is not None else "verify_approved_spec",
+            )
+            return summary
     statuses = {
         NEXT_WRITE_SPEC: "missing" if spec_payload is None else "invalid",
         NEXT_RESOLVE_DECISIONS: "needs-decision",

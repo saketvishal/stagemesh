@@ -1056,6 +1056,8 @@ class Reviewer:
                             bound.digest,
                             bound.baseline_sha,
                             require_challenge=planning_config.require_plan_challenge,
+                            store=store,
+                            plan_approval=planning_config.plan_approval,
                         )
                         if planning is not None:
                             planning_json, planning_digest = planning

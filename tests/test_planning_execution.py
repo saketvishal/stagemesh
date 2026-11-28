@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import shlex
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,10 +13,12 @@ from test_run_ready import _project, _run
 from test_spec_planning_gate import _challenge, _contract_digest, _spec
 
 import stagemesh.cli as cli_module
+from stagemesh import approved_project_spec as project_spec_module
 from stagemesh.config import ConfigValidationError, load_config
 from stagemesh.contract_binding import bind_task_contract
 from stagemesh.domain import ExecutionKind, ExecutionStatus
 from stagemesh.git import GitWorkspace
+from stagemesh.github import GitHubResult
 from stagemesh.persistence import Store
 from stagemesh.planning_execution import (
     CHALLENGER_RECEIPT,
@@ -26,7 +31,7 @@ from stagemesh.planning_execution import (
 )
 from stagemesh.recovery import task_doctor
 from stagemesh.review_identity import command_snapshot
-from stagemesh.run_window import WindowOptions, planned_selection, run_window
+from stagemesh.run_window import Check, WindowOptions, planned_selection, run_window
 from stagemesh.runtime_freshness import RuntimeFreshness
 from stagemesh.spec_planning import (
     CONTRACT_AWARE_CHALLENGE_CUTOVER_EPOCH,
@@ -47,7 +52,8 @@ from stagemesh.spec_planning import (
     publish_automatic_planning_revision,
     retire_planning_challenge,
 )
-from stagemesh.survivor_wave import INTEGRATION_LOCAL, STAGING_REF, RunResult, WaveHooks
+from stagemesh.survivor_wave import INTEGRATION_LOCAL, STAGING_REF, RepoState, RunResult, WaveHooks
+from stagemesh.task_sources import ConfiguredGitHubTaskSource, DiscoveredTask
 
 PROVIDER = r'''
 import json, pathlib, sys
@@ -55,14 +61,22 @@ mode = sys.argv[1]
 prompt = sys.stdin.read()
 if mode == "mutate":
     pathlib.Path("README.md").write_text("provider-local mutation\n", encoding="utf-8")
-if mode in {
+if mode.startswith("approved-spec-") and "Accepted planning context for this exact contract" in prompt:
+    assert "Incorporate independent review findings" in prompt
+    assert pathlib.Path("README.md").read_text(encoding="utf-8") == "delivered\n"
+    print(json.dumps({"decision": "PASS"}))
+elif mode in {
     "planner",
+
     "mutate",
     "wrapped-planner",
     "aggregate-planner",
     "invalid-revision-spec-refs",
     "always-invalid-spec-refs",
+    "approved-spec-planner",
 }:
+    if mode == "approved-spec-planner":
+        assert "# Owner-approved project requirements" in prompt
     payload = {
         "behavior": ["Keep the requested behavior bounded"],
         "non_goals": ["Do not widen the contract"],
@@ -166,6 +180,22 @@ elif mode == "revise-twice-until-updated":
         "findings": [] if converged else [{"kind": "scope-risk", "summary": "Resolve the remaining blocker"}],
         "required_decisions": [],
     }))
+elif mode == "approved-spec-challenger":
+    assert "# Owner-approved project requirements" in prompt
+    converged = "Incorporate independent review findings" in prompt
+    print(json.dumps({
+        "verdict": "accept" if converged else "revise",
+        "findings": [] if converged else [{"kind": "missing-test", "summary": "Verify the requested output"}],
+        "required_decisions": [],
+    }))
+elif mode == "approved-spec-implementer":
+    assert "Incorporate independent review findings" in prompt
+    pathlib.Path("README.md").write_text("delivered\n", encoding="utf-8")
+    print("Implemented bounded change")
+elif mode == "approved-spec-reviewer":
+    assert "Incorporate independent review findings" in prompt
+    assert pathlib.Path("README.md").read_text(encoding="utf-8") == "delivered\n"
+    print(json.dumps({"decision": "PASS"}))
 elif mode == "authentication-failed":
     print("login required", file=sys.stderr)
     raise SystemExit(1)
@@ -1396,6 +1426,230 @@ def test_governed_source_scope_change_cannot_reuse_generated_approval(tmp_path: 
         assert store.task_contract("T-1")["digest"] == binding.digest
     finally:
         store.close()
+
+
+class _SpecSource(ConfiguredGitHubTaskSource):
+    name = "fixture"
+    last_status = "OK"
+
+    def __init__(self, tasks: list[DiscoveredTask]):
+        self.tasks = tasks
+
+    def discover(self) -> list[DiscoveredTask]:
+        return self.tasks
+
+
+def _project_spec_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merger: str = "owner"):
+    script = _script(tmp_path)
+    settings = _governed_config(script)
+    settings["github"] = {"owner": "test", "repo": "project"}
+    settings["task_sources"] = [{"type": "github", "name": "fixture"}]
+    settings["planning_gate"]["plan_approval"] = "approved-spec"
+    settings["planning_gate"]["approval_authority"]["approver_id"] = "github:owner"
+    settings["integration_ref"] = "refs/heads/wave/staging"
+    settings["providers"] = {
+        provider: {
+            "command": shlex.join([sys.executable, str(script), f"approved-spec-{provider}"]),
+            "capabilities": [capability],
+        }
+        for provider, capability in (
+            ("planner", "REVIEW"), ("challenger", "REVIEW"),
+            ("implementer", "IMPLEMENT"), ("reviewer", "REVIEW"),
+        )
+    }
+    settings["authorization"]["unattended_providers"] = list(settings["providers"])
+    settings["routing"]["pools"] = {"IMPLEMENT": ["implementer"], "REVIEW": ["planner", "challenger", "reviewer"]}
+    project = _project(tmp_path, [], config=settings)
+    git = GitWorkspace(project)
+    git.run("branch", "-M", "main")
+    (project / "SPEC.md").write_text("# Owner-approved project requirements\nUpdate README.md.\n", encoding="utf-8")
+    git.run("add", "SPEC.md")
+    git.run("commit", "-m", "Publish approved specification")
+    commit = git.head()
+    issue = (
+        f"Governing specification issue: #46\nApproved specification commit: `{commit}` "
+        "([merged PR #23](https://github.com/test/project/pull/23))"
+    )
+    source = _SpecSource([
+        DiscoveredTask("github", "4", "Update README", True, "OPEN", body=issue, labels=("stagemesh:ready",)),
+        DiscoveredTask("github", "46", "Approved specification", False, "CLOSED", body=(
+            f"Specification for implementation: #4\nStageMesh status: DONE\nPR #23 merged at `{commit}`."
+        )),
+    ])
+    monkeypatch.setattr(cli_module, "task_sources_from_config", lambda _config: [source])
+    monkeypatch.setattr("stagemesh.task_sources.task_sources_from_config", lambda _config: [source])
+    monkeypatch.setattr(
+        project_spec_module.GitHubClient, "pull_request",
+        lambda _client, number: GitHubResult("OK", {
+            "merged": number == 23, "merge_commit_sha": commit, "merged_by": {"login": merger},
+            "body": "Publishes specification #46",
+        }),
+    )
+    (project / ".stagemesh" / "contracts" / "4.json").write_text(json.dumps({
+        "objective": issue,
+        "allowed_files": ["README.md"],
+        "required_tests": [{
+            "name": "readme",
+            "command": [sys.executable, "-c", "from pathlib import Path; assert Path('README.md').read_text() == 'delivered\\n'"],
+        }],
+    }), encoding="utf-8")
+    return project, source
+
+
+def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, source = _project_spec_case(tmp_path, monkeypatch)
+    config_path = project / ".stagemesh" / "config.json"
+    approved_mode = config_path.read_text(encoding="utf-8")
+    operator_mode = json.loads(approved_mode)
+    operator_mode["planning_gate"]["plan_approval"] = "operator"
+    for role in ("planner", "challenger"):
+        operator_mode["providers"][role]["command"] = shlex.join([sys.executable, str(_script(tmp_path)), role])
+    config_path.write_text(json.dumps(operator_mode), encoding="utf-8")
+    _, old_run = _run(project, "--task", "4")
+    assert old_run["stop_reason"] == "REFUSED:approval_missing", old_run
+    prior_plan, _ = load_planning_artifacts(project, "4")
+    config_path.write_text(approved_mode, encoding="utf-8")
+    git = GitWorkspace(project)
+    original = git.head()
+    git.run("branch", "wave/staging")
+    published: list[str] = []
+
+    def run_child(task_id: str, max_steps: int) -> RunResult:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli_module.main([
+                "--project", str(project), "run-ready", "--task", task_id, "--json", "--max-steps", str(max_steps),
+            ])
+        result = json.loads(output.getvalue())
+        return RunResult(result["stop_reason"], result["message"], code)
+
+    def open_pr(record) -> str:
+        candidate = record.integrated_candidate
+        assert candidate == git.run("rev-parse", STAGING_REF).stdout.strip()
+        assert git.run("show", f"{candidate}:README.md").stdout == "delivered\n"
+        published.append(candidate)
+        return "https://github.com/test/project/pull/24"
+
+    monkeypatch.setattr("stagemesh.survivor_wave.git_gh_pr_opener", lambda *_args, **_kwargs: open_pr)
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        store.migrate()
+        config = load_config(project)
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        production_hooks = cli_module._wave_hooks(
+            project, store, base_ref="refs/heads/main", staging_ref=STAGING_REF,
+            advance_ref=STAGING_REF, local=False, no_pr=False,
+        )
+        report = run_window(
+            store, project, config,
+            WindowOptions(tasks=["4"], max_tasks=1, max_steps_per_task=8, open_prs=True),
+            WaveHooks(
+                run_child, lambda _task: {}, open_pr=production_hooks.open_pr,
+                target_sha=lambda: git.run("rev-parse", STAGING_REF).stdout.strip(),
+                is_ancestor=lambda before, after: git.run("merge-base", "--is-ancestor", before, after, check=False).returncode == 0,
+                repo_state=lambda: RepoState(main_ref="main", main_sha=git.head(), origin_sha=original, relation="in_sync"),
+                main_sha=git.head,
+                verify_publication=production_hooks.verify_publication,
+            ),
+            base_ref="refs/heads/main", staging_ref=STAGING_REF,
+            runtime=RuntimeFreshness(running_from="source"),
+            list_prs=lambda _project: [],
+            live_baseline=Check("repo", True, "fixture main is current", revision=original),
+        )
+        assert report.ok and len(published) == 1, json.dumps(report.to_dict())
+        assert report.tasks[0].landing == "pr_opened"
+        assert not store.planning_approval_receipts("4")
+        assert len(list(store.task_audit_events(PLANNER_RECEIPT, "4"))) == 3
+        assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 3
+        assert len(list(store.task_audit_events("planning.project_spec_verified", "4"))) == 1
+        guard = production_hooks.verify_publication
+        assert guard is not None
+        source.tasks[0] = replace(source.tasks[0], body=source.tasks[0].body + "\nAdditional requirement.")
+        with pytest.raises(RuntimeError, match="cannot publish under the current planning approval policy"):
+            guard([report.tasks[0]])
+        assert len(published) == 1
+    history = project / ".stagemesh" / "planning" / "history"
+    assert prior_plan in [json.loads(path.read_text(encoding="utf-8")) for path in history.glob("4.spec.*.stale.json")]
+    assert git.head() == original
+    spec, approval = load_planning_artifacts(project, "4")
+    assert approval is None
+    assert spec is not None and "Incorporate independent review findings" in spec["behavior"]
+    assert load_planning_challenge(project, "4")["verdict"] == "accept"
+
+
+@pytest.mark.parametrize("problem", ["non-owner-merge", "missing-source", "changed-spec"])
+def test_governed_approved_spec_refuses_before_planner_or_implementation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str,
+) -> None:
+    project, source = _project_spec_case(tmp_path, monkeypatch, merger="other" if problem == "non-owner-merge" else "owner")
+    if problem == "missing-source":
+        source.tasks.pop()
+    elif problem == "changed-spec":
+        (project / "SPEC.md").write_text("Unapproved change\n", encoding="utf-8")
+        git = GitWorkspace(project)
+        git.run("add", "SPEC.md")
+        git.run("commit", "-m", "Change specification without updating approval")
+    code, result = _run(project, "--task", "4")
+    assert code != 0 and result["stop_reason"] == "REFUSED:planning_execution", result
+    assert result["detail"]["next_action"] == "approved_project_spec_required"
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+
+
+def test_governed_approved_spec_binds_same_pin_source_updates_and_rejects_scope_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, source = _project_spec_case(tmp_path, monkeypatch)
+    config = load_config(project)
+    baseline = GitWorkspace(project).head()
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        store.migrate()
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        contract = bind_task_contract(store, project, "4", baseline).contract
+        original = project_spec_module.approved_project_spec(store, project, "4", contract, baseline, config)
+        original_issue = source.tasks[0]
+        source.tasks[0] = replace(original_issue, body=original_issue.body + "\n\n## Outcome\nInclude an approved scenario.")
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        updated = project_spec_module.approved_project_spec(store, project, "4", contract, baseline, config)
+        assert updated.digest != original.digest
+        assert "Include an approved scenario." in updated.prompt
+        with pytest.raises(project_spec_module.ApprovedProjectSpecError, match="documents outside"):
+            project_spec_module.approved_project_spec(
+                store, project, "4", replace(contract, spec_refs=("README.md",)), baseline, config,
+            )
+        source.tasks[0] = replace(original_issue, body=original_issue.body + "\n\n## Allowed files\n- `src/tool.py`")
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        with pytest.raises(project_spec_module.ApprovedProjectSpecError, match="explicit file scope"):
+            project_spec_module.approved_project_spec(store, project, "4", contract, baseline, config)
+
+
+def test_governed_approved_spec_preview_can_use_an_unwritten_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    contract = project / ".stagemesh" / "contracts" / "4.json"
+    contract.unlink()
+    (project / "package.json").write_text('{"scripts": {"test": "node --test"}}', encoding="utf-8")
+    config_path = project / ".stagemesh" / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["integration_ref"] = "refs/heads/main"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr("stagemesh.run_window._remote_baseline", lambda *_args, **_kwargs: GitWorkspace(project).head())
+    assert cli_module.main(["--project", str(project), "config", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["planning_gate"]["plan_approval"] == "approved-spec"
+    cli_module.main(["--project", str(project), "run-window", "--plan", "--pr-only", "--no-progress", "--tasks", "4", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["would_run"] == ["4"], report
+    assert not contract.exists()
+    assert not (project / ".stagemesh" / "stagemesh.sqlite3").exists()
+
+
+def test_governed_approved_spec_cannot_publish_through_alternate_delivery(tmp_path: Path, monkeypatch, capsys) -> None:
+    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    code = cli_module.main(["--project", str(project), "autonomy", "deliver", "--task", "4"])
+    assert code == 2
+    assert "use stagemesh run-window --pr-only" in capsys.readouterr().out
 
 
 def test_governed_planning_recovers_advanced_baseline_and_ineligible_preference(tmp_path: Path):

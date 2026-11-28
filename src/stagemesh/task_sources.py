@@ -572,13 +572,14 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
             cached["labels"] = list(task.labels)
         if task.created_at:
             cached["created_at"] = task.created_at
-        cached["source_revision"] = hashlib.sha256(
-            json.dumps([task.title.strip(), task.body.strip()], ensure_ascii=False).encode("utf-8")
-        ).hexdigest()
+        source_inputs = [task.title, task.body, task.dependencies] if is_github else [task.title.strip(), task.body.strip()]
+        cached["source_revision"] = hashlib.sha256(json.dumps(source_inputs, ensure_ascii=False).encode("utf-8")).hexdigest()
         if task.body:
             # Lets auto-planning build a contract from the issue text.
             cached["objective"] = task.body[:SOURCE_OBJECTIVE_LIMIT]
         if is_github:
+            cached["planning_source"] = task.body[:48_000]
+            cached["planning_source_complete"] = len(task.body) <= 48_000
             try:
                 cached["github_file_scope"] = explicit_github_file_scope(task.body)
             except AutoPlanError as exc:

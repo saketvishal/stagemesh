@@ -47,7 +47,55 @@ def test_governed_sdd_profile_enables_all_required_planning_gates(tmp_path: Path
     assert config.planner_provider == "planner"
     assert config.challenger_provider == "challenger"
     assert config.approval_authority is not None
+    assert config.plan_approval == "operator"
     assert config.merging.mode == "pr_only"
+
+
+@pytest.mark.parametrize("mode", ["operator", "approved-spec", "unexpected"])
+def test_governed_config_preserves_explicit_plan_approval_mode(tmp_path: Path, mode: str) -> None:
+    gate = {
+        "planner_provider": "planner",
+        "challenger_provider": "challenger",
+        "approval_authority": {**AUTHORITY, "approver_id": "github:owner"},
+        "plan_approval": mode,
+    }
+    _write(tmp_path, github={"owner": "owner", "repo": "fixture"}, planning_gate=gate)
+    if mode == "unexpected":
+        with pytest.raises(ConfigValidationError, match="plan_approval must be"):
+            load_config(tmp_path)
+    else:
+        assert load_config(tmp_path).plan_approval == mode
+
+
+def test_governed_approved_spec_mode_requires_a_github_approver(tmp_path: Path) -> None:
+    _write(tmp_path, github={"owner": "owner", "repo": "fixture"}, planning_gate={
+        "planner_provider": "planner",
+        "challenger_provider": "challenger",
+        "approval_authority": AUTHORITY,
+        "plan_approval": "approved-spec",
+    })
+    with pytest.raises(ConfigValidationError, match="github:<owner-login>"):
+        load_config(tmp_path)
+
+
+def test_governed_approved_spec_reserves_github_source_identity(tmp_path: Path) -> None:
+    _write(tmp_path, github={"owner": "owner", "repo": "fixture"}, planning_gate={
+        "planner_provider": "planner",
+        "challenger_provider": "challenger",
+        "approval_authority": {**AUTHORITY, "approver_id": "github:owner"},
+        "plan_approval": "approved-spec",
+    }, task_sources=[{"name": "github", "type": "json", "path": "backlog.json"}])
+    with pytest.raises(ConfigValidationError, match="reserves the github task source name"):
+        load_config(tmp_path)
+
+
+def test_governed_github_config_with_no_mode_keeps_operator_approval(tmp_path: Path) -> None:
+    _write(tmp_path, github={"owner": "owner", "repo": "fixture"}, planning_gate={
+        "planner_provider": "planner",
+        "challenger_provider": "challenger",
+        "approval_authority": {**AUTHORITY, "approver_id": "github:owner"},
+    })
+    assert load_config(tmp_path).plan_approval == "operator"
 
 
 @pytest.mark.parametrize(

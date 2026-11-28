@@ -381,6 +381,7 @@ class RuntimeCommandAdapter:
                 task_id, task, run_path, contract=bound.contract, remediation=remediation,
                 planning_project=project,
                 planning_baseline_sha=baseline_sha,
+                planning_store=store,
                 research_findings=research_text,
                 provider_name=self.name,
                 capability_audit=capability_audit,
@@ -1983,6 +1984,7 @@ def _build_task_prompt(
     provider_name: str | None = None,
     capability_audit: list[dict[str, object]] | None = None,
     effective_agent_policy: EffectiveAgentPolicy | None = None,
+    planning_store: Store | None = None,
 ) -> str:
     """Build the prompt string sent via stdin to a provider CLI.
 
@@ -2026,6 +2028,7 @@ def _build_task_prompt(
             task_id,
             effective_contract,
             planning_baseline_sha,
+            store=planning_store,
         )
     skill_text = skill_prompt(
         title,
@@ -2194,6 +2197,8 @@ def _approved_planning_prompt(
     task_id: str,
     contract: object,
     baseline_sha: str,
+    *,
+    store: Store | None = None,
 ) -> str:
     """Deliver only exact-identity accepted planning data to implementation."""
     from .config import ConfigValidationError, load_config
@@ -2215,6 +2220,8 @@ def _approved_planning_prompt(
         digest,
         baseline_sha,
         require_challenge=config.require_plan_challenge,
+        store=store,
+        plan_approval=config.plan_approval,
     )
     if context is None:
         return ""

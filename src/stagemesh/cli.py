@@ -199,6 +199,7 @@ from .spec_planning import (
 from .spec_refs import SpecAdapterError
 from .stage_dispatch import stage_dispatch_refusal
 from .task_sources import (
+    ConfiguredGitHubTaskSource,
     GitHubOutboundSync,
     LocalBacklogSource,
     TaskSourceValidationError,
@@ -520,12 +521,17 @@ def _configure_governance_profile(
     authority_id: str | None,
     approver_id: str | None,
     available_providers: tuple[str, ...],
+    plan_approval: str | None = None,
 ) -> bool:
     """Atomically opt a project into a fail-closed governance profile.
 
     Provider roles may be selected deterministically from already-authorized,
     currently installed adapters. Accountable authority is never inferred.
     """
+    if plan_approval is not None and profile is None:
+        profile = load_config(project).governance_profile
+        if profile is None:
+            raise ConfigValidationError("--plan-approval requires a governed-sdd project")
     supplied = any((planner_provider, challenger_provider, authority_id, approver_id))
     if profile is None:
         if supplied:
@@ -617,6 +623,8 @@ def _configure_governance_profile(
             },
         }
     )
+    if plan_approval is not None:
+        gate["plan_approval"] = plan_approval
     data["planning_gate"] = gate
     rendered = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     if rendered == original:
@@ -916,6 +924,7 @@ def command_init(args: argparse.Namespace) -> int:
         authority_id=args.approval_authority_id,
         approver_id=args.approver_id,
         available_providers=available_providers,
+        plan_approval=getattr(args, "plan_approval", None),
     )
     authorization_after = tuple(load_config(project).authorized_providers or ())
     store = Store(db_path(project))
@@ -1251,10 +1260,15 @@ def _sync_all_sources(
     backlog = project / ".stagemesh" / "backlog.json"
     sync_source(store, _filter_targeted_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
                 preserve_existing_dependencies=preserve_existing_dependencies)
+    approved_spec_mode = config.plan_approval == "approved-spec"
+    if approved_spec_mode:
+        store.project_spec_source_ids = set()
     for source in task_sources_from_config(config):
         discovered = reconcile_project_spec_dependencies(discover_for_admission(store, source), project, integration_ref)
-        sync_source(store, _filter_targeted_tasks(discovered, targeted_task_id),
+        sync_source(store, discovered if approved_spec_mode else _filter_targeted_tasks(discovered, targeted_task_id),
                     preserve_existing_dependencies=preserve_existing_dependencies)
+        if approved_spec_mode and isinstance(source, ConfiguredGitHubTaskSource):
+            store.project_spec_source_ids.update(task.source_id for task in discovered if task.source == "github")
 
 
 # Live provider acceptance in provider selection. Default queue runs only skip providers whose recorded live check failed; refusing
@@ -1429,6 +1443,9 @@ def _build_coordinator(
         integration_ref = getattr(args, "integration_ref", None) or config.integration_ref or _current_branch_ref(project)
         if integration_ref is None:
             print("no integration_ref configured and the project has no current branch", file=sys.stderr)
+            raise _SetupError(2)
+        if config.plan_approval == "approved-spec" and not integration_ref.startswith("refs/heads/wave/"):
+            print("approved-spec stages implementation for a PR; use stagemesh run-window", file=sys.stderr)
             raise _SetupError(2)
         integrator = (
             SerializedIntegrator(
@@ -1872,6 +1889,8 @@ def command_approve_planning(args: argparse.Namespace) -> int:
             config = load_config(project)  # the operator's project root only; never a candidate worktree or --config
         except ConfigValidationError as exc:
             raise RecoveryRefusal("invalid_config", f"config is invalid, approval authority unknown: {exc}") from exc
+        if config.plan_approval == "approved-spec":
+            raise RecoveryRefusal("spec_approval_policy", "this project authorizes plans through a verified project spec and independent challenge")
         try:
             report = record_planning_approval(
                 store,
@@ -2003,11 +2022,35 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
     )
 
     facts = GitFacts(project)
+    starting_plan_approval = load_config(project).plan_approval
 
     def advance(task_id: str) -> dict[str, object]:
         return advance_task_baseline(
             store, project, task_id, advance_ref, reason=f"survivor wave: baseline moved to {advance_ref}", yes=True
         )
+
+    def verify_publication(records):
+        from .approved_project_spec import PROJECT_SPEC_VERIFIED_EVENT
+        from .spec_planning import BOUNDARY_PROMOTION, check_accountable_approval
+
+        config = load_config(project)
+        if config.plan_approval != starting_plan_approval:
+            raise RuntimeError("planning approval mode changed while the window was active; rerun the window to check current authorization")
+        if config.plan_approval == "approved-spec":
+            _sync_all_sources(store, project, config, None, preserve_existing_dependencies=True, integration_ref=base_ref)
+        for record in records:
+            if config.plan_approval != "approved-spec" and not any(
+                store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, record.task_id)
+            ):
+                continue
+            if not record.integrated_candidate:
+                raise RuntimeError(f"task {record.task_id} has no exact candidate to publish")
+            approval = check_accountable_approval(
+                store, project, record.task_id, BOUNDARY_PROMOTION, candidate_sha=record.integrated_candidate,
+            )
+            if approval is None or not approval.allowed:
+                detail = approval.detail if approval is not None else "approval evidence is unavailable"
+                raise RuntimeError(f"task {record.task_id} cannot publish under the current planning approval policy: {detail}")
 
     return WaveHooks(
         run_task=subprocess_task_runner(
@@ -2016,6 +2059,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
         ),
         advance_baseline=advance,
         open_pr=None if no_pr or local else git_gh_pr_opener(project, base=base_ref.removeprefix("refs/heads/")),
+        verify_publication=verify_publication,
         target_sha=lambda: facts.resolve(advance_ref),
         is_ancestor=facts.is_ancestor,
         repo_state=git_repo_state(store, project, base_ref),
@@ -2087,6 +2131,9 @@ def command_run_window(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     local = args.integration == INTEGRATION_LOCAL
+    if local and config.plan_approval == "approved-spec":
+        print("approved-spec requires PR delivery from a staging branch", file=sys.stderr)
+        return 2
     base_ref = resolve_integration_ref(project, config.integration_ref) or "HEAD"
     if not local and not base_ref.startswith("refs/heads/"):
         print(f"PR mode needs the integration branch to be a local branch (refs/heads/...), got {base_ref}; use --integration local or set integration_ref", file=sys.stderr)
@@ -2973,7 +3020,11 @@ def command_survivor_wave(args: argparse.Namespace) -> int:
         return 2
     project = Path(args.project).resolve()
     local = args.integration == INTEGRATION_LOCAL
-    base_ref = resolve_integration_ref(project, load_config(project).integration_ref) or "HEAD"
+    config = load_config(project)
+    if local and config.plan_approval == "approved-spec":
+        print("approved-spec requires PR delivery from a staging branch", file=sys.stderr)
+        return 2
+    base_ref = resolve_integration_ref(project, config.integration_ref) or "HEAD"
     if not local and not base_ref.startswith("refs/heads/"):
         print(f"PR mode needs the integration branch to be a local branch (refs/heads/...), got {base_ref}; check out a branch, set integration_ref in .stagemesh/config.json, or use --integration local", file=sys.stderr)
         return 2
@@ -5388,6 +5439,11 @@ def command_config(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "source": config.source,
+                    "planning_gate": {
+                        "plan_approval": config.plan_approval,
+                        "require_approved_spec": config.require_approved_spec,
+                        "require_plan_challenge": config.require_plan_challenge,
+                    },
                     "github": {
                         "owner": config.github.owner,
                         "repo": config.github.repo,
@@ -5422,6 +5478,7 @@ def command_config(args: argparse.Namespace) -> int:
         )
         return 0
     print(f"source: {config.source}")
+    print(f"planning_gate.plan_approval: {config.plan_approval}")
     print(f"github.owner: {config.github.owner or ''}")
     print(f"github.repo: {config.github.repo or ''}")
     print(f"github.configured: {config.github.configured}")
@@ -6473,6 +6530,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--planner-provider", help="Authorized provider responsible for governed planning")
     init.add_argument("--challenger-provider", help="Distinct authorized provider responsible for plan challenge")
     init.add_argument("--approval-authority-id", help="Stable accountable authority id recorded in planning approvals")
+    init.add_argument("--plan-approval", choices=("operator", "approved-spec"), help="Choose how governed plans obtain approval")
     init.add_argument("--approver-id", help="Stable identity permitted to approve governed plans")
     init.add_argument("--json", action="store_true")
     init.set_defaults(func=command_init)

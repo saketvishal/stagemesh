@@ -200,10 +200,16 @@ def _planning_gate_policy(
         "planner_provider",
         "challenger_provider",
         "approval_authority",  # parsed separately by _approval_authority
+        "plan_approval",
     }
     if unknown:
         raise ConfigValidationError(f"planning_gate has unsupported keys: {', '.join(sorted(unknown))}")
     governed = governance_profile == "governed-sdd"
+    plan_approval = data.get("plan_approval", "operator")
+    if plan_approval not in ("operator", "approved-spec"):
+        raise ConfigValidationError("planning_gate.plan_approval must be operator or approved-spec")
+    if plan_approval == "approved-spec" and not governed:
+        raise ConfigValidationError("planning_gate.plan_approval=approved-spec requires governed-sdd")
     require_spec = data.get("require_approved_spec", governed)
     require_challenge = data.get("require_plan_challenge", governed)
     planner_provider = _string(data.get("planner_provider"))
@@ -501,6 +507,7 @@ class StageMeshConfig:
     planner_provider: str | None = None
     challenger_provider: str | None = None
     approval_authority: ApprovalAuthority | None = None  # None: legacy approval behavior
+    plan_approval: str = "operator"
     research: ResearchConfig | None = None
     driver: DriverInstallConfig | None = None
     spec_governance: SpecGovernanceConfig | None = None
@@ -622,19 +629,24 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
     authorized_providers = _authorization(
         _optional_mapping(data, "authorization"), known
     )
+    planning_gate = _optional_mapping(data, "planning_gate")
     (
         require_approved_spec,
         require_plan_challenge,
         planner_provider,
         challenger_provider,
-    ) = _planning_gate_policy(
-        _optional_mapping(data, "planning_gate"), known, governance_profile
-    )
-    approval_authority = _approval_authority(_optional_mapping(data, "planning_gate"))
+    ) = _planning_gate_policy(planning_gate, known, governance_profile)
+    approval_authority = _approval_authority(planning_gate)
     if governance_profile == "governed-sdd" and approval_authority is None:
         raise ConfigValidationError(
             "governance_profile governed-sdd requires planning_gate.approval_authority"
         )
+    plan_approval = str(planning_gate.get("plan_approval", "operator"))
+    if plan_approval == "approved-spec" and (
+        not github.owner or not github.repo or approval_authority is None
+        or not re.fullmatch(r"github:[a-z0-9][a-z0-9-]{0,38}", approval_authority.approver_id)
+    ):
+        raise ConfigValidationError("approved-spec plan approval requires a GitHub repository and github:<owner-login> approver")
     if governance_profile == "governed-sdd":
         unauthorized_roles = [
             provider
@@ -651,11 +663,16 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
         raise ConfigValidationError(
             "governance_profile governed-sdd requires merging.mode=pr_only"
         )
+    task_sources = _task_sources(project, task_sources_data)
+    if plan_approval == "approved-spec" and any(
+        source.kind != "github" and source.name.casefold() == "github" for source in task_sources
+    ):
+        raise ConfigValidationError("approved-spec reserves the github task source name for a GitHub source")
     return StageMeshConfig(
         project=project,
         github=github,
         provider_commands=provider_commands,
-        task_sources=_task_sources(project, task_sources_data),
+        task_sources=task_sources,
         routing_mode=routing_mode,
         stage_routes=_stage_routes(stage_routes_data),
         single_agent_provider=os.environ.get("STAGEMESH_SINGLE_AGENT_PROVIDER")
@@ -686,6 +703,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
         planner_provider=planner_provider,
         challenger_provider=challenger_provider,
         approval_authority=approval_authority,
+        plan_approval=plan_approval,
         research=_research_config(_optional_mapping(data, "research"), known),
         driver=_driver_install_config(_optional_mapping(data, "driver")) if "driver" in data else None,
         spec_governance=_spec_governance_config(

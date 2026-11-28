@@ -168,6 +168,8 @@ def resolve_merge_defaults(config: StageMeshConfig, args: Any) -> dict[str, Any]
     mode = ("pr_only" if manual else policy or
             ("hosted" if getattr(args, "auto_merge_ff", False) else config.merging.mode))
     automatic = mode != "pr_only"
+    if config.plan_approval == "approved-spec" and automatic:
+        raise ValueError("approved-spec requires PR-only delivery")
     checks = tuple(dict.fromkeys((*config.merging.required_checks,
         *(c.strip() for c in (getattr(args, "required_checks", "") or "").split(",") if c.strip()))))
     concurrency = args.concurrency if args.concurrency is not None else (1 if automatic else 2)
@@ -658,6 +660,8 @@ def _window_pickup_block(
             return None
         if error.code == "planning_decision_required":
             return f"{error}; next: record the decision in the governing task/spec for task {task_id} and revise the frozen plan"
+        if error.code == "approved_project_spec_required":
+            return f"{error}; next: verify the approved specification and its source for task {task_id}"
         return f"{error}; next: {_PLANNING_PROVIDER_FIX}"
 
     return blocked
@@ -925,6 +929,8 @@ def preflight(
     startup_recoveries: list[dict[str, Any]] | None = None,
 ) -> tuple[list[Check], list[dict[str, Any]]]:
     """Everything that must be true before unattended work starts. Returns (checks, executions auto-recovered)."""
+    if config.plan_approval == "approved-spec" and (options.auto_merge_ff or options.integration_mode != INTEGRATION_PR):
+        return [Check("governance", False, "approved-spec requires PR-only delivery", fix="use stagemesh run-window --pr-only")], []
     checks: list[Check] = []
     if options.auto_merge_ff:
         valid = (options.integration_mode == INTEGRATION_PR and options.open_prs and options.concurrency >= 1
@@ -1583,8 +1589,11 @@ def run_window(
                 report.task_limit_reached = True
                 break
             if room - len(continuing) > 0 and not getattr(store, "selection_scope", None):
+                if config.plan_approval == "approved-spec":
+                    store.project_spec_source_ids = set()
                 try:
                     from .task_sources import (
+                        ConfiguredGitHubTaskSource,
                         LocalBacklogSource,
                         discover_for_admission,
                         reconcile_project_spec_dependencies,
@@ -1597,6 +1606,8 @@ def run_window(
                     for source in task_sources_from_config(config):
                         discovered = reconcile_project_spec_dependencies(discover_for_admission(store, source), project, base_ref)
                         sync_source(store, discovered, preserve_existing_dependencies=True)
+                        if config.plan_approval == "approved-spec" and isinstance(source, ConfiguredGitHubTaskSource):
+                            store.project_spec_source_ids.update(task.source_id for task in discovered if task.source == "github")
                 except Exception:  # noqa: BLE001, S110 - best-effort refresh; selection below retains prior trusted state
                     pass
             fresh, skipped = (

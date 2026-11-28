@@ -394,16 +394,20 @@ def _scope_for_task(store: Store, task_id: str, body: str) -> list[str]:
     return _suggested_file_scope(body)
 
 
-def source_file_scope_problem(store: Store, task_id: str, contract: ChangeContract) -> str | None:
+def source_file_scope_problem(
+    store: Store, task_id: str, contract: ChangeContract, *, fallback_body: str | None = None,
+) -> str | None:
     """An explicit GitHub allowlist constrains the writable paths of an existing contract."""
     task = store.get_task(task_id)
     if task is None or task["source"] != "github":
         return None
     try:
         source_files = _github_scope(store, task)
+        if source_files is None and fallback_body is not None:
+            source_files = _task_suggested_allowed_files(fallback_body)
     except AutoPlanError as exc:
         return exc.message
-    if source_files is None:
+    if not source_files:
         return None
     patterns = tuple(path for path in source_files if any(char in path for char in "*?["))
     writable = {
@@ -735,10 +739,10 @@ def plannable(store: Store, project: Path, task_id: str) -> str | None:
         return exc.message
 
 
-def create_contract(store: Store, project: Path, task_id: str, *, gate_detector=None) -> AutoPlanResult:
+def proposed_contract(
+    store: Store, project: Path, task_id: str, *, gate_detector=None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
     path = project / ".stagemesh" / "contracts" / f"{task_id}.json"
-    if path.exists():
-        raise AutoPlanError("contract_exists", f"refusing to overwrite existing contract {path}", "reuse the existing contract")
     profile_info: dict[str, Any] | None = None
     planned = profile_payload(store, project, task_id) if gate_detector is None else None
     if planned is not None:
@@ -757,10 +761,18 @@ def create_contract(store: Store, project: Path, task_id: str, *, gate_detector=
     problem = contract_admission_problem(parse_contract(payload))
     if problem:
         raise AutoPlanError("placeholder_validation_gates", problem, "configure real gates or supply an explicit task contract")
+    return payload, profile_info, size
+
+
+def create_contract(store: Store, project: Path, task_id: str, *, gate_detector=None) -> AutoPlanResult:
+    path = project / ".stagemesh" / "contracts" / f"{task_id}.json"
+    if path.exists():
+        raise AutoPlanError("contract_exists", f"refusing to overwrite existing contract {path}", "reuse the existing contract")
+    payload, profile_info, size = proposed_contract(store, project, task_id, gate_detector=gate_detector)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(temp, path)
-    names = tuple(str(g["name"]) for g in gates)
+    names = tuple(str(g["name"]) for g in payload["required_tests"])
     record_audit(store, "contract.auto_generated", {"task_id": task_id, "path": str(path), "gates": list(names), "canonical_chars": size})
     return AutoPlanResult(path, names, size, profile_info)

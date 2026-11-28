@@ -157,6 +157,40 @@ def step_number(row: dict[str, object]) -> int:
     return value
 
 
+def verify_installed_approval_modes(python: Path, project: Path, config: dict) -> None:
+    """Exercise supported project settings through the installed wheel."""
+    path = project / ".stagemesh" / "config.json"
+    operator_gate = config["planning_gate"]
+    approved_gate = {
+        **operator_gate,
+        "plan_approval": "approved-spec",
+        "approval_authority": {**operator_gate["approval_authority"], "approver_id": "github:fixture-owner"},
+    }
+    approved_config = {
+        **config,
+        "governance_profile": "governed-sdd",
+        "merging": {"mode": "pr_only"},
+        "github": {"owner": "fixture-owner", "repo": "stage-compatibility"},
+        "planning_gate": approved_gate,
+    }
+    probe = (
+        "from pathlib import Path\n"
+        "from stagemesh.config import load_config\n"
+        "config = load_config(Path.cwd())\n"
+        "print(config.plan_approval)\n"
+        "assert config.require_approved_spec and config.require_plan_challenge"
+    )
+    published_default = {
+        **approved_config,
+        "planning_gate": {key: value for key, value in approved_gate.items() if key != "plan_approval"},
+    }
+    for mode, settings in (("approved-spec", approved_config), ("operator", published_default), ("operator", config)):
+        path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        result = run([str(python), "-c", probe], project)
+        expect(result.returncode == 0 and result.stdout.strip() == mode,
+               f"installed wheel rejected {mode} planning approval: {result.stdout}{result.stderr}")
+
+
 def main() -> int:
     candidate = git(ROOT, "rev-parse", "HEAD")
     source_dirty = bool(git(ROOT, "status", "--porcelain", "--untracked-files=all"))
@@ -216,6 +250,7 @@ def main() -> int:
                 "pools": {"IMPLEMENT": ["implementer"], "REVIEW": ["reviewer", "reviewer2"]},
             },
             "planning_gate": {
+                "plan_approval": "operator",
                 "require_approved_spec": True,
                 "require_plan_challenge": True,
                 "planner_provider": "planner",
@@ -229,7 +264,7 @@ def main() -> int:
         }
         runtime = project / ".stagemesh"
         runtime.mkdir()
-        (runtime / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        verify_installed_approval_modes(python, project, config)
         (runtime / "profile.json").write_text(
             json.dumps(
                 {
@@ -278,7 +313,7 @@ def main() -> int:
                 project,
             )
             raise AssertionError(f"init failed: {init.stdout}{init.stderr}\nprovider diagnostic: {diagnostic.stdout}{diagnostic.stderr}")
-        steps.append(evidence(2, "installed CLI initialized a clean synthetic repository"))
+        steps.append(evidence(2, "installed CLI accepted both planning approval modes and initialized a clean synthetic repository"))
 
         (runtime / "backlog.json").write_text(
             json.dumps(
