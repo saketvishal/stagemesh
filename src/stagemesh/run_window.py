@@ -631,6 +631,7 @@ _PLANNING_PROVIDER_FIX = "configure distinct authorized REVIEW commands in .stag
 def _window_pickup_block(
     store: Store, project: Path, config: StageMeshConfig, options: WindowOptions,
     planned_baseline: Callable[[str], str | None],
+    current_baseline: Callable[[], str | None],
 ) -> Callable[[str], str | None]:
     from .planning_execution import (
         governed_pickup_error,
@@ -655,7 +656,10 @@ def _window_pickup_block(
         if contract_state(store, project, task_id, auto_plan=True) == "needs_source_refresh":
             error = governed_planning_error(store, config, task_id=task_id, pool=pool)
         else:
-            error = governed_pickup_error(store, project, task_id, config, pool, baseline)
+            error = governed_pickup_error(
+                store, project, task_id, config, pool, baseline,
+                current_baseline=current_baseline() if config.plan_approval == "approved-spec" else None,
+            )
         if error is None:
             return None
         if error.code == "planning_decision_required":
@@ -1578,7 +1582,7 @@ def run_window(
                     else store.task_baseline(task_id)
                 )
 
-            planning_block = _window_pickup_block(store, project, config, options, planned_baseline)
+            planning_block = _window_pickup_block(store, project, config, options, planned_baseline, hooks.target_sha)
             continuing, deferred = select_tasks(
                 store, attempted=set(), limit=room, only=list(resume), fingerprint=fingerprint,
                 project=project, compatible_with=[], required_label=options.required_label, materialize_contracts=True, planning_block=planning_block,
@@ -2182,7 +2186,7 @@ def planned_selection(
                 return target
             return store.task_baseline(task_id)
 
-        planning_block = _window_pickup_block(store, project, config, options, planned_baseline)
+        planning_block = _window_pickup_block(store, project, config, options, planned_baseline, lambda: target)
     return select_tasks(
         store, attempted=set(), limit=options.max_tasks, only=options.tasks, fingerprint=fingerprint,
         project=project, required_label=options.required_label, planning_block=planning_block,

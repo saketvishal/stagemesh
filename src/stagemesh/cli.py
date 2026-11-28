@@ -2031,13 +2031,22 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
 
     def verify_publication(records):
         from .approved_project_spec import PROJECT_SPEC_VERIFIED_EVENT
+        from .run_window import _remote_baseline
         from .spec_planning import BOUNDARY_PROMOTION, check_accountable_approval
 
         config = load_config(project)
         if config.plan_approval != starting_plan_approval:
             raise RuntimeError("planning approval mode changed while the window was active; rerun the window to check current authorization")
+        spec_baselines = ()
         if config.plan_approval == "approved-spec":
             _sync_all_sources(store, project, config, None, preserve_existing_dependencies=True, integration_ref=base_ref)
+            try:
+                live_base = _remote_baseline(project, base_ref, plan=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError("could not verify the live PR base; rerun the window before publishing") from exc
+            if live_base is None:
+                raise RuntimeError("could not verify the live PR base; rerun the window before publishing")
+            spec_baselines = tuple(dict.fromkeys(filter(None, (live_base, facts.resolve(advance_ref)))))
         for record in records:
             if config.plan_approval != "approved-spec" and not any(
                 store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, record.task_id)
@@ -2047,6 +2056,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
                 raise RuntimeError(f"task {record.task_id} has no exact candidate to publish")
             approval = check_accountable_approval(
                 store, project, record.task_id, BOUNDARY_PROMOTION, candidate_sha=record.integrated_candidate,
+                current_spec_baselines=spec_baselines,
             )
             if approval is None or not approval.allowed:
                 detail = approval.detail if approval is not None else "approval evidence is unavailable"

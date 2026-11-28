@@ -1478,6 +1478,10 @@ def _project_spec_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merge
     ])
     monkeypatch.setattr(cli_module, "task_sources_from_config", lambda _config: [source])
     monkeypatch.setattr("stagemesh.task_sources.task_sources_from_config", lambda _config: [source])
+    monkeypatch.setattr("stagemesh.run_window._remote_baseline", lambda *_args, **_kwargs: git.head())
+    monkeypatch.setattr(
+        project_spec_module.GitHubClient, "pull_requests_for_commit", lambda *_args: GitHubResult("OK", []),
+    )
     monkeypatch.setattr(
         project_spec_module.GitHubClient, "pull_request",
         lambda _client, number: GitHubResult("OK", {
@@ -1496,8 +1500,38 @@ def _project_spec_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merge
     return project, source
 
 
+def _refresh_project_spec(project: Path, monkeypatch: pytest.MonkeyPatch, *, bulk: bool = False):
+    git = GitWorkspace(project)
+    git.run("switch", "-c", "spec-refresh")
+    (project / "SPEC.md").write_text("# Owner-approved project requirements\nRefresh the README text.\n", encoding="utf-8")
+    if bulk:
+        for index in range(33):
+            (project / f"other-{index}.md").write_text("OUTSIDE APPROVED TASK DOCS", encoding="utf-8")
+    git.run("add", "SPEC.md", *(f"other-{index}.md" for index in range(33) if bulk))
+    git.run("commit", "-m", "Revise spec")
+    git.run("switch", "main")
+    git.run("merge", "--no-ff", "spec-refresh", "-m", "Merge approved spec revision")
+    revision = git.head()
+    pulls = [{"number": 25, "merge_commit_sha": revision, "merged_at": "2026-01-01T00:00:00Z"}]
+    payload = {
+        "merged": True, "merge_commit_sha": revision, "merged_by": {"login": "owner"},
+        "base": {"repo": {"full_name": "test/project"}}, "body": "## Review scope\n\n- #4 revises the approved contract.",
+    }
+    original = project_spec_module.GitHubClient.pull_request
+    monkeypatch.setattr(
+        project_spec_module.GitHubClient, "pull_requests_for_commit",
+        lambda _client, sha: GitHubResult("OK", pulls if sha == revision else []),
+    )
+    monkeypatch.setattr(
+        project_spec_module.GitHubClient, "pull_request",
+        lambda client, number: GitHubResult("OK", payload) if number == 25 else original(client, number),
+    )
+    return revision, pulls, payload
+
+
+@pytest.mark.parametrize("bulk_refresh", [False, True])
 def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bulk_refresh: bool,
 ) -> None:
     project, source = _project_spec_case(tmp_path, monkeypatch)
     config_path = project / ".stagemesh" / "config.json"
@@ -1512,6 +1546,10 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
     prior_plan, _ = load_planning_artifacts(project, "4")
     config_path.write_text(approved_mode, encoding="utf-8")
     git = GitWorkspace(project)
+    pin = git.head()
+    original_source = source.tasks[0].body
+    if bulk_refresh:
+        _refresh_project_spec(project, monkeypatch, bulk=True)
     original = git.head()
     git.run("branch", "wave/staging")
     published: list[str] = []
@@ -1537,6 +1575,13 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
         store.migrate()
         config = load_config(project)
         cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        if bulk_refresh:
+            contract = bind_task_contract(store, project, "4", pin).contract
+            before = project_spec_module.approved_project_spec(store, project, "4", contract, pin, config)
+            after = project_spec_module.approved_project_spec(store, project, "4", contract, original, config)
+            assert after.commit == original and after.paths == before.paths == ("SPEC.md",)
+            assert after.digest != before.digest and "Refresh the README text." in after.prompt
+            assert "OUTSIDE APPROVED TASK DOCS" not in after.prompt
         production_hooks = cli_module._wave_hooks(
             project, store, base_ref="refs/heads/main", staging_ref=STAGING_REF,
             advance_ref=STAGING_REF, local=False, no_pr=False,
@@ -1545,7 +1590,8 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
             store, project, config,
             WindowOptions(tasks=["4"], max_tasks=1, max_steps_per_task=8, open_prs=True),
             WaveHooks(
-                run_child, lambda _task: {}, open_pr=production_hooks.open_pr,
+                run_child, production_hooks.advance_baseline,
+                open_pr=production_hooks.open_pr,
                 target_sha=lambda: git.run("rev-parse", STAGING_REF).stdout.strip(),
                 is_ancestor=lambda before, after: git.run("merge-base", "--is-ancestor", before, after, check=False).returncode == 0,
                 repo_state=lambda: RepoState(main_ref="main", main_sha=git.head(), origin_sha=original, relation="in_sync"),
@@ -1562,20 +1608,66 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
         assert not store.planning_approval_receipts("4")
         assert len(list(store.task_audit_events(PLANNER_RECEIPT, "4"))) == 3
         assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 3
-        assert len(list(store.task_audit_events("planning.project_spec_verified", "4"))) == 1
+        assert len(list(store.task_audit_events("planning.project_spec_verified", "4"))) == 1 + bulk_refresh
+        assert source.tasks[0].body == original_source
         guard = production_hooks.verify_publication
         assert guard is not None
         source.tasks[0] = replace(source.tasks[0], body=source.tasks[0].body + "\nAdditional requirement.")
         with pytest.raises(RuntimeError, match="cannot publish under the current planning approval policy"):
             guard([report.tasks[0]])
         assert len(published) == 1
+        source.tasks[0] = replace(source.tasks[0], body=original_source)
+        (project / "SPEC.md").write_text("Changed after implementation\n", encoding="utf-8")
+        git.run("add", "SPEC.md")
+        git.run("commit", "-m", "Advance the live base")
+        with pytest.raises(RuntimeError, match="specification documents changed on the current PR base"):
+            guard([report.tasks[0]])
     history = project / ".stagemesh" / "planning" / "history"
     assert prior_plan in [json.loads(path.read_text(encoding="utf-8")) for path in history.glob("4.spec.*.stale.json")]
-    assert git.head() == original
     spec, approval = load_planning_artifacts(project, "4")
     assert approval is None
     assert spec is not None and "Incorporate independent review findings" in spec["behavior"]
     assert load_planning_challenge(project, "4")["verdict"] == "accept"
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["other-merger", "wrong-commit", "wrong-repo", "unrelated-issue", "quoted-issue", "ambiguous",
+     "intermediate", "side-parent", "side-parent-unchanged", "reverted"],
+)
+def test_governed_approved_spec_refuses_unproven_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str) -> None:
+    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    git = GitWorkspace(project)
+    pin = git.head()
+    if problem in ("intermediate", "reverted"):
+        (project / "SPEC.md").write_text("Unapproved intermediate change", encoding="utf-8")
+        git.run("add", "SPEC.md")
+        git.run("commit", "-m", "Unapproved intermediate change")
+    elif problem in ("side-parent", "side-parent-unchanged"):
+        git.run("switch", "-C", "main", f"{pin}^")
+        git.run("merge", "--no-ff", pin, "-m", "Import pin through a side parent")
+    if problem == "reverted":
+        git.run("restore", "--source", pin, "--staged", "--worktree", "--", "SPEC.md")
+        git.run("commit", "-m", "Revert unapproved specification edit")
+    elif problem != "side-parent-unchanged":
+        _, pulls, payload = _refresh_project_spec(project, monkeypatch)
+        if problem == "ambiguous":
+            pulls.append({**pulls[0], "number": 26})
+        overrides = {
+            "other-merger": {"merged_by": {"login": "other"}},
+            "wrong-commit": {"merge_commit_sha": "0" * 40},
+            "wrong-repo": {"base": {"repo": {"full_name": "elsewhere/project"}}},
+            "unrelated-issue": {"body": "- #40 is in scope. See #4 for background."},
+            "quoted-issue": {"body": "~~~md\n- #4 is in scope\n~~~\n> - #4\n\t- #4\n<!--\n- #4 needs work\n-->"},
+        }
+        payload.update(overrides.get(problem, {}))
+    revision = git.head()
+    code, result = _run(project, "--task", "4")
+    assert code != 0 and result["stop_reason"] == "REFUSED:planning_execution", result
+    assert result["detail"]["next_action"] == "approved_project_spec_required"
+    assert git.head() == revision
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("problem", ["non-owner-merge", "missing-source", "changed-spec"])
@@ -1624,10 +1716,13 @@ def test_governed_approved_spec_binds_same_pin_source_updates_and_rejects_scope_
             project_spec_module.approved_project_spec(store, project, "4", contract, baseline, config)
 
 
+@pytest.mark.parametrize("bulk_refresh", [False, True])
 def test_governed_approved_spec_preview_can_use_an_unwritten_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, bulk_refresh: bool,
 ) -> None:
     project, _ = _project_spec_case(tmp_path, monkeypatch)
+    if bulk_refresh:
+        _refresh_project_spec(project, monkeypatch, bulk=True)
     contract = project / ".stagemesh" / "contracts" / "4.json"
     contract.unlink()
     (project / "package.json").write_text('{"scripts": {"test": "node --test"}}', encoding="utf-8")

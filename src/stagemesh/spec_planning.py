@@ -1969,6 +1969,7 @@ def check_accountable_approval(
     required_roles: tuple[str, ...] | None = None,
     contract_hash: str | None = None,
     baseline_sha: str | None = None,
+    current_spec_baselines: tuple[str, ...] = (),
     record_refusal: bool = True,
 ) -> AccountableApprovalDecision | None:
     """Evaluate accountable approval for one lifecycle boundary; ``None`` means legacy (no approval_authority).
@@ -1983,6 +1984,7 @@ def check_accountable_approval(
     decision = refusal or _boundary_decision(
         store, Path(project), task_id, boundary, config,
         candidate_sha, tuple(implementers), tuple(reviewers), required_roles, contract_hash, baseline_sha,
+        current_spec_baselines,
     )
     if not decision.allowed and record_refusal:
         _record_refusal(store, task_id, boundary, candidate_sha, decision)
@@ -2024,6 +2026,7 @@ def _boundary_decision(
     required_roles: tuple[str, ...] | None,
     contract_hash: str | None,
     baseline_sha: str | None,
+    current_spec_baselines: tuple[str, ...],
 ) -> AccountableApprovalDecision:
     assert config is not None and config.approval_authority is not None
     authority = config.approval_authority
@@ -2075,6 +2078,7 @@ def _boundary_decision(
         return _approved_spec_boundary(
             store, project, task_id, config, contract_hash, baseline_sha, candidate_sha,
             spec_payload, challenge_payload, tuple(sorted(actors)), tuple(sorted(reviewer_actors)), roles,
+            current_spec_baselines,
         )
     receipts = store.planning_approval_receipts(task_id)
     decision = AccountableApprovalDecision(False, APPROVAL_EXECUTION_IDENTITY_MISSING, "no reviewer identity", NEXT_CHOOSE_ACTOR)
@@ -2103,11 +2107,13 @@ def _approved_spec_boundary(
     contract_hash: str, baseline_sha: str, candidate_sha: str | None,
     spec_payload: Any, challenge_payload: Any, actors: tuple[str, ...],
     reviewers: tuple[str, ...], required_roles: tuple[str, ...],
+    current_spec_baselines: tuple[str, ...],
 ) -> AccountableApprovalDecision:
     from .approved_project_spec import (
         APPROVED_SPEC_REQUIRED,
         approved_project_spec,
         plan_scope_problem,
+        require_current_spec,
     )
     from .contracts import bound_contract_from_record
     from .git import GitError, GitWorkspace
@@ -2132,13 +2138,15 @@ def _approved_spec_boundary(
     try:
         contract = bound_contract_from_record(dict(bound)).contract
         project_spec = approved_project_spec(store, project, task_id, contract, baseline_sha, config)
+        require_current_spec(GitWorkspace(project), project_spec, current_spec_baselines)
     except (GitError, OSError, ValueError) as exc:
         return _approval_block(APPROVED_SPEC_REQUIRED, str(exc), "verify_approved_spec")
     problem = plan_scope_problem(contract, project_spec, gate.approved_scope)
     if problem is not None:
         return _approval_block(PLANNING_INPUTS_INVALID, problem, NEXT_REVISE_SPEC)
     if candidate_sha is not None and GitWorkspace(project).run(
-        "--literal-pathspecs", "diff", "--quiet", project_spec.commit, candidate_sha, "--",
+        "--no-replace-objects", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+        "--quiet", project_spec.commit, candidate_sha, "--",
         *project_spec.paths, check=False,
     ).returncode:
         return _approval_block(PLANNING_INPUTS_INVALID, "candidate changes approved specification files", NEXT_REVISE_SPEC)

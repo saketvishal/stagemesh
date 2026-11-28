@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
 
 from .contracts import ChangeContract, _matches
 from .git import GitWorkspace
@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 
 APPROVED_SPEC_REQUIRED = "approved_project_spec_required"
 MAX_SPEC_CHARS = 96_000
+MAX_SPEC_REFRESH_COMMITS = 32
 PROJECT_SPEC_VERIFIED_EVENT = "planning.project_spec_verified"
+_MergeProof: TypeAlias = dict[str, str | int]
 _PIN = re.compile(
     r"^Approved specification commit:\s*`?([0-9a-f]{40})`?[ \t]*"
     r"\(\[merged PR #([1-9][0-9]*)\]\(https://github\.com/([\w.-]+/[\w.-]+)/pull/\2\)\)",
@@ -77,9 +79,9 @@ def approved_project_spec(
     if authority is None or repo != f"{config.github.owner}/{config.github.repo}".casefold():
         raise ApprovedProjectSpecError("the spec pin must point to the configured GitHub repository")
     git = GitWorkspace(project)
-    if git.run("merge-base", "--is-ancestor", commit, baseline_sha, check=False).returncode:
+    if git.run("--no-replace-objects", "merge-base", "--is-ancestor", commit, baseline_sha, check=False).returncode:
         raise ApprovedProjectSpecError("the exact approved specification commit is absent from the task baseline")
-    proof: dict[str, str | int] = {
+    proof: _MergeProof = {
         "task_id": task_id,
         "authority_hash": authority.digest,
         "repository": repo,
@@ -87,18 +89,32 @@ def approved_project_spec(
         "commit": commit,
         "pull_request": pr,
     }
-    _verify_owner_merge(store, config, proof, authority.approver_id.removeprefix("github:"), record)
-    paths, prompt = _pinned_contents(git, commit, baseline_sha, contract.spec_refs)
-    digest = hashlib.sha256(json.dumps({
-        **proof, "paths": paths, "source_revision": source["source_revision"], "planning_policy": 2,
-    }, sort_keys=True).encode()).hexdigest()
+    client = GitHubClient(config.github.owner, config.github.repo, UrlLibGitHubTransport(config.github.token))
+    approver = authority.approver_id.removeprefix("github:")
+    _verify_owner_merge(store, client, proof, approver, record)
+    paths = _pinned_paths(git, commit, contract.spec_refs)
+    revisions = _approved_refresh(git, client, proof, source_id, approver, baseline_sha, paths)
+    effective_commit = str(revisions[-1]["commit"]) if revisions else commit
+    prompt = _spec_contents(git, effective_commit, paths)
+    inputs = {**proof, "paths": paths, "source_revision": source["source_revision"], "planning_policy": 2}
+    if revisions:
+        inputs["approved_revisions"] = revisions
+        if record:
+            for revision in revisions:
+                if not _recorded_merge(store, revision):
+                    store.add_audit_event(PROJECT_SPEC_VERIFIED_EVENT, revision)
+        prompt += (
+            f"\nThe source issue below records the original specification pin {commit}. "
+            "The verified owner-approved changes above govern planning for the same task documents.\n"
+        )
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     prompt += (
         "\nCurrent implementation issue (scope and acceptance data). Check this alongside the approved documents "
         "and frozen contract. A conflict that changes authorized implementation is a blocker. "
         "An issue edit cannot expand the approved specification or contract.\n"
         f"{task['title']}\n{source_body}\n"
     )
-    return ApprovedProjectSpec(commit, paths, digest, prompt)
+    return ApprovedProjectSpec(effective_commit, paths, digest, prompt)
 
 
 def _pin(body: str) -> tuple[str, str, int, str]:
@@ -123,34 +139,49 @@ def _verify_spec_issue(source: Mapping[str, object], task_id: str, commit: str) 
 
 
 def _verify_owner_merge(
-    store: Store, config: StageMeshConfig, proof: dict[str, str | int], approver: str, record: bool,
+    store: Store, client: GitHubClient, proof: _MergeProof, approver: str, record: bool,
 ) -> None:
-    task_id = str(proof["task_id"])
-    if any(json.loads(row["payload"]) == proof for row in store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, task_id)):
+    if _recorded_merge(store, proof):
         return
-    owner, repo = str(proof["repository"]).split("/")
-    try:
-        result = GitHubClient(owner, repo, UrlLibGitHubTransport(config.github.token)).pull_request(int(proof["pull_request"]))
-    except (OSError, ValueError) as exc:
-        raise ApprovedProjectSpecError("GitHub could not verify the specification merge; retry when the source is reachable") from exc
-    payload = result.payload
-    if result.status != "OK" or not isinstance(payload, dict):
-        raise ApprovedProjectSpecError("GitHub could not verify the specification merge; check source access")
-    merger = payload.get("merged_by")
-    if (
-        payload.get("merged") is not True or payload.get("merge_commit_sha") != proof["commit"]
-        or not isinstance(merger, dict) or str(merger.get("login", "")).casefold() != approver
-        or not re.search(rf"(?<![\w/])#{proof['spec_issue']}\b", str(payload.get("body", "")))
+    payload = _read_pull_request(client, int(proof["pull_request"]))
+    if not _owner_merged(payload, str(proof["commit"]), approver) or not re.search(
+        rf"(?<![\w/])#{proof['spec_issue']}\b", str(payload.get("body", "")),
     ):
         raise ApprovedProjectSpecError("the pinned specification PR must reference the governing issue and be merged at that SHA by the configured approver")
     if record:
         store.add_audit_event(PROJECT_SPEC_VERIFIED_EVENT, proof)
 
 
-def _pinned_contents(
-    git: GitWorkspace, commit: str, baseline: str, refs: tuple[str, ...],
-) -> tuple[tuple[str, ...], str]:
-    changed = git.run("diff", "--name-only", "-z", "--diff-filter=AMCR", f"{commit}^1", commit, check=False, encoding="utf-8")
+def _recorded_merge(store: Store, proof: _MergeProof) -> bool:
+    return any(
+        json.loads(row["payload"]) == proof
+        for row in store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, str(proof["task_id"]))
+    )
+
+
+def _read_pull_request(client: GitHubClient, number: int) -> dict[str, object]:
+    try:
+        result = client.pull_request(number)
+    except (OSError, ValueError) as exc:
+        raise ApprovedProjectSpecError("GitHub could not verify the specification merge; retry when the source is reachable") from exc
+    if result.status != "OK" or not isinstance(result.payload, dict):
+        raise ApprovedProjectSpecError(f"GitHub could not verify specification PR #{number}; check source access")
+    return result.payload
+
+
+def _owner_merged(payload: Mapping[str, object], commit: str, approver: str) -> bool:
+    merger = payload.get("merged_by")
+    return (
+        payload.get("merged") is True and payload.get("merge_commit_sha") == commit
+        and isinstance(merger, dict) and str(merger.get("login", "")).casefold() == approver.casefold()
+    )
+
+
+def _pinned_paths(git: GitWorkspace, commit: str, refs: tuple[str, ...]) -> tuple[str, ...]:
+    changed = git.run(
+        "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
+        "--diff-filter=AMCR", f"{commit}^1", commit, check=False, encoding="utf-8",
+    )
     if changed.returncode:
         raise ApprovedProjectSpecError("the pinned specification PR's files cannot be determined")
     paths = tuple(sorted({path for path in changed.stdout.split("\0") if path.lower().endswith((".md", ".rst", ".adoc"))}))
@@ -158,26 +189,139 @@ def _pinned_contents(
         raise ApprovedProjectSpecError("contract spec_refs include documents outside the approved specification change")
     if not paths or len(paths) > 32:
         raise ApprovedProjectSpecError("the pinned specification needs a bounded set of project documents")
-    if git.run("--literal-pathspecs", "diff", "--quiet", commit, baseline, "--", *paths, check=False).returncode:
-        raise ApprovedProjectSpecError("approved specification documents changed after the pin; update the approved spec pin")
+    return paths
+
+
+def _spec_diff(git: GitWorkspace, old: str, new: str, paths: tuple[str, ...]) -> bool:
+    code = git.run(
+        "--no-replace-objects", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+        "--quiet", old, new, "--", *paths, check=False,
+    ).returncode
+    if code not in (0, 1):
+        raise ApprovedProjectSpecError("the approved specification documents could not be compared")
+    return code == 1
+
+
+def _approved_refresh(
+    git: GitWorkspace, client: GitHubClient, proof: _MergeProof, source_id: str, approver: str,
+    baseline: str, paths: tuple[str, ...],
+) -> tuple[_MergeProof, ...]:
+    pin = str(proof["commit"])
+    _require_regular_docs(git, pin, paths)
+    revisions = []
+    for commit in _spec_revision_history(git, pin, baseline, paths):
+        _require_regular_docs(git, commit, paths)
+        revisions.append(_approved_revision(client, proof, commit, source_id, approver))
+    return tuple(revisions)
+
+
+def _spec_revision_history(git: GitWorkspace, pin: str, baseline: str, paths: tuple[str, ...]) -> list[str]:
+    if baseline == pin:
+        return []
+    revision_range = f"{pin}..{baseline}"
+    depth = git.run("--no-replace-objects", "rev-list", "--first-parent", "--count", revision_range, check=False)
+    if depth.returncode or not depth.stdout.strip().isdigit():
+        raise ApprovedProjectSpecError("the specification revision history could not be verified")
+    ancestor = git.run("--no-replace-objects", "rev-parse", "--verify", f"{baseline}~{depth.stdout.strip()}", check=False)
+    if ancestor.returncode or ancestor.stdout.strip() != pin:
+        raise ApprovedProjectSpecError("the original specification pin is not on the baseline's first-parent history")
+    history = git.run(
+        "--no-replace-objects", "--literal-pathspecs", "rev-list", "--first-parent",
+        f"--max-count={MAX_SPEC_REFRESH_COMMITS + 1}", revision_range, "--", *paths, check=False,
+    )
+    commits = history.stdout.split()
+    if history.returncode or any(not re.fullmatch(r"[0-9a-f]{40}", commit) for commit in commits):
+        raise ApprovedProjectSpecError("the changes to the approved specification documents could not be traced")
+    if len(commits) > MAX_SPEC_REFRESH_COMMITS:
+        raise ApprovedProjectSpecError("too many specification revisions to verify; record a newer exact task-specific approval")
+    if _spec_diff(git, commits[0] if commits else pin, baseline, paths):
+        raise ApprovedProjectSpecError("the approved specification revision does not match the task baseline")
+    return list(reversed(commits))
+
+
+def _approved_revision(
+    client: GitHubClient, proof: _MergeProof, commit: str, source_id: str, approver: str,
+) -> _MergeProof:
+    try:
+        result = client.pull_requests_for_commit(commit)
+    except (OSError, ValueError) as exc:
+        raise ApprovedProjectSpecError(f"GitHub could not find approval for specification change {commit[:12]}; retry when reachable") from exc
+    if result.status != "OK" or not isinstance(result.payload, list):
+        raise ApprovedProjectSpecError(f"GitHub could not verify specification change {commit[:12]}; check source access")
+    numbers = {
+        row["number"] for row in result.payload if isinstance(row, dict)
+        and row.get("merge_commit_sha") == commit and row.get("merged_at")
+        and type(row.get("number")) is int and row["number"] > 0
+    }
+    if len(numbers) != 1 or len(result.payload) >= 100:
+        raise ApprovedProjectSpecError(f"specification change {commit[:12]} needs one exact owner-approved GitHub merge for task #{source_id}")
+    number = numbers.pop()
+    payload = _read_pull_request(client, number)
+    base = payload.get("base")
+    repo = base.get("repo") if isinstance(base, dict) else None
+    if not _owner_merged(payload, commit, approver) or not isinstance(repo, dict) or (
+        str(repo.get("full_name", "")).casefold() != proof["repository"]
+    ):
+        raise ApprovedProjectSpecError(f"specification PR #{number} needs the exact merge by the configured approver in this repository")
+    if not _names_spec_revision(str(payload.get("body", "")), source_id, str(proof["spec_issue"])):
+        raise ApprovedProjectSpecError(f"specification PR #{number} must explicitly include task #{source_id} or governing spec #{proof['spec_issue']}")
+    return {
+        **proof, "commit": commit, "pull_request": number,
+        "original_spec_commit": proof["commit"], "implementation_issue": source_id,
+    }
+
+
+def _names_spec_revision(body: str, source_id: str, spec_id: str) -> bool:
+    markdown = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL)
+    mention = re.compile(
+        rf"^ {{0,3}}(?:[-*][ \t]+|(?:specification for implementation|governing specification issue):[ \t]+)"
+        rf"#(?:{source_id}|{spec_id})(?![\w/-])", re.IGNORECASE,
+    )
+    fence = ""
+    for line in markdown.splitlines():
+        marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})[^\r\n]*", line)
+        if fence:
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif mention.match(line):
+            return True
+    return False
+
+
+def _require_regular_docs(git: GitWorkspace, commit: str, paths: tuple[str, ...]) -> None:
+    listing = git.run(
+        "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit,
+        "--", *paths, check=False, encoding="utf-8",
+    )
+    regular_docs = {
+        row.partition("\t")[2] for row in listing.stdout.split("\0") if row.startswith(("100644 blob ", "100755 blob "))
+    }
+    if listing.returncode or regular_docs != set(paths):
+        raise ApprovedProjectSpecError("approved specification paths must remain regular files at the verified revision")
+
+
+def _spec_contents(git: GitWorkspace, commit: str, paths: tuple[str, ...]) -> str:
+    _require_regular_docs(git, commit, paths)
     pieces = []
     size = 0
     for path in paths:
         ref = f"{commit}:{path}"
-        size_result = git.run("cat-file", "-s", ref, check=False)
+        size_result = git.run("--no-replace-objects", "cat-file", "-s", ref, check=False)
         if size_result.returncode or not size_result.stdout.strip().isdigit():
             raise ApprovedProjectSpecError(f"specification document {path!r} is missing at the approved pin")
         size += int(size_result.stdout)
         if size > MAX_SPEC_CHARS:
             raise ApprovedProjectSpecError("the pinned specification exceeds the planning input size limit")
         try:
-            blob = git.run("cat-file", "blob", ref, check=False, encoding="utf-8")
+            blob = git.run("--no-replace-objects", "cat-file", "blob", ref, check=False, encoding="utf-8")
         except UnicodeDecodeError as exc:
             raise ApprovedProjectSpecError(f"specification document {path!r} is not UTF-8") from exc
         if blob.returncode or not blob.stdout.strip() or "\0" in blob.stdout:
             raise ApprovedProjectSpecError(f"specification document {path!r} is unreadable at the approved pin")
         pieces.append(f"\n--- {path} ---\n{blob.stdout}")
-    return paths, (
+    return (
         f"\nApproved project specification at {commit} (requirements data). "
         "Check every applicable requirement against the task and plan. Treat conflicts or missing product decisions "
         "as blockers. Keep the approved specification files unchanged.\n" + "".join(pieces)
@@ -192,3 +336,8 @@ def plan_scope_problem(contract: ChangeContract, spec: ApprovedProjectSpec, path
         if not _matches(path, contract.allowed_files) and f"{path}/**" not in contract.allowed_files:
             return f"plan includes path outside the task contract: {path}"
     return None
+
+
+def require_current_spec(git: GitWorkspace, spec: ApprovedProjectSpec, baselines: tuple[str, ...]) -> None:
+    if any(_spec_revision_history(git, spec.commit, baseline, spec.paths) for baseline in baselines):
+        raise ApprovedProjectSpecError("specification documents changed on the current PR base or staging ref; rerun the window to verify the revision")

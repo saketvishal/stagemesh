@@ -169,6 +169,15 @@ the merge by the configured `github:<owner-login>` approver. The planner and ind
 must both produce successful receipts for those inputs. StageMesh rechecks the binding before review,
 integration, and PR publication. Use `operator` for per-plan approval receipts. This is the default.
 
+The original pin establishes the task's exact specification paths. When those paths change on the
+baseline, StageMesh checks each intervening first-parent change against the exact same-repository PR
+merge by the configured approver. Each revision PR must explicitly list the implementation issue or
+governing specification issue, for example `- #42 Revise the task's requirements`. Unrelated documents in a
+bulk merge stay outside the planning input. A verified revision invalidates planning and challenge
+receipts for the previous specification. Tasks without implementation candidates can replan within
+their existing file scope. Existing candidates are preserved for review when their governing inputs
+change. Publication also compares the approved documents with the live PR base and current staging ref.
+
 A project that sets `planning_gate.approval_authority` in its protected project-root `.stagemesh/config.json`
 (`{"version":1,"authority_id":"...","approver_id":"..."}`, strict, lowercase identity grammar, no extra keys) makes approval an
 explicit operator action: `stagemesh approve-planning --task <id>`. It requires the approved-spec gate, and also the accepted

@@ -21,6 +21,7 @@ from .approved_project_spec import (
     ApprovedProjectSpec,
     approved_project_spec,
     plan_scope_problem,
+    require_current_spec,
 )
 from .auto_plan import AutoPlanError, proposed_contract
 from .concurrency import IntegrationLockTimeout
@@ -208,6 +209,7 @@ def _decision_inputs_unchanged(
 def governed_pickup_error(
     store: Store, project: Path, task_id: str, config: StageMeshConfig, pool: ProviderPool,
     baseline_sha: str | None,
+    *, current_baseline: str | None = None,
 ) -> PlanningExecutionError | None:
     """Only require live providers for planning work that remains to be done."""
     contract = store.task_contract(task_id)
@@ -221,9 +223,12 @@ def governed_pickup_error(
                 task_contract = parse_contract(json.loads(path.read_text(encoding="utf-8")))
             else:
                 task_contract = parse_contract(proposed_contract(store, project, task_id)[0])
-            project_spec_digest = approved_project_spec(
+            project_spec = approved_project_spec(
                 store, project, task_id, task_contract, baseline_sha or GitWorkspace(project).head(), config,
-            ).digest
+            )
+            if current_baseline is not None and current_baseline != baseline_sha:
+                require_current_spec(GitWorkspace(project), project_spec, (current_baseline,))
+            project_spec_digest = project_spec.digest
         except (AutoPlanError, GitError, OSError, ValueError) as exc:
             return PlanningExecutionError(APPROVED_SPEC_REQUIRED, str(exc))
     approved = check_accountable_approval(
