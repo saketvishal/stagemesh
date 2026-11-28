@@ -267,7 +267,8 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
                                     plan=plan, from_manifest=from_manifest,
                                     allow_workflow_modification=allow_workflow_modification, add_required_tests=add_required_tests)
     except IntegrationLockTimeout as exc:
-        raise RecoveryRefusal("active_dispatch", "the task has an active dispatch; retry the contract rebind once it is idle") from exc
+        operation = "manifest rebind" if from_manifest is not None else "contract rebind"
+        raise RecoveryRefusal("active_dispatch", f"the task has an active dispatch; retry the {operation} once it is idle") from exc
 
 
 def _append_test_contract(store: Store, project: Path, task_id: str, contract: ChangeContract, source: Path) -> ChangeContract:
