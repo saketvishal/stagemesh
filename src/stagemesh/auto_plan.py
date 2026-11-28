@@ -32,6 +32,8 @@ from .contracts import (
     parse_contract,
     task_contract_path,
 )
+from .domain import ExecutionKind
+from .git import GitError, GitWorkspace
 from .persistence import MAX_CANONICAL_CONTRACT_CHARS, Store
 from .profile import ProfileError, load_profile, resolve_type
 from .profile import build_contract as build_profile_contract
@@ -512,6 +514,62 @@ def _task_has_passed_evidence(store: Store, task_id: str) -> bool:
     return store.conn.execute("SELECT 1 FROM evidence WHERE task_id=? AND status='PASSED' LIMIT 1", (task_id,)).fetchone() is not None
 
 
+def has_implementation_work(store: Store, project: Path, task_id: str) -> bool:
+    if store.latest_candidate(task_id) is not None or store.conn.execute(
+        "SELECT 1 FROM executions WHERE task_id=? AND kind=? LIMIT 1", (task_id, ExecutionKind.IMPLEMENTATION),
+    ).fetchone() is not None:
+        return True
+    worktree = task_workspace(project, task_id)
+    return (worktree.exists() or worktree.is_symlink()) and not _baseline_only_workspace(store, project, task_id, worktree)
+
+
+def _baseline_only_workspace(store: Store, project: Path, task_id: str, worktree: Path) -> bool:
+    """Only an audited, unchanged checkout with no implementation history is safe to replan in place."""
+    from .autonomy.gitfacts import same_path
+    from .recovery import ADVANCE_EVENT, _worktree_quarantined
+
+    if worktree.is_symlink() or not (worktree / ".git").is_file() or _worktree_quarantined(store, task_id):
+        return False
+    rows = store.task_audit_events(ADVANCE_EVENT, task_id)
+    event = next(reversed(list(rows)), None)
+    baseline = store.task_baseline(task_id)
+    if event is None or baseline is None:
+        return False
+
+    try:
+        if worktree.resolve() != worktree:
+            return False
+        payload = json.loads(event["payload"])
+        if (
+            payload.get("new_baseline") != baseline or not same_path(payload.get("worktree") or "", worktree)
+            or payload.get("worktree_reset") is not True or payload.get("superseded_candidates")
+            or payload.get("old_worktree_head") not in (None, payload.get("old_baseline"))
+        ):
+            return False
+        git = GitWorkspace(project)
+        snapshot_ref = payload.get("snapshot_ref")
+        if snapshot_ref and git.run(
+            "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", snapshot_ref,
+        ).stdout.strip() != payload.get("old_baseline"):
+            return False
+        work = GitWorkspace(worktree)
+        common_dir = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        index_entries = work.run("ls-files", "-v", "-z", encoding="utf-8").stdout.split("\0")
+        return (
+            same_path(work.run("rev-parse", "--show-toplevel").stdout.strip(), worktree)
+            and same_path(work.run(*common_dir).stdout.strip(), git.run(*common_dir).stdout.strip())
+            and work.run("--no-replace-objects", "rev-parse", "--verify", "HEAD").stdout.strip() == baseline
+            and not any(entry and (entry[0].islower() or entry[0] == "S") for entry in index_entries)
+            and not work.run(
+                "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+                "status", "--porcelain", "-z", "--untracked-files=all",
+                "--ignored=matching", "--ignore-submodules=none", encoding="utf-8",
+            ).stdout
+        )
+    except (AttributeError, GitError, OSError, TypeError, ValueError):
+        return False
+
+
 def source_contract_replacement(
     store: Store, project: Path, task_id: str, contract: ChangeContract,
 ) -> dict[str, Any] | None:
@@ -540,7 +598,7 @@ def source_contract_replacement(
     fix = f"review the updated task and rebind its approved contract for {task_id}"
     if contract.scope_manifest_ref or (path is not None and on_disk is None):
         raise AutoPlanError("source_input_changed", "the task source changed after an explicit contract revision", fix)
-    if store.latest_candidate(task_id) is not None or task_workspace(project, task_id).exists():
+    if has_implementation_work(store, project, task_id):
         raise AutoPlanError("source_input_changed", "the task source changed after implementation started; existing work is preserved", fix)
     if load_config(project).governance_profile != "governed-sdd":
         raise AutoPlanError("source_input_changed", "the task source changed; this project does not enable governed replanning", fix)

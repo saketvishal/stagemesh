@@ -183,6 +183,62 @@ def test_rebind_from_manifest_refuses_drift_at_the_frozen_baseline(tmp_path: Pat
     assert store.task_contract(TASK)["digest"] == previous.digest
 
 
+def test_append_required_tests_keeps_the_frozen_manifest_and_original_gates(tmp_path: Path, monkeypatch) -> None:
+    project, store = _setup(tmp_path, DOCS_CONTRACT)
+    git = GitWorkspace(project)
+    manifest = project / "docs/approved-scope.json"
+    manifest.write_text('{"files": [{"path": "docs/a.md", "operation": "modify"}]}', encoding="utf-8")
+    pin = store.set_task_baseline(TASK, git.commit_all("record reviewed file scope"))
+    bind_task_contract(store, project, TASK, pin)
+    rebind_contract(store, project, TASK, from_manifest=f"{pin}:docs/approved-scope.json")
+    old = bind_task_contract(store, project, TASK, pin)
+    old_policy = dict(store.task_capability_policy(TASK))
+    tests = tmp_path / "approved-checks.json"
+    additional = {"name": "focused", "command": [sys.executable, "-c", "import sys; sys.exit(0)"]}
+    tests.write_text(json.dumps([additional]), encoding="utf-8")
+    args = ("rebind-contract", "--task", TASK, "--add-required-tests", str(tests),
+            "--reason", "Apply the approved focused check", "--json")
+    def unexpected_snapshot(*_args, **_kwargs):
+        pytest.fail("appending tests must preserve the frozen capability policy")
+
+    monkeypatch.setattr("stagemesh.recovery.capability_policy_snapshot", unexpected_snapshot)
+    code, out, err = cli(project, *args, "--plan")
+    assert code == 0, (out, err)
+    assert store.task_contract(TASK)["digest"] == old.digest
+    with monkeypatch.context() as provider:
+        provider.setenv("STAGEMESH_PROVIDER_PROCESS", "1")
+        code, out, err = cli(project, *args)
+        assert code == 2 and "requires an operator" in out, (out, err)
+    code, out, err = cli(project, *args)
+    assert code == 0, (out, err)
+    new = bind_task_contract(store, project, TASK, pin)
+    assert new.contract.required_tests[:-1] == old.contract.required_tests
+    assert new.contract.required_tests[-1].name == "focused"
+    assert new.contract.scope_file_operations == old.contract.scope_file_operations
+    assert new.contract.scope_manifest_ref == old.contract.scope_manifest_ref
+    assert new.contract.scope_revision == old.contract.scope_revision
+    assert dict(store.task_capability_policy(TASK)) == old_policy
+    assert events(store, "task.contract_rebound")[-1]["new_digest"] == new.digest
+    code, out, err = cli(project, *args)
+    assert code == 0 and json.loads(out)["new_digest"] == new.digest, (out, err)
+    code, out, err = cli(project, *args[:-1])
+    assert code == 0 and "already bound" in out, (out, err)
+    tests.write_text(json.dumps([{**additional, "command": ["echo", "weaker"]}]), encoding="utf-8")
+    code, out, err = cli(project, *args)
+    assert code == 2 and "already bound to a different check" in out, (out, err)
+    tests.write_text(json.dumps([{"name": "cannot-run", "command": []}]), encoding="utf-8")
+    code, out, err = cli(project, *args)
+    assert code == 2 and "nonempty command" in out, (out, err)
+    tests.write_text(json.dumps([{**additional, "name": "additional-focused"}]), encoding="utf-8")
+    worktree = prepare_task_workspace(project, TASK)
+    (worktree / "docs/a.md").write_text("Existing work", encoding="utf-8")
+    code, out, err = cli(project, *args)
+    assert code == 2 and json.loads(out)["code"] == "test_binding_implementation_exists", (out, err)
+    assert (worktree / "docs/a.md").read_text(encoding="utf-8") == "Existing work"
+    assert store.task_contract(TASK)["digest"] == new.digest
+    store.close()
+
+
 def test_local_manifest_binding_is_atomic_and_cannot_be_forged_from_a_contract_file(tmp_path: Path, monkeypatch) -> None:
     project, store = _setup(tmp_path, DOCS_CONTRACT)
     store.advance_task(TASK, Stage.PLAN)

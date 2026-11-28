@@ -1373,7 +1373,12 @@ def _governed_config(script: Path, *, challenger_mode: str = "challenger") -> di
     return settings
 
 
-def test_governed_source_revision_replaces_plan_without_moving_git_head(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("prepared_worktree", ["none", "clean", "dirty", "hidden-edit"])
+def test_governed_source_revision_replaces_plan_without_moving_git_head(
+    tmp_path: Path, capsys, prepared_worktree: str,
+) -> None:
+    from stagemesh.workspaces import task_workspace
+
     project = _project(tmp_path, ["T-1"], contracts=[], config=_governed_config(_script(tmp_path)))
     (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     git = GitWorkspace(project)
@@ -1389,13 +1394,34 @@ def test_governed_source_revision_replaces_plan_without_moving_git_head(tmp_path
     capsys.readouterr()
     old_spec, old_approval = load_planning_artifacts(project, "T-1")
     old_challenge = load_planning_challenge(project, "T-1")
+    worktree = task_workspace(project, "T-1")
+    if prepared_worktree != "none":
+        (project / "unrelated.txt").write_text("Unrelated baseline advancement\n", encoding="utf-8")
+        git.run("add", "unrelated.txt")
+        git.run("commit", "-m", "Advance the project baseline")
+        assert cli_module.main([
+            "--project", str(project), "advance-baseline", "--task", "T-1", "--to", "HEAD", "--yes", "--json",
+        ]) == 0, capsys.readouterr().out
+        capsys.readouterr()
+        assert GitWorkspace(worktree).head() == git.head()
+        if prepared_worktree in ("dirty", "hidden-edit"):
+            (worktree / "README.md").write_text("Preserve this existing work\n", encoding="utf-8")
+            if prepared_worktree == "hidden-edit":
+                GitWorkspace(worktree).run("update-index", "--assume-unchanged", "README.md")
 
     backlog["tasks"][0]["description"] = "Write green.\n\n## Allowed files\n- `README.md`"
     backlog_path.write_text(json.dumps(backlog), encoding="utf-8")
-    _, second = _run(project)
+    _, second = _run(project, "--task", "T-1")
+    if prepared_worktree in ("dirty", "hidden-edit"):
+        assert "existing work is preserved" in json.dumps(second), second
+        assert (worktree / "README.md").read_text(encoding="utf-8") == "Preserve this existing work\n"
+        assert load_planning_artifacts(project, "T-1") == (old_spec, old_approval)
+        return
     assert second["detail"]["next_action"] == "obtain_planning_approval", second
     new_spec, approval = load_planning_artifacts(project, "T-1")
-    assert new_spec["baseline_sha"] == old_spec["baseline_sha"] == git.head()
+    assert new_spec["baseline_sha"] == git.head()
+    if prepared_worktree == "none":
+        assert old_spec["baseline_sha"] == git.head()
     assert new_spec["contract_hash"] != old_spec["contract_hash"] and approval is None
     history = project / ".stagemesh" / "planning" / "history"
     archived = [json.loads(path.read_text(encoding="utf-8")) for path in history.glob("*.stale.json")]

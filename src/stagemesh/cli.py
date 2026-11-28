@@ -1700,13 +1700,18 @@ def command_rebind_contract(args: argparse.Namespace) -> int:
         report = rebind_contract(store, project, args.task, validate=args.validate, reason=args.reason, force=args.force,
                                  review_invariants=tuple(args.review_invariant), command_invariants=tuple(args.command_invariant),
                                  plan=args.plan, from_manifest=args.from_manifest,
-                                 allow_workflow_modification=args.allow_workflow_modification)
+                                 allow_workflow_modification=args.allow_workflow_modification,
+                                 add_required_tests=Path(args.add_required_tests) if args.add_required_tests else None)
         if report.get("plan"):
             if not args.json:
                 print(f"task {args.task}: rebind plan only; no task, contract file, evidence or binding changed")
                 for item in report["classification"]:
                     print(f"  invariant {item['index']} -> {item['kind']}: {item['original']}")
                 print(f"  {len(report['invalidated_evidence'])} passed evidence row(s) would stop counting; --force required: {report['requires_force']}")
+            return report
+        if args.add_required_tests and not report["digest_changed"]:
+            if not args.json:
+                print(f"task {args.task}: all supplied required checks are already bound")
             return report
         if not args.json:
             old, new = (report["old_digest"] or "none")[:12], report["new_digest"][:12]
@@ -6567,6 +6572,7 @@ def build_parser() -> argparse.ArgumentParser:
     rebind.add_argument("--force", action="store_true", help="Accept that passed evidence bound to the old contract stops counting (it is kept as history)")
     rebind.add_argument("--reason", help="Why the contract changed (recorded in the audit event)")
     rebind.add_argument("--from-manifest", metavar="COMMIT:PATH", help="Bind a reviewed JSON file manifest from an exact commit")
+    rebind.add_argument("--add-required-tests", metavar="FILE", help="Append approved checks from a JSON list before implementation, preserving the frozen scope")
     rebind.add_argument("--allow-workflow-modification", action="store_true", help="Allow only the existing workflow modifications named in the reviewed manifest")
     rebind.add_argument("--review-invariant", type=int, action="append", default=[], metavar="INDEX", help="Explicitly classify an ambiguous legacy invariant as a review requirement (one-based frozen index; repeatable; --reason required)")
     rebind.add_argument("--command-invariant", type=int, action="append", default=[], metavar="INDEX", help="Explicitly classify a legacy invariant as an executable command (one-based frozen index; repeatable)")

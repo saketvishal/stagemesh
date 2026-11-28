@@ -126,6 +126,13 @@ When the integration baseline changes the manifest or its operation targets, the
 task. For a task with no candidate or workspace, a rebind can advance its baseline to a newer
 reviewed manifest commit reachable from the integration ref.
 
+Before implementation, append approved required checks with a JSON list of the same check objects
+used in `required_tests`. Review the resulting binding with
+`stagemesh rebind-contract --task ID --add-required-tests FILE --reason "approval reference" --plan --json`.
+Run the same command with `--plan` removed to apply it. The binding retains the existing tests,
+exact file scope, and baseline. Identical checks reuse the binding. A new contract digest requires
+fresh planning evidence.
+
 An independently confirmed unanswered planning decision holds its exact plan before a later window
 claims it. The report keeps the question and the task's next action visible, and the window can
 select other work. The hold survives an unrelated staging advance when the declared planning inputs
@@ -135,7 +142,9 @@ For a governed task with a generated contract, an updated task description with 
 scope and validation policy refreshes the contract before implementation. StageMesh archives the
 old planning artifacts and requests approval of the new independently challenged plan. An update
 that changes approved scope or arrives after implementation starts holds the task for an operator
-to reconcile the contract with the revised requirements. Existing work is preserved.
+to reconcile the contract with the revised requirements. A clean worktree created while advancing
+the recorded baseline is eligible for refresh when there is no implementation history or preserved
+work beyond the baseline. Existing work is preserved.
 
 This discipline lives in `src/stagemesh/providers.py` so it applies to Codex, Claude, Grok, Agy and any configured command provider. It is covered by `tests/test_canary_regression.py`.
 
