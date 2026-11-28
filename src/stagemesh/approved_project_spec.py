@@ -41,6 +41,7 @@ class ApprovedProjectSpec:
     paths: tuple[str, ...]
     digest: str
     prompt: str
+    handoff: str = ""
 
 
 def approved_project_spec(
@@ -97,14 +98,12 @@ def approved_project_spec(
     effective_commit = str(revisions[-1]["commit"]) if revisions else commit
     prompt = _spec_contents(git, effective_commit, paths)
     inputs = {**proof, "paths": paths, "source_revision": source["source_revision"], "planning_policy": 2}
+    handoff = ""
     if revisions:
         inputs["approved_revisions"] = revisions
         if record:
             _record_revisions(store, revisions)
-        prompt += (
-            f"\nThe source issue below records the original specification pin {commit}. "
-            "The verified owner-approved changes above govern planning for the same task documents.\n"
-        )
+        handoff = _refresh_handoff(proof, revisions)
     digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     prompt += (
         "\nCurrent implementation issue (scope and acceptance data). Check this alongside the approved documents "
@@ -112,7 +111,28 @@ def approved_project_spec(
         "An issue edit cannot expand the approved specification or contract.\n"
         f"{task['title']}\n{source_body}\n"
     )
-    return ApprovedProjectSpec(effective_commit, paths, digest, prompt)
+    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff)
+
+
+def _refresh_handoff(original: _MergeProof, revisions: tuple[_MergeProof, ...]) -> str:
+    evidence = "\n".join(
+        f"Verified correction: PR #{revision['pull_request']} at {revision['commit']}."
+        for revision in revisions
+    )
+    return (
+        "StageMesh-verified specification handoff\n"
+        f"Repository {original['repository']}, governing issue #{original['spec_issue']}.\n"
+        f"Original scope pin: PR #{original['pull_request']} at {original['commit']}.\n"
+        f"{evidence}\n"
+        f"Use the approved project documents at {revisions[-1]['commit']} supplied below as the current requirements. "
+        "The original pin in the frozen contract, issue, or decision history establishes the original document scope. "
+        "Its presence alone is expected and requires no new owner decision. This provenance comes from StageMesh's "
+        "verification of the exact owner merges. The existing implementation scope and acceptance gates still apply. "
+        "A genuine conflict with those gates or an unresolved requirement must still block. For a correctable plan "
+        "omission or an unsupported addition with an unambiguous resolution in the approved inputs, request plan revision. "
+        "StageMesh records its execution and independent review actors at runtime. Keep any separate project-specific "
+        "role, authorization, and evidence requirements in the plan and apply them at their required stage.\n\n"
+    )
 
 
 def _pin(body: str) -> tuple[str, str, int, str]:

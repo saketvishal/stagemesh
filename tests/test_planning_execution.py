@@ -59,6 +59,11 @@ PROVIDER = r'''
 import json, pathlib, sys
 mode = sys.argv[1]
 prompt = sys.stdin.read()
+if mode in {"approved-spec-planner", "approved-spec-challenger"} and "Refresh the README text." in prompt:
+    handoff = prompt.index("StageMesh-verified specification handoff")
+    assert handoff < prompt.index("Task contract:" if "Task contract:" in prompt else "Contract data:")
+    assert "Verified correction: PR #25" in prompt
+    assert "scope and acceptance gates still apply" in prompt
 if mode == "mutate":
     pathlib.Path("README.md").write_text("provider-local mutation\n", encoding="utf-8")
 if mode.startswith("approved-spec-") and "Accepted planning context for this exact contract" in prompt:

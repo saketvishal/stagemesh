@@ -401,6 +401,7 @@ def _ensure_executed_planning_owned(
     spec_payload, _approval = load_planning_artifacts(project, task_id)
     project_spec_digest = project_spec.digest if project_spec is not None else None
     spec_prompt = project_spec.prompt if project_spec is not None else ""
+    handoff = project_spec.handoff if project_spec is not None else ""
     contract = parse_contract(json.loads(contract_json)) if project_spec is not None else None
 
     def freeze_plan(payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -439,7 +440,7 @@ def _ensure_executed_planning_owned(
         task = store.get_task(task_id)
         planned, execution = _run_planning_candidates(
             store, project, task_id, baseline_sha, providers, "planner",
-            _planner_prompt(task_id, str(task["title"]), contract_json) + spec_prompt,
+            handoff + _planner_prompt(task_id, str(task["title"]), contract_json) + spec_prompt,
             lambda _adapter, payload: freeze_plan(payload),
             protocol_role="planner", pool=pool,
         )
@@ -526,7 +527,7 @@ def _ensure_executed_planning_owned(
             task = store.get_task(task_id)
             revised, execution = _run_planning_candidates(
                 store, project, task_id, baseline_sha, providers, "planner_revision",
-                _planner_revision_prompt(
+                handoff + _planner_revision_prompt(
                     task_id, str(task["title"]), frozen_spec.canonical_json,
                     frozen_existing.canonical_json, contract_json,
                 ) + spec_prompt,
@@ -577,7 +578,7 @@ def _ensure_executed_planning_owned(
         )
     frozen_challenge, execution = _run_planning_candidates(
         store, project, task_id, baseline_sha, providers, "challenger",
-        _challenger_prompt(
+        handoff + _challenger_prompt(
             task_id, frozen_spec.canonical_json, contract_json,
             automatic_planning_revision_count(store, task_id, frozen_spec.digest),
         ) + spec_prompt,
