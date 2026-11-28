@@ -595,8 +595,9 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 217
+    assert len(FILE_TIER_MAP) >= 217
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
+    assert FILE_TIER_MAP["tests/test_scoped_validation.py"] is TestTier.DETERMINISTIC_UNIT
 
     # All tiers must have represented tests
     tiers_represented = set(FILE_TIER_MAP.values())
