@@ -634,6 +634,7 @@ def _run_planned_gates(project: Path, candidate_sha: str, contract: ChangeContra
     from dataclasses import replace
 
     from .validation_reuse import gate_identity
+    from .validation_recovery import node_test_policy, node_test_target_digest
 
     planned = [*contract.gates, *invariant_gates(contract)]
     slots: list[GateResult | tuple[str, GateCommand] | None] = []
@@ -673,8 +674,20 @@ def _run_planned_gates(project: Path, candidate_sha: str, contract: ChangeContra
     executed: dict[tuple[Any, ...], GateResult] = {}
     if to_run:
         with candidate_workspace(project, candidate_sha) as gate_project:
+            native_targets = {
+                identity: node_test_target_digest(gate_project, gate) for identity, gate in to_run.items() if node_test_policy(gate)
+            }
             for identity, gate in to_run.items():
-                result = run_gate(gate_project, gate)
+                if identity in native_targets and (
+                    native_targets[identity] is None or native_targets[identity] != node_test_target_digest(gate_project, gate)
+                ):
+                    result = GateResult(
+                        gate.name, "FAILED", tuple(gate.command), None, "",
+                        "the verified native test file changed after candidate checkout; examine preceding build steps",
+                        "environment",
+                    )
+                else:
+                    result = run_gate(gate_project, gate)
                 executed[identity] = replace(result, input_fingerprint=fingerprints.get(identity))
     results: list[GateResult] = []
     shared: dict[tuple[Any, ...], GateResult] = {}
@@ -892,15 +905,21 @@ def _gate_temporary_directory() -> Iterator[str]:
 
 def run_gate(project: Path, gate: GateCommand) -> GateResult:
     from .gate_execution import bounded_output, classify_timeout, resolve_gate_executable
+    from .validation_recovery import node_test_evidence_problem, node_test_policy, node_test_reporter_argument
     from .validation_slot import validation_slot
 
     run_dir = project / gate.cwd if gate.cwd else project
     declared = tuple(gate.command)
     environment = _gate_environment(run_dir, gate)
+    native_policy = node_test_policy(gate)
+    if native_policy is not None:
+        environment = {k: v for k, v in (environment or os.environ).items() if k.casefold() != "node_options"}
     resolution = resolve_gate_executable(list(gate.command), run_dir, search_path=(environment or os.environ).get("PATH"))
     command = list(gate.command)
     if resolution is not None and resolution.executed:
         command[0] = resolution.executed
+    if native_policy is not None:
+        command.insert(2, node_test_reporter_argument())
     provenance = {
         "executed_command": tuple(command),
         "resolution": None if resolution is None else resolution.to_dict(),
@@ -961,13 +980,18 @@ def run_gate(project: Path, gate: GateCommand) -> GateResult:
             **provenance,
             policy_hash=policy_hash,
         )
+    stdout, stderr = _gate_output_text(result.stdout), _gate_output_text(result.stderr)
+    evidence_problem = (
+        node_test_evidence_problem(gate, stdout)
+        if result.returncode == 0 and native_policy is not None else None
+    )
     return GateResult(
         gate.name,
-        "PASSED" if result.returncode == 0 else "FAILED",
+        "PASSED" if result.returncode == 0 and evidence_problem is None else "FAILED",
         declared,
         result.returncode,
-        _gate_output_text(result.stdout),
-        _gate_output_text(result.stderr),
+        stdout,
+        "\n".join(part for part in (stderr, evidence_problem) if part),
         duration_seconds=round(time.monotonic() - started, 3),
         wait_seconds=waited, execution_seconds=ran,
         **provenance,

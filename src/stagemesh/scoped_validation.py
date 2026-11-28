@@ -19,9 +19,9 @@ _CONTROL_DIRS = frozenset({".stagemesh", ".git", ".codex", ".agents"})
 
 
 class ScopedTestTargetsMissing(RuntimeError):
-    def __init__(self, paths: list[str]):
+    def __init__(self, paths: list[str], requirement: str = "scoped test must be a regular file"):
         self.paths = paths
-        super().__init__("the exact candidate is missing regular scoped test files")
+        super().__init__(requirement)
 
 
 @dataclass(frozen=True)

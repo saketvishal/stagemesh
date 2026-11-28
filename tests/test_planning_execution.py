@@ -3,8 +3,10 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import shlex
 import shutil
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -1957,6 +1959,177 @@ def test_governed_scoped_test_rule_replans_and_executes_without_a_task_declarati
                     store, project, "4", parse_contract(revised), root_revision, load_config(project), STAGING_REF,
                     candidate_sha=published[0],
                 )
+
+
+@pytest.mark.parametrize("case", ["workspace", "workflow", "owner-hold"])
+def test_governed_saved_validation_hold_recovers_with_verified_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from stagemesh.planning_execution import ensure_executed_planning
+
+    workflow = ".github/workflows/quality.yml"
+    workspace = "packages/common"
+    target = f"{workspace}/test/contracts.test.ts" if case == "workspace" else "scripts/quality/gate.test.mjs"
+    if case == "workspace":
+        approved = "\n- [ ] Run \x60npm run check\x60 on the candidate.\n- [ ] Record scoped test evidence and internal acceptance.\n"
+        questions = [
+            f"Whether {workspace}/package.json (and/or root package.json) needs a scope revision to in-scope allowed_files "
+            "so the new test file can be wired into an automated gate (npm run check / npm test), or whether manual, "
+            "unenforced evidence is acceptable for this task's IMPL-03/IMPL-04 acceptance.",
+            f"Which concrete toolchain executes contracts.test.ts (node --test against tsc-built dist, a TS loader, "
+            f"or another runner), since no test framework or script currently exists in {workspace} and the plan does not pin one.",
+        ]
+    else:
+        approved = f"\n- [ ] C10: Verify the matrix and run \x60node --test {target}\x60 on the explicit candidate checkout.\n"
+        questions = [
+            f"Decide how the focused test suite ({target}) is wired into the actual CI gate given package.json is out of scope, "
+            "so the contract's required_tests entry ('npm run check') genuinely covers the new evidence.",
+        ]
+    if case == "owner-hold":
+        questions.append("Choose the required owner retention period")
+    if case != "owner-hold":
+        if not shutil.which("node") or not shutil.which("npm"):
+            pytest.skip("Node and npm are unavailable for the execution fixture")
+        version = subprocess.check_output(["node", "--version"], text=True)
+        if case == "workspace" and int(version.partition(".")[0].removeprefix("v")) < 24:
+            pytest.skip("Node 24 is required for native TypeScript in this fixture")
+
+    project, _ = _project_spec_case(tmp_path, monkeypatch, extra_spec=approved)
+    git = GitWorkspace(project)
+    original_workflow = (
+        "name: Quality\non: pull_request\njobs:\n  quality:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - uses: actions/setup-node@v4\n        with:\n          node-version: 24\n      - run: npm run check\n"
+    )
+    focused_workflow = (
+        "  focused:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n"
+        f"      - uses: actions/setup-node@v4\n        with:\n          node-version: 24\n      - run: node --test {target}\n"
+    )
+    (project / workflow).parent.mkdir(parents=True)
+    (project / workflow).write_text(original_workflow, encoding="utf-8")
+    package = {"name": "fixture-root", "private": True, "scripts": {"check": "node --version"}}
+    if case == "workspace":
+        package.update({"workspaces": ["packages/*"], "scripts": {
+            "check": "npm run build", "build": "npm run build --workspace @fixture/common",
+        }})
+        (project / workspace).mkdir(parents=True)
+        (project / workspace / "package.json").write_text(json.dumps({
+            "name": "@fixture/common", "type": "module", "scripts": {"build": "tsc -p tsconfig.json"},
+        }), encoding="utf-8")
+        (project / workspace / "tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "dist"}}), encoding="utf-8")
+        toolchain = tmp_path / "toolchain"
+        toolchain.mkdir()
+        # The fixture supplies deterministic emitted JavaScript. npm and the native Node TypeScript test actually run.
+        emit = toolchain / "emit.cjs"
+        emit.write_text(
+            "const fs=require('node:fs'); fs.mkdirSync('dist',{recursive:true}); "
+            "fs.writeFileSync('dist/index.js','export const answer = 42;');\n", encoding="utf-8",
+        )
+        if sys.platform == "win32":
+            (toolchain / "tsc.cmd").write_text(f'@node "{emit}"\n', encoding="utf-8")
+        else:
+            script = toolchain / "tsc"
+            script.write_text(f'#!/bin/sh\nnode "{emit}"\n', encoding="utf-8")
+            script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{toolchain}{os.pathsep}{os.environ['PATH']}")
+    (project / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    git.run("add", "package.json", ".github", *([workspace] if case == "workspace" else []))
+    git.run("commit", "-m", "Establish verified project tooling")
+    baseline = git.head()
+    git.run("branch", "wave/staging")
+    contract_path = project / ".stagemesh" / "contracts" / "4.json"
+    raw = json.loads(contract_path.read_bytes())
+    raw["allowed_files"] = [target] if case == "workspace" else [workflow, target]
+    raw["required_tests"] = [{"name": "aggregate", "command": ["npm", "run", "check"]}]
+    contract_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    settings_path = project / ".stagemesh" / "config.json"
+    settings = json.loads(settings_path.read_bytes())
+    planner = tmp_path / "validation-planner.py"
+    planner.write_text(
+        "import json, sys\nprompt=sys.stdin.read()\n"
+        "if 'Accepted planning context for this exact contract' in prompt: print(json.dumps(dict(decision='PASS')))\n"
+        f"else: print(json.dumps(dict(behavior=['Implement in scope'], affected_paths={raw['allowed_files']!r}, "
+        "acceptance_checks=['Run required checks'])))\n", encoding="utf-8",
+    )
+    challenger = tmp_path / "validation-challenger.py"
+    challenger.write_text(
+        "import json, sys\nprompt=sys.stdin.read()\n"
+        "if 'Accepted planning context for this exact contract' in prompt: payload=dict(decision='PASS')\n"
+        "elif 'Verified additive validation:' in prompt and 'recovery:node-test:' in prompt:\n"
+        "    payload=dict(verdict='accept', findings=[], required_decisions=[])\n"
+        f"else: payload=dict(verdict='needs-human-decision', findings=[], required_decisions={questions!r})\n"
+        "print(json.dumps(payload))\n", encoding="utf-8",
+    )
+    test_text = (
+        "import test from 'node:test'; import assert from 'node:assert/strict';\n"
+        + ("import {answer} from '../dist/index.js'; const value: number = answer;\n" if case == "workspace" else "const value = 42;\n")
+        + "test('executed named focused check', () => assert.equal(value, 42));\n"
+    )
+    implementer = tmp_path / "validation-implementation.py"
+    implementer.write_text(
+        "from pathlib import Path\n"
+        f"target=Path({target!r}); target.parent.mkdir(parents=True, exist_ok=True)\n"
+        f"target.write_text({test_text!r}, encoding='utf-8')\n"
+        + (f"Path({workflow!r}).write_text({(original_workflow + focused_workflow)!r}, encoding='utf-8')\n"
+           if case != "workspace" else ""),
+        encoding="utf-8",
+    )
+    settings["providers"]["planner"]["command"] = shlex.join([sys.executable, str(planner)])
+    settings["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(challenger)])
+    settings["providers"]["implementer"]["command"] = shlex.join([sys.executable, str(implementer)])
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    config = load_config(project)
+    db = project / ".stagemesh" / "stagemesh.sqlite3"
+    with contextlib.closing(Store(db)) as store:
+        store.migrate()
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        store.set_task_baseline("4", baseline)
+        bound = bind_task_contract(store, project, "4", baseline)
+        with monkeypatch.context() as old:
+            old.setattr(project_spec_module, "verified_node_recovery", lambda *_args: None)
+            ensure_executed_planning(store, project, "4", bound.digest, bound.canonical_json, baseline, config)
+            assert planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")[0] == []
+        assert load_planning_challenge(project, "4")["required_decisions"] == questions
+        selected, skipped = planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")
+        if case == "owner-hold":
+            assert not selected and "Choose the required owner retention period" in skipped["4"]
+            assert load_planning_challenge(project, "4")["required_decisions"] == questions
+            assert store.latest_candidate("4") is None
+            return
+        assert selected == ["4"], skipped
+
+        def run_child(task: str, steps: int) -> RunResult:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = cli_module.main(["--project", str(project), "run-ready", "--task", task, "--max-steps", str(steps), "--json"])
+            result = json.loads(output.getvalue())
+            return RunResult(result["stop_reason"], result["message"], code)
+
+        hooks = cli_module._wave_hooks(
+            project, store, base_ref="refs/heads/main", staging_ref=STAGING_REF, advance_ref=STAGING_REF, local=False, no_pr=False,
+        )
+        window = run_window(
+            store, project, config, WindowOptions(max_tasks=1),
+            WaveHooks(
+                run_child, hooks.advance_baseline,
+                open_pr=lambda _record: "https://github.com/test/project/pull/24", verify_publication=hooks.verify_publication,
+                target_sha=lambda: git.run("rev-parse", STAGING_REF).stdout.strip(),
+                is_ancestor=lambda old, new: git.run("merge-base", "--is-ancestor", old, new, check=False).returncode == 0,
+                repo_state=lambda: RepoState(main_ref="main", main_sha=baseline, origin_sha=baseline, relation="in_sync"),
+                main_sha=git.head,
+            ),
+            base_ref="refs/heads/main", staging_ref=STAGING_REF, runtime=RuntimeFreshness(running_from="source"),
+            list_prs=lambda _project: [], live_baseline=Check("repo", True, "fixture main is current", revision=baseline),
+        )
+        assert window.tasks[0].landing == "pr_opened", window.to_dict()
+        assert load_planning_challenge(project, "4")["required_decisions"] == []
+        saved = json.loads(store.task_contract("4")["canonical_json"])
+        assert saved["allowed_files"] == raw["allowed_files"]
+        assert [gate["command"] for gate in saved["required_tests"]] == [["npm", "run", "check"], ["node", "--test", target]]
+        row = store.conn.execute("SELECT payload FROM evidence WHERE task_id='4' AND kind='VALIDATION' AND status='PASSED'").fetchone()
+        assert json.loads(row[0])["validation_reuse"]["ran"] == ["aggregate", f"recovery:node-test:{target}"]
 
 
 def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(

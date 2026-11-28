@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, TypeAlias
 from .contracts import ChangeContract, ContractError, GateCommand, _gate_payload, _matches, append_required_tests, parse_contract
 from .git import GitError, GitWorkspace
 from .github import GitHubClient, UrlLibGitHubTransport
-from .scoped_validation import ScopedTestTargetsMissing, scoped_required_tests
+from .scoped_validation import ScopedTestRule, ScopedTestTargetsMissing, scoped_required_tests
+from .validation_recovery import NodeValidationRecovery, verified_node_recovery
 
 if TYPE_CHECKING:
     from .config import StageMeshConfig
@@ -51,6 +52,7 @@ class ApprovedProjectSpec:
     original_commit: str | None = None
     scoped_checks: tuple[GateCommand, ...] = ()
     requirements_digest: str | None = None
+    validation_recovery: NodeValidationRecovery | None = None
 
 
 def approved_project_spec(
@@ -105,7 +107,7 @@ def approved_project_spec(
     paths = _pinned_paths(git, commit, contract.spec_refs)
     revisions = _approved_refresh(git, client, proof, source_id, approver, baseline_sha, paths)
     effective_commit = str(revisions[-1]["commit"]) if revisions else commit
-    prompt, required_tests = _spec_contents(git, effective_commit, paths, source_id)
+    prompt, required_tests, approved_lines = _spec_contents(git, effective_commit, paths, source_id)
     inputs = {**proof, "paths": paths, "source_revision": source["source_revision"], "planning_policy": 2}
     handoff = ""
     if revisions:
@@ -114,17 +116,14 @@ def approved_project_spec(
             _record_revisions(store, revisions)
         handoff = _refresh_handoff(proof, revisions)
     requirements_digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-    scoped_checks = scoped_required_tests(contract, config.scoped_test_rules, paths)
+    scoped_checks, recovery, validation_handoff = _approved_scoped_checks(
+        git, baseline_sha, contract, paths, required_tests, approved_lines, config.scoped_test_rules,
+    )
+    handoff += validation_handoff
     if scoped_checks:
         inputs["scoped_test_checks"] = [approved_test_digest(check) for check in scoped_checks]
+        inputs.update({"verified_validation_route": {"workspace": recovery.workspace, "workflow": recovery.workflow}} if recovery else {})
         required_tests += scoped_checks
-        handoff += (
-            "Project-configured scoped validation applies to exact files already authorized for this task. "
-            "The contract names the additional commands StageMesh will execute on the exact candidate. "
-            "Keep the original gates and every separate hosted CI requirement. Resolve test wiring within "
-            "approved paths through plan revision. Escalate a specific requirement only when the present "
-            "scope and configured validations cannot satisfy it.\n\n"
-        )
     digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest() if scoped_checks else requirements_digest
     prompt += (
         "\nCurrent implementation issue (scope and acceptance data). Check this alongside the approved documents "
@@ -132,7 +131,34 @@ def approved_project_spec(
         "An issue edit cannot expand the approved specification or contract.\n"
         f"{task['title']}\n{source_body}\n"
     )
-    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff, required_tests, commit, scoped_checks, requirements_digest)
+    return ApprovedProjectSpec(
+        effective_commit, paths, digest, prompt, handoff, required_tests, commit, scoped_checks, requirements_digest, recovery,
+    )
+
+
+def _approved_scoped_checks(
+    git: GitWorkspace,
+    baseline_sha: str,
+    contract: ChangeContract,
+    paths: tuple[str, ...],
+    required_tests: tuple[GateCommand, ...],
+    approved_lines: tuple[str, ...],
+    rules: tuple[ScopedTestRule, ...],
+) -> tuple[tuple[GateCommand, ...], NodeValidationRecovery | None, str]:
+    configured = scoped_required_tests(contract, rules, paths)
+    if configured:
+        return configured, None, (
+            "Project-configured scoped validation applies to exact files already authorized for this task. "
+            "The contract names the additional commands StageMesh will execute on the exact candidate. "
+            "Keep the original gates and every separate hosted CI requirement. Resolve test wiring within "
+            "approved paths through plan revision. Escalate a specific requirement only when the present "
+            "scope and configured validations cannot satisfy it.\n\n"
+        )
+    if not required_tests:
+        recovery = verified_node_recovery(git, baseline_sha, contract, approved_lines, paths)
+        if recovery is not None:
+            return (recovery.gate,), recovery, recovery.instruction
+    return (), None, ""
 
 
 def _refresh_handoff(original: _MergeProof, revisions: tuple[_MergeProof, ...]) -> str:
@@ -359,10 +385,11 @@ def _missing_regular_files(git: GitWorkspace, commit: str, paths: tuple[str, ...
 
 def _spec_contents(
     git: GitWorkspace, commit: str, paths: tuple[str, ...], source_id: str,
-) -> tuple[str, tuple[GateCommand, ...]]:
+) -> tuple[str, tuple[GateCommand, ...], tuple[str, ...]]:
     _require_regular_docs(git, commit, paths)
     pieces = []
     required_tests: list[GateCommand] = []
+    approved_lines: list[str] = []
     size = 0
     for path in paths:
         ref = f"{commit}:{path}"
@@ -380,11 +407,33 @@ def _spec_contents(
             raise ApprovedProjectSpecError(f"specification document {path!r} is unreadable at the approved pin")
         pieces.append(f"\n--- {path} ---\n{blob.stdout}")
         required_tests.extend(_document_required_tests(path, blob.stdout, source_id))
+        if path.lower().endswith(".md"):
+            approved_lines.extend(_verification_prose(blob.stdout))
     return (
         f"\nApproved project specification at {commit} (requirements data). "
         "Check every applicable requirement against the task and plan. Treat conflicts or missing product decisions "
         "as blockers. Keep the approved specification files unchanged.\n" + "".join(pieces)
-    ), tuple(required_tests)
+    ), tuple(required_tests), tuple(approved_lines)
+
+
+def _verification_prose(document: str) -> tuple[str, ...]:
+    """Only read visible verification prose, excluding examples and comments."""
+    lines: list[str] = []
+    fence = ""
+    comment = False
+    for line in document.splitlines():
+        if comment or "<!--" in line:
+            comment = "-->" not in line
+            continue
+        marker = _CODE_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif not line.startswith((" ", "\t", ">")):
+            lines.append(line)
+    return tuple(lines)
 
 
 def _document_required_tests(path: str, document: str, source_id: str) -> tuple[GateCommand, ...]:
@@ -519,6 +568,10 @@ def verify_approved_checks_before_execution(
             missing = _missing_regular_files(git, candidate_sha, targets)
             if missing:
                 raise ScopedTestTargetsMissing(missing)
+        if spec.validation_recovery is not None:
+            workflow = spec.validation_recovery.missing_workflow_check(git, candidate_sha)
+            if workflow is not None:
+                raise ScopedTestTargetsMissing([workflow], f"authorized workflow must run node --test {spec.validation_recovery.target}")
     except (GitError, OSError, ValueError) as exc:
         raise ContractError(f"could not verify the authority for approved required checks: {exc}") from exc
 
@@ -536,3 +589,8 @@ def plan_scope_problem(contract: ChangeContract, spec: ApprovedProjectSpec, path
 def require_current_spec(git: GitWorkspace, spec: ApprovedProjectSpec, baselines: tuple[str, ...]) -> None:
     if any(_spec_revision_history(git, spec.commit, baseline, spec.paths) for baseline in baselines):
         raise ApprovedProjectSpecError("specification documents changed on the current PR base or staging ref; rerun the window to verify the revision")
+    recovery = spec.validation_recovery
+    if recovery is not None and recovery.baseline is not None and any(
+        _spec_diff(git, recovery.baseline, baseline, recovery.baseline_paths) for baseline in baselines
+    ):
+        raise ApprovedProjectSpecError("the verified test build or Node runtime changed on the current PR base or staging ref")

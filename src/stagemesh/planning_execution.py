@@ -101,6 +101,7 @@ from .spec_planning import (
     validate_planning_spec,
 )
 from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
+from .validation_recovery import NodeValidationRecovery
 
 PLANNER_RECEIPT = "planning.spec_produced"
 CHALLENGER_RECEIPT = "planning.challenge_produced"
@@ -502,7 +503,18 @@ def _unchanged_spec_decisions(
         and plan.spec.contract_hash == record["digest"]
         and _decision_inputs_unchanged(project, plan.spec, baseline, record)
     ):
-        return challenge.challenge.required_decisions
+        decisions = challenge.challenge.required_decisions
+        recovery = spec.validation_recovery
+        if (
+            recovery is not None and receipt.get("project_spec_digest") != spec.digest
+            and challenge.challenge.verdict == "needs-human-decision" and decisions
+            and all(recovery.answers(question) for question in decisions)
+            and _plan_may_recover(store, project, task_id, challenge)
+        ):
+            planner = _trusted_receipt(store, PLANNER_RECEIPT, task_id, plan.digest)
+            if planner is not None and _independent_challenge_roles(challenge.challenge, planner, receipt):
+                return ()  # The verified test route changes planning inputs; the new exact plan still needs independent review.
+        return decisions
     return ()
 
 
@@ -519,14 +531,16 @@ def _unreviewed_revision_questions(
         question for question in frozen.challenge.required_decisions
         if _cites_verified_revision_pair(question, spec.original_commit, spec.commit)
     )
-    if not questions or has_implementation_work(store, project, task_id):
-        return ()
+    return questions if questions and _plan_may_recover(store, project, task_id, frozen) else ()
+
+
+def _plan_may_recover(store: Store, project: Path, task_id: str, frozen: FrozenPlanningChallenge) -> bool:
+    if has_implementation_work(store, project, task_id):
+        return False
     _, approval_path = planning_artifact_paths(project, task_id)
-    if approval_path.exists() or approval_path.is_symlink() or any(
+    return not (approval_path.exists() or approval_path.is_symlink() or any(
         approval.get("planning_challenge_hash") == frozen.digest for approval in store.planning_approval_receipts(task_id)
-    ):
-        return ()
-    return questions
+    ))
 
 
 def _cites_verified_revision_pair(question: str, original: str, current: str) -> bool:
@@ -815,6 +829,7 @@ def _ensure_executed_planning_owned(
         ) + spec_prompt,
         lambda adapter, payload: _freeze_challenge(
             payload, frozen_spec.digest, str(planner["provider"]), adapter.name, protected_decisions=protected_decisions,
+            validation_recovery=project_spec.validation_recovery if project_spec is not None else None,
         ),
         protocol_role="challenger", pool=pool,
     )
@@ -1414,6 +1429,7 @@ def _freeze_challenge(
     challenger_provider: str,
     *,
     protected_decisions: tuple[str, ...] = (),
+    validation_recovery: NodeValidationRecovery | None = None,
 ) -> Any:
     allowed = {"verdict", "findings", "required_decisions"}
     unknown = set(payload) - allowed
@@ -1434,6 +1450,17 @@ def _freeze_challenge(
     }
     try:
         frozen = fit_provider_planning_challenge(challenge_payload)
+        if validation_recovery is not None and frozen.challenge.required_decisions:
+            unresolved = [question for question in frozen.challenge.required_decisions if not validation_recovery.answers(question)]
+            if len(unresolved) < len(frozen.challenge.required_decisions):
+                challenge_payload["required_decisions"] = unresolved
+                challenge_payload["verdict"] = "needs-human-decision" if unresolved else "revise"
+                if not unresolved and not frozen.challenge.findings:
+                    challenge_payload["findings"] = [{
+                        "kind": "missing-test",
+                        "summary": "Revise the plan to record the verified additive test route and preserve all existing checks.",
+                    }]
+                frozen = fit_provider_planning_challenge(challenge_payload)
         if not protected_decisions:
             return frozen
         challenge_payload["verdict"] = "needs-human-decision"

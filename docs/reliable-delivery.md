@@ -214,6 +214,16 @@ rule cannot supply a separately required hosted CI check or authorize workflow e
 Patterns are case-sensitive, and wildcards stay within each path segment. An unresolved
 owner decision stays on hold across changes to test rules alone.
 
+In approved-spec mode, StageMesh can also recover a validation-only hold when the
+verified requirements and exact file scope already prove a native Node test route.
+This includes an explicitly named candidate test with an authorized hosted workflow,
+or a scoped TypeScript test supported by the existing workspace build and the checked-in
+Node 24 workflow. It keeps the aggregate check, executes the additive command on the
+exact candidate, checks that the authorized workflow includes the separately required
+step when applicable, and independently challenges the revised plan. A local result
+cannot supply hosted evidence. Work already in progress and genuine owner decisions
+retain their existing gates.
+
 If a saved challenge predates recorded delivery of the verified correction and asks which of the
 original and corrected commits governs, StageMesh can independently recheck that question at pickup.
 Other saved owner decisions remain active. The old challenge is retained in history, and the recheck

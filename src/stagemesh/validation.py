@@ -606,7 +606,7 @@ class Validator:
             payload = {
                 "validator": "contract", **(bound.evidence_payload() if bound else {}),
                 "findings": [
-                    {"code": "scoped_test_missing", "path": path, "message": f"scoped test must be a regular file: {path}"}
+                    {"code": "scoped_test_missing", "path": path, "message": f"{exc}: {path}"}
                     for path in exc.paths
                 ],
             }
