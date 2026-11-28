@@ -12,7 +12,8 @@ from .github import detect_github_repository
 from .provider_catalog import balanced_provider_pools, catalog_names
 from .routing import RoutingMode
 from .security import SecurityBoundaryError, WorkspaceBoundary
-from .spec_planning import ApprovalAuthority, approval_authority_from_gate_config
+from .scoped_validation import ScopedTestRule, parse_scoped_test_rules
+from .spec_planning import ApprovalAuthority, _is_link_or_junction, approval_authority_from_gate_config
 
 # How long a passing live provider check stays fresh (routing.live_acceptance_ttl_seconds overrides it): 7 days.
 DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS = 7 * 24 * 60 * 60.0
@@ -201,6 +202,7 @@ def _planning_gate_policy(
         "challenger_provider",
         "approval_authority",  # parsed separately by _approval_authority
         "plan_approval",
+        "scoped_test_rules",
     }
     if unknown:
         raise ConfigValidationError(f"planning_gate has unsupported keys: {', '.join(sorted(unknown))}")
@@ -511,6 +513,7 @@ class StageMeshConfig:
     research: ResearchConfig | None = None
     driver: DriverInstallConfig | None = None
     spec_governance: SpecGovernanceConfig | None = None
+    scoped_test_rules: tuple[ScopedTestRule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -529,7 +532,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
     source = "defaults"
     if path.exists():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+            loaded = _decode_project_config(path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ConfigValidationError("config file must be valid JSON") from exc
         if not isinstance(loaded, dict):
@@ -642,6 +645,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
             "governance_profile governed-sdd requires planning_gate.approval_authority"
         )
     plan_approval = str(planning_gate.get("plan_approval", "operator"))
+    scoped_test_rules = _load_scoped_test_rules(project, path, planning_gate, plan_approval)
     if plan_approval == "approved-spec" and (
         not github.owner or not github.repo or approval_authority is None
         or not re.fullmatch(r"github:[a-z0-9][a-z0-9-]{0,38}", approval_authority.approver_id)
@@ -704,6 +708,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
         challenger_provider=challenger_provider,
         approval_authority=approval_authority,
         plan_approval=plan_approval,
+        scoped_test_rules=scoped_test_rules,
         research=_research_config(_optional_mapping(data, "research"), known),
         driver=_driver_install_config(_optional_mapping(data, "driver")) if "driver" in data else None,
         spec_governance=_spec_governance_config(
@@ -711,6 +716,39 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
             require_independent_review=require_review,
         ),
     )
+
+
+def _load_scoped_test_rules(
+    project: Path, path: Path, planning_gate: dict[str, object], mode: str,
+) -> tuple[ScopedTestRule, ...]:
+    if "scoped_test_rules" not in planning_gate:
+        return ()
+    if mode != "approved-spec":
+        raise ConfigValidationError("planning_gate.scoped_test_rules requires approved-spec planning")
+    expected = project / ".stagemesh" / "config.json"
+    if path.absolute() != expected or any(_is_link_or_junction(item) for item in (expected.parent, expected)):
+        raise ConfigValidationError("planning_gate.scoped_test_rules requires the protected project-root configuration")
+    try:
+        return parse_scoped_test_rules(planning_gate["scoped_test_rules"])
+    except ValueError as exc:
+        raise ConfigValidationError(f"planning_gate.{exc}") from exc
+
+
+def _decode_project_config(raw: str) -> object:
+    duplicates = False
+    has_scoped_rules = False
+
+    def inspect_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal duplicates, has_scoped_rules
+        result = dict(pairs)
+        duplicates = duplicates or len(result) != len(pairs)
+        has_scoped_rules = has_scoped_rules or "scoped_test_rules" in result
+        return result
+
+    root = json.loads(raw, object_pairs_hook=inspect_object)
+    if duplicates and has_scoped_rules:
+        raise ConfigValidationError("planning_gate.scoped_test_rules requires project configuration with unique JSON fields")
+    return root
 
 
 def _string(value: object) -> str | None:

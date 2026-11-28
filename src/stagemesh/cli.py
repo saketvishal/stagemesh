@@ -5468,6 +5468,8 @@ def command_config(args: argparse.Namespace) -> int:
                         "plan_approval": config.plan_approval,
                         "require_approved_spec": config.require_approved_spec,
                         "require_plan_challenge": config.require_plan_challenge,
+                        **({"scoped_test_rules": {rule.name: rule.pattern for rule in config.scoped_test_rules}}
+                           if config.scoped_test_rules else {}),
                     },
                     "github": {
                         "owner": config.github.owner,

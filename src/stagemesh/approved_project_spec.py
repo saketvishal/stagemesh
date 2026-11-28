@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, TypeAlias
 from .contracts import ChangeContract, ContractError, GateCommand, _gate_payload, _matches, append_required_tests, parse_contract
 from .git import GitError, GitWorkspace
 from .github import GitHubClient, UrlLibGitHubTransport
+from .scoped_validation import ScopedTestTargetsMissing, scoped_required_tests
 
 if TYPE_CHECKING:
     from .config import StageMeshConfig
@@ -48,6 +49,8 @@ class ApprovedProjectSpec:
     handoff: str = ""
     required_tests: tuple[GateCommand, ...] = ()
     original_commit: str | None = None
+    scoped_checks: tuple[GateCommand, ...] = ()
+    requirements_digest: str | None = None
 
 
 def approved_project_spec(
@@ -110,14 +113,26 @@ def approved_project_spec(
         if record:
             _record_revisions(store, revisions)
         handoff = _refresh_handoff(proof, revisions)
-    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    requirements_digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    scoped_checks = scoped_required_tests(contract, config.scoped_test_rules, paths)
+    if scoped_checks:
+        inputs["scoped_test_checks"] = [approved_test_digest(check) for check in scoped_checks]
+        required_tests += scoped_checks
+        handoff += (
+            "Project-configured scoped validation applies to exact files already authorized for this task. "
+            "The contract names the additional commands StageMesh will execute on the exact candidate. "
+            "Keep the original gates and every separate hosted CI requirement. Resolve test wiring within "
+            "approved paths through plan revision. Escalate a specific requirement only when the present "
+            "scope and configured validations cannot satisfy it.\n\n"
+        )
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest() if scoped_checks else requirements_digest
     prompt += (
         "\nCurrent implementation issue (scope and acceptance data). Check this alongside the approved documents "
         "and frozen contract. A conflict that changes authorized implementation is a blocker. "
         "An issue edit cannot expand the approved specification or contract.\n"
         f"{task['title']}\n{source_body}\n"
     )
-    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff, required_tests, commit)
+    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff, required_tests, commit, scoped_checks, requirements_digest)
 
 
 def _refresh_handoff(original: _MergeProof, revisions: tuple[_MergeProof, ...]) -> str:
@@ -321,15 +336,25 @@ def _names_spec_revision(body: str, source_id: str, spec_id: str) -> bool:
 
 
 def _require_regular_docs(git: GitWorkspace, commit: str, paths: tuple[str, ...]) -> None:
+    try:
+        missing = _missing_regular_files(git, commit, paths)
+    except GitError as exc:
+        raise ApprovedProjectSpecError("approved specification paths could not be verified") from exc
+    if missing:
+        raise ApprovedProjectSpecError("approved specification paths must remain regular files at the verified revision")
+
+
+def _missing_regular_files(git: GitWorkspace, commit: str, paths: tuple[str, ...]) -> list[str]:
     listing = git.run(
         "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit,
         "--", *paths, check=False, encoding="utf-8",
     )
-    regular_docs = {
+    regular_files = {
         row.partition("\t")[2] for row in listing.stdout.split("\0") if row.startswith(("100644 blob ", "100755 blob "))
     }
-    if listing.returncode or regular_docs != set(paths):
-        raise ApprovedProjectSpecError("approved specification paths must remain regular files at the verified revision")
+    if listing.returncode:
+        raise GitError("could not verify regular files in the exact Git revision")
+    return sorted(set(paths) - regular_files)
 
 
 def _spec_contents(
@@ -467,14 +492,14 @@ def require_current_test_authority(store: Store, task_id: str, contract: ChangeC
 
 def verify_approved_checks_before_execution(
     store: Store, project: Path, task_id: str, contract: ChangeContract, baseline: str | None,
-    config: StageMeshConfig, integration_ref: str | None,
+    config: StageMeshConfig, integration_ref: str | None, *, candidate_sha: str,
 ) -> None:
     """Validation recovery must also verify the authority for automatically imported commands."""
-    if not _adopted_test_names(store, task_id, contract):
-        return
-    if config.plan_approval != "approved-spec" or baseline is None:
-        raise ContractError("automatically bound checks require the verified approved-spec policy and exact baseline")
     try:
+        if not _adopted_test_names(store, task_id, contract) and not scoped_required_tests(contract, config.scoped_test_rules, ()):
+            return
+        if config.plan_approval != "approved-spec" or baseline is None:
+            raise ApprovedProjectSpecError("automatically bound checks require the verified approved-spec policy and exact baseline")
         from .window_journal import latest_task_context
 
         spec = approved_project_spec(store, project, task_id, contract, baseline, config)
@@ -489,6 +514,11 @@ def verify_approved_checks_before_execution(
         require_current_test_authority(store, task_id, contract, spec)
         if append_required_tests(contract, spec.required_tests) != contract:
             raise ApprovedProjectSpecError("the current approved spec requires additional checks before implementation")
+        if spec.scoped_checks:
+            targets = tuple(dict.fromkeys(check.command[-1].removeprefix("./") for check in spec.scoped_checks))
+            missing = _missing_regular_files(git, candidate_sha, targets)
+            if missing:
+                raise ScopedTestTargetsMissing(missing)
     except (GitError, OSError, ValueError) as exc:
         raise ContractError(f"could not verify the authority for approved required checks: {exc}") from exc
 

@@ -275,6 +275,10 @@ def governed_pickup_error(
             plan_baseline = plan.spec.baseline_sha
             planner = _trusted_receipt(store, PLANNER_RECEIPT, task_id, plan_digest)
             if project_spec_digest is not None and (planner or {}).get("project_spec_digest") != project_spec_digest:
+                if project_spec is not None and contract is not None and baseline_sha is not None:
+                    decisions = _unchanged_spec_decisions(store, project, task_id, project_spec, contract, baseline_sha)
+                    if decisions:
+                        return _saved_decision_error(decisions)
                 if store.latest_candidate(task_id) is not None:
                     return PlanningExecutionError(APPROVED_SPEC_REQUIRED, "approved inputs changed after implementation; review the preserved candidate")
                 return governed_planning_error(store, config, task_id=task_id, pool=pool)
@@ -308,10 +312,7 @@ def governed_pickup_error(
                             if error is None and keep_planning_baseline is not None:
                                 keep_planning_baseline(task_id)
                             return error
-                        return PlanningExecutionError(
-                            "planning_decision_required",
-                            "independent planning challenge requires a human decision: " + json.dumps(decisions, ensure_ascii=False),
-                        )
+                        return _saved_decision_error(decisions)
                     if not pending_spec_tests and plan_baseline == baseline_sha and (
                         frozen.challenge.verdict != "revise" or decisions
                         or automatic_planning_revision_count(store, task_id, plan_digest) >= MAX_AUTOMATIC_PLANNING_REVISIONS
@@ -450,7 +451,7 @@ def _bind_spec_tests(
     current = store.task_contract(task_id)
     if current is None or current["digest"] != contract_hash or current["baseline_sha"] != baseline:
         raise ValueError("the frozen contract or baseline changed during validation refresh; rerun the window")
-    if _preserve_existing_spec_decision(store, project, task_id, spec, current, baseline):
+    if _unchanged_spec_decisions(store, project, task_id, spec, current, baseline):
         raise ValueError("the saved owner decision is still open for this approved specification; resolve it in the governing inputs")
     if store.has_active_claim(task_id) or store.active_execution_kinds(task_id):
         raise ValueError("the task has a live claim or execution; rerun once it is idle")
@@ -475,26 +476,34 @@ def _bind_spec_tests(
     return digest, canonical
 
 
-def _preserve_existing_spec_decision(
+def _saved_decision_error(decisions: tuple[str, ...]) -> PlanningExecutionError:
+    return PlanningExecutionError(
+        "planning_decision_required",
+        "independent planning challenge requires a human decision: " + json.dumps(decisions, ensure_ascii=False),
+    )
+
+
+def _unchanged_spec_decisions(
     store: Store, project: Path, task_id: str, spec: ApprovedProjectSpec, record: Any, baseline: str,
-) -> bool:
+) -> tuple[str, ...]:
     payload, _ = load_planning_artifacts(project, task_id)
     challenge_payload = load_planning_challenge(project, task_id)
     if payload is None or challenge_payload is None:
-        return False
+        return ()
     try:
         plan = freeze_planning_spec(payload)
         challenge = freeze_planning_challenge(challenge_payload)
     except PlanningSpecError:
-        return False
+        return ()
     receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task_id, challenge.digest)
-    return (
-        bool(challenge.challenge.required_decisions)
-        and receipt is not None and receipt.get("project_spec_digest") == spec.digest
+    if (
+        receipt is not None and (receipt.get("requirements_digest") or receipt.get("project_spec_digest")) == spec.requirements_digest
         and receipt.get("planning_spec_hash") == plan.digest
         and plan.spec.contract_hash == record["digest"]
         and _decision_inputs_unchanged(project, plan.spec, baseline, record)
-    )
+    ):
+        return challenge.challenge.required_decisions
+    return ()
 
 
 def _unreviewed_revision_questions(
@@ -589,6 +598,7 @@ def _ensure_executed_planning_owned(
         raise PlanningExecutionError(exc.code, str(exc)) from exc
     spec_payload, _approval = load_planning_artifacts(project, task_id)
     project_spec_digest = project_spec.digest if project_spec is not None else None
+    requirements_digest = project_spec.requirements_digest if project_spec is not None else None
     spec_prompt = project_spec.prompt if project_spec is not None else ""
     handoff = project_spec.handoff if project_spec is not None else ""
     contract = parse_contract(json.loads(contract_json)) if project_spec is not None else None
@@ -614,11 +624,12 @@ def _ensure_executed_planning_owned(
             if changed and store.latest_candidate(task_id) is not None:
                 raise PlanningExecutionError(APPROVED_SPEC_REQUIRED, "approved inputs changed after implementation; review the preserved candidate")
             record = store.task_contract(task_id)
-            if stale and not changed and record is not None and _preserve_existing_spec_decision(
+            if (stale or changed) and record is not None and _unchanged_spec_decisions(
                 store, project, task_id, project_spec, record, baseline_sha,
             ):
+                context = "an unrelated baseline advance" if stale and not changed else "a scoped validation policy change"
                 raise PlanningExecutionError(
-                    "planning_decision_required", "the saved owner decision is still open after an unrelated baseline advance",
+                    "planning_decision_required", f"the saved owner decision is still open after {context}",
                 )
             stale = stale or changed
         if stale:
@@ -650,6 +661,7 @@ def _ensure_executed_planning_owned(
             frozen.digest,
             execution,
             project_spec_digest=project_spec_digest,
+            requirements_digest=requirements_digest,
         )
         _write_new(spec_path, json.dumps(normalized, sort_keys=True, separators=(",", ":")))
         spec_payload = normalized
@@ -746,6 +758,7 @@ def _ensure_executed_planning_owned(
                 revised_frozen.digest,
                 execution,
                 project_spec_digest=project_spec_digest,
+                requirements_digest=requirements_digest,
             )
             try:
                 publish_automatic_planning_revision(
@@ -828,6 +841,7 @@ def _ensure_executed_planning_owned(
         planning_spec_hash=frozen_spec.digest,
         review_protocol_version=PLANNING_CHALLENGE_REVIEW_PROTOCOL_VERSION,
         project_spec_digest=project_spec_digest,
+        requirements_digest=requirements_digest,
         spec_handoff_digest=handoff_digest,
         rechecked_challenge_digest=recheck.digest if recheck is not None else None,
     )
@@ -1207,6 +1221,9 @@ def _planner_prompt(task_id: str, title: str, contract_json: str) -> str:
         "Do not edit files. Reply with one JSON object and no progress text. Required fields: "
         "behavior (list), affected_paths (list), acceptance_checks (list). Optional fields: "
         "non_goals (list), decisions (list of question/resolution objects), spec_refs (list). "
+        "For a required focused suite, name the concrete runner and how it will be enforced. Keep all declared gates. "
+        "Use repository-supported test commands and authorized CI paths. Treat selection among equivalent in-scope "
+        "test runners as a technical choice. Identify any actual missing authority or scope separately. "
         + _PLANNER_PATH_PROTOCOL
         + f"Use no more than {MAX_ITEMS} entries per list and {MAX_TEXT_CHARS} characters per "
         f"descriptive entry; the complete canonical JSON must fit {MAX_CANONICAL_CHARS} characters. "
@@ -1293,6 +1310,9 @@ def _challenger_prompt(
         "human approval or authorization is context only and is not operator approval; StageMesh enforces accountable approval "
         "separately. Do not ask whether the task is authorized. Use needs-human-decision only for an unresolved product, design, "
         "or governance choice that changes the implementation plan. "
+        "A missing test command or CI step is a plan revision when repository evidence supplies an in-scope remedy. "
+        "An additive candidate test can coexist with a required aggregate check. It does not substitute for a "
+        "required hosted workflow check. Escalate only when the remaining requirement has no supported in-scope route. "
         "Do not edit files. Reply with one JSON object and no progress text containing verdict "
         "(accept, revise, or needs-human-decision), findings (kind/summary objects), and required_decisions (list). "
         f"Every finding kind must be exactly one of: {allowed_kinds}. "
@@ -1478,6 +1498,7 @@ def _record_receipt(
     planning_spec_hash: str | None = None,
     review_protocol_version: int | None = None,
     project_spec_digest: str | None = None,
+    requirements_digest: str | None = None,
     spec_handoff_digest: str | None = None,
     rechecked_challenge_digest: str | None = None,
 ) -> None:
@@ -1496,6 +1517,7 @@ def _record_receipt(
             "provider_invoked": True,
             "review_protocol_version": review_protocol_version,
             "project_spec_digest": project_spec_digest,
+            "requirements_digest": requirements_digest,
             "spec_handoff_digest": spec_handoff_digest,
             "rechecked_challenge_digest": rechecked_challenge_digest,
         },
@@ -1566,6 +1588,7 @@ def _latest_receipt(
                 "provider_invoked",
                 "review_protocol_version",
                 "project_spec_digest",
+                "requirements_digest",
                 "spec_handoff_digest",
                 "rechecked_challenge_digest",
             )

@@ -42,6 +42,7 @@ from .persistence import Store
 from .process_identity import owner_execution_fields
 from .queue_control import OperatorStopRequested
 from .remediation import finding_identity
+from .scoped_validation import ScopedTestTargetsMissing
 from .review_identity import IMPLEMENTATION_DERIVATION, implementation_identity
 from .validation_plan import (
     DOCS_ONLY,
@@ -225,6 +226,7 @@ class Validator:
             integration_ref = self.integration_ref or _integration_ref(project)
             verify_approved_checks_before_execution(
                 store, project, task_id, bound.contract, bound.baseline_sha, project_config, integration_ref,
+                candidate_sha=candidate_sha,
             )
             spec_config = project_config.spec_governance
             try:
@@ -599,6 +601,15 @@ class Validator:
                     exc.add_note("validation cleanup detail audit could not be persisted")
                     raise exc from audit_error
             raise
+        except ScopedTestTargetsMissing as exc:
+            status = EvidenceStatus.FAILED
+            payload = {
+                "validator": "contract", **(bound.evidence_payload() if bound else {}),
+                "findings": [
+                    {"code": "scoped_test_missing", "path": path, "message": f"scoped test must be a regular file: {path}"}
+                    for path in exc.paths
+                ],
+            }
         except ValidationServiceError as exc:
             from .remediation import bounded_failure_text
 

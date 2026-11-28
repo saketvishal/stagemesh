@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import shlex
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ import stagemesh.cli as cli_module
 from stagemesh import approved_project_spec as project_spec_module
 from stagemesh.config import ConfigValidationError, load_config
 from stagemesh.contract_binding import bind_task_contract
+from stagemesh.contracts import ContractError, parse_contract
 from stagemesh.domain import ExecutionKind, ExecutionStatus
 from stagemesh.git import GitWorkspace
 from stagemesh.github import GitHubResult
@@ -1783,6 +1785,178 @@ def test_governed_approved_spec_holds_invalid_or_conflicting_required_checks(
     with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
         assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
         assert not list(store.task_audit_events("contract.approved_tests_bound", "4"))
+
+
+@pytest.mark.parametrize("case", ["python", "node", "missing", "owner-hold"])
+def test_governed_scoped_test_rule_replans_and_executes_without_a_task_declaration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from stagemesh.planning_execution import ensure_executed_planning
+
+    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    git = GitWorkspace(project)
+    if case == "node":
+        if shutil.which("node") is None:
+            pytest.skip("Node is unavailable for the native test fixture")
+        test_file, pattern, runner = "checks/delivery.test.mjs", "checks/*.test.mjs", ["node", "--test"]
+        script = (
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+            "import { readFileSync } from 'node:fs';\n"
+            "test('delivers', () => assert.equal(readFileSync('README.md', 'utf8').trimEnd(), 'delivered'));\n"
+        )
+    else:
+        test_file, pattern, runner = "checks/test_delivery.py", "checks/test_*.py", [sys.executable]
+        script = "from pathlib import Path\nassert Path('README.md').read_text() == 'delivered\\n'\n"
+    if case != "missing":
+        (project / "checks").mkdir()
+        (project / test_file).write_text(script, encoding="utf-8")
+        git.run("add", test_file)
+        git.run("commit", "-m", "Establish the local test runner fixture")
+    git.run("branch", "wave/staging")
+    contract_path = project / ".stagemesh" / "contracts" / "4.json"
+    contract = json.loads(contract_path.read_bytes())
+    contract["allowed_files"].append(test_file)
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+
+    config_path = project / ".stagemesh" / "config.json"
+    settings = json.loads(config_path.read_bytes())
+    checker = tmp_path / "validation-reviewer.py"
+    legacy_decisions = ["Choose an automated test command", "Choose the retention period"] if case == "owner-hold" else []
+    checker.write_text(
+        "import json, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "if 'Accepted planning context for this exact contract' in prompt:\n"
+        "    payload = dict(decision='PASS')\n"
+        "elif 'scoped:delivery:' in prompt:\n"
+        "    assert 'project-configured scoped validation' in prompt.lower()\n"
+        "    payload = dict(verdict='accept', findings=[], required_decisions=[])\n"
+        "else:\n"
+        f"    payload = dict(verdict={'needs-human-decision' if legacy_decisions else 'accept'!r}, findings=[], required_decisions={legacy_decisions!r})\n"
+        "print(json.dumps(payload))\n", encoding="utf-8",
+    )
+    settings["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(checker)])
+    planner = _script(tmp_path)
+    planner.write_text(
+        planner.read_text(encoding="utf-8").replace('    assert "Incorporate independent review findings" in prompt\n', ""),
+        encoding="utf-8",
+    )
+    implementation = tmp_path / "implement-delivery.py"
+    implements = "from pathlib import Path\nPath('README.md').write_bytes(b'delivered\\n')\n"
+    if case == "missing":
+        implements += (
+            "import sys\n"
+            "if 'scoped test must be a regular file' in sys.stdin.read():\n"
+            "    Path('checks').mkdir(exist_ok=True)\n"
+            f"    Path({test_file!r}).write_text({script!r}, encoding='utf-8')\n"
+        )
+    implementation.write_text(implements, encoding="utf-8")
+    review = tmp_path / "review-delivery.py"
+    review.write_text(
+        "from pathlib import Path\nassert Path('README.md').read_text() == 'delivered\\n'\n"
+        "print('{\"decision\":\"PASS\"}')\n", encoding="utf-8",
+    )
+    settings["providers"]["implementer"]["command"] = shlex.join([sys.executable, str(implementation)])
+    settings["providers"]["reviewer"]["command"] = shlex.join([sys.executable, str(review)])
+    config_path.write_text(json.dumps(settings), encoding="utf-8")
+    db = project / ".stagemesh" / "stagemesh.sqlite3"
+    with contextlib.closing(Store(db)) as initial:
+        initial.migrate()
+        prior = load_config(project)
+        cli_module._sync_all_sources(initial, project, prior, None, integration_ref="refs/heads/main")
+        baseline = initial.set_task_baseline("4", git.head())
+        bound = bind_task_contract(initial, project, "4", baseline)
+        ensure_executed_planning(initial, project, "4", bound.digest, bound.canonical_json, baseline, prior)
+    saved = load_planning_challenge(project, "4")
+    assert saved["required_decisions"] == legacy_decisions
+
+    settings["planning_gate"]["scoped_test_rules"] = {
+        "delivery": {"match": pattern, "command": [*runner, "{test_file}"]},
+        "unrelated": {"match": "different-project/tests/*.mjs", "command": ["node", "--test", "{test_file}"]},
+    }
+    config_path.write_text(json.dumps(settings), encoding="utf-8")
+    if case == "python":
+        copy = tmp_path / "alternate-config.json"
+        copy.write_bytes(config_path.read_bytes())
+        with pytest.raises(ConfigValidationError, match="protected project-root configuration"):
+            load_config(project, copy)
+        valid = config_path.read_text(encoding="utf-8")
+        duplicate = valid.replace('"delivery": {', '"delivery": {}, "delivery": {', 1)
+        config_path.write_text(duplicate, encoding="utf-8")
+        with pytest.raises(ConfigValidationError, match="unique JSON fields"):
+            load_config(project)
+        without_rules = dict(settings["planning_gate"])
+        del without_rules["scoped_test_rules"]
+        duplicate = valid[:-1] + ', "planning_gate": ' + json.dumps(without_rules) + "}"
+        config_path.write_text(duplicate, encoding="utf-8")
+        with pytest.raises(ConfigValidationError, match="unique JSON fields"):
+            load_config(project)
+        config_path.write_text(valid, encoding="utf-8")
+    config = load_config(project)
+
+    def run_fixture(*args: str) -> RunResult:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli_module.main(["--project", str(project), "run-ready", "--json", *args])
+        result = json.loads(out.getvalue())
+        return RunResult(result["stop_reason"], result["message"], code)
+
+    with contextlib.closing(Store(db)) as store:
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        selected, skipped = planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")
+        if case == "owner-hold":
+            assert not selected and "Choose the retention period" in skipped["4"]
+            result = run_fixture("--task", "4")
+            assert "saved owner decision" in result.message
+            assert load_planning_challenge(project, "4") == saved
+            assert store.latest_candidate("4") is None
+            assert not list(store.task_audit_events("contract.approved_tests_bound", "4"))
+            return
+        assert selected == ["4"], skipped
+        root_revision = git.head()
+        hooks = cli_module._wave_hooks(
+            project, store, base_ref="refs/heads/main", staging_ref=STAGING_REF,
+            advance_ref=STAGING_REF, local=False, no_pr=False,
+        )
+        published = []
+
+        def open_pr(record) -> str:
+            published.append(record.integrated_candidate)
+            return "https://github.com/test/project/pull/24"
+
+        report = run_window(
+            store, project, config, WindowOptions(max_tasks=1),
+            WaveHooks(
+                lambda task, steps: run_fixture("--task", task, "--max-steps", str(steps)), hooks.advance_baseline,
+                open_pr=open_pr, verify_publication=hooks.verify_publication,
+                target_sha=lambda: git.run("rev-parse", STAGING_REF).stdout.strip(),
+                is_ancestor=lambda old, new: git.run("merge-base", "--is-ancestor", old, new, check=False).returncode == 0,
+                repo_state=lambda: RepoState(main_ref="main", main_sha=root_revision, origin_sha=root_revision, relation="in_sync"),
+                main_sha=git.head,
+            ),
+            base_ref="refs/heads/main", staging_ref=STAGING_REF, runtime=RuntimeFreshness(running_from="source"),
+            list_prs=lambda _project: [], live_baseline=Check("repo", True, "fixture main is current", revision=root_revision),
+        )
+        assert report.tasks[0].landing == "pr_opened" and len(published) == 1, report.to_dict()
+        name = f"scoped:delivery:{test_file}"
+        revised = json.loads(store.task_contract("4")["canonical_json"])
+        assert revised["allowed_files"] == contract["allowed_files"]
+        assert [check["name"] for check in revised["required_tests"]] == ["readme", name]
+        receipt = store.conn.execute("SELECT payload FROM evidence WHERE task_id='4' AND kind='VALIDATION' AND status='PASSED'").fetchone()
+        assert name in json.loads(receipt[0])["validation_reuse"]["ran"]
+        if case == "missing":
+            failed = store.conn.execute("SELECT payload FROM evidence WHERE task_id='4' AND kind='VALIDATION' AND status='FAILED'").fetchone()
+            assert json.loads(failed[0])["findings"][0] == {
+                "code": "scoped_test_missing", "path": test_file, "message": f"scoped test must be a regular file: {test_file}",
+            }
+            assert store.task_remediation_count("4", "VALIDATE") == 1
+        if case == "python":
+            del settings["planning_gate"]["scoped_test_rules"]
+            config_path.write_text(json.dumps(settings), encoding="utf-8")
+            with pytest.raises(ContractError, match="withdrew previously bound checks"):
+                project_spec_module.verify_approved_checks_before_execution(
+                    store, project, "4", parse_contract(revised), root_revision, load_config(project), STAGING_REF,
+                    candidate_sha=published[0],
+                )
 
 
 def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(

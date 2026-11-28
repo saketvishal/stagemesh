@@ -194,6 +194,26 @@ initial contract when there is no detected root test command. StageMesh retains 
 and exact file scope, then challenges the plan against the resulting contract. A conflict, a
 withdrawn check, or existing implementation work that uses different inputs holds the task.
 An unresolved owner decision remains held while its governing inputs are identical.
+For a project-wide convention, declare named rules once under `planning_gate.scoped_test_rules`
+in the protected project-root configuration. For example:
+
+```json
+{
+  "native-node-tests": {
+    "match": "scripts/quality/*.test.mjs",
+    "command": ["node", "--test", "{test_file}"]
+  }
+}
+```
+
+In approved-spec mode, StageMesh expands the last argument to one exact relative file
+already in the task's literal scope. It applies the rule to future tasks with matching files,
+adds the check alongside existing gates, and includes it in the fresh independent planning
+challenge. The exact candidate must contain the test file and pass its command. A local
+rule cannot supply a separately required hosted CI check or authorize workflow edits.
+Patterns are case-sensitive, and wildcards stay within each path segment. An unresolved
+owner decision stays on hold across changes to test rules alone.
+
 If a saved challenge predates recorded delivery of the verified correction and asks which of the
 original and corrected commits governs, StageMesh can independently recheck that question at pickup.
 Other saved owner decisions remain active. The old challenge is retained in history, and the recheck
