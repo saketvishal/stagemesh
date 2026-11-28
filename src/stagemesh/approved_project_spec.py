@@ -100,9 +100,7 @@ def approved_project_spec(
     if revisions:
         inputs["approved_revisions"] = revisions
         if record:
-            for revision in revisions:
-                if not _recorded_merge(store, revision):
-                    store.add_audit_event(PROJECT_SPEC_VERIFIED_EVENT, revision)
+            _record_revisions(store, revisions)
         prompt += (
             f"\nThe source issue below records the original specification pin {commit}. "
             "The verified owner-approved changes above govern planning for the same task documents.\n"
@@ -157,6 +155,12 @@ def _recorded_merge(store: Store, proof: _MergeProof) -> bool:
         json.loads(row["payload"]) == proof
         for row in store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, str(proof["task_id"]))
     )
+
+
+def _record_revisions(store: Store, revisions: tuple[_MergeProof, ...]) -> None:
+    for revision in revisions:
+        if not _recorded_merge(store, revision):
+            store.add_audit_event(PROJECT_SPEC_VERIFIED_EVENT, revision)
 
 
 def _read_pull_request(client: GitHubClient, number: int) -> dict[str, object]:
