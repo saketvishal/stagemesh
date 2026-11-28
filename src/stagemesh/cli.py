@@ -1260,7 +1260,7 @@ def _sync_all_sources(
     backlog = project / ".stagemesh" / "backlog.json"
     sync_source(store, _filter_targeted_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
                 preserve_existing_dependencies=preserve_existing_dependencies)
-    approved_spec_mode = config.plan_approval == "approved-spec"
+    approved_spec_mode = config is not None and config.plan_approval == "approved-spec"
     if approved_spec_mode:
         store.project_spec_source_ids = set()
     for source in task_sources_from_config(config):
