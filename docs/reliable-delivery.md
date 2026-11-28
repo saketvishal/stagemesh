@@ -194,6 +194,10 @@ initial contract when there is no detected root test command. StageMesh retains 
 and exact file scope, then challenges the plan against the resulting contract. A conflict, a
 withdrawn check, or existing implementation work that uses different inputs holds the task.
 An unresolved owner decision remains held while its governing inputs are identical.
+If a saved challenge predates recorded delivery of the verified correction and asks which of the
+original and corrected commits governs, StageMesh can independently recheck that question at pickup.
+Other saved owner decisions remain active. The old challenge is retained in history, and the recheck
+does not replace an accepted challenge, an approval, or any implementation work.
 
 A project that sets `planning_gate.approval_authority` in its protected project-root `.stagemesh/config.json`
 (`{"version":1,"authority_id":"...","approver_id":"..."}`, strict, lowercase identity grammar, no extra keys) makes approval an

@@ -47,6 +47,7 @@ class ApprovedProjectSpec:
     prompt: str
     handoff: str = ""
     required_tests: tuple[GateCommand, ...] = ()
+    original_commit: str | None = None
 
 
 def approved_project_spec(
@@ -116,7 +117,7 @@ def approved_project_spec(
         "An issue edit cannot expand the approved specification or contract.\n"
         f"{task['title']}\n{source_body}\n"
     )
-    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff, required_tests)
+    return ApprovedProjectSpec(effective_commit, paths, digest, prompt, handoff, required_tests, commit)
 
 
 def _refresh_handoff(original: _MergeProof, revisions: tuple[_MergeProof, ...]) -> str:

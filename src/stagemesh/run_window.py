@@ -632,6 +632,7 @@ def _window_pickup_block(
     store: Store, project: Path, config: StageMeshConfig, options: WindowOptions,
     planned_baseline: Callable[[str], str | None],
     current_baseline: Callable[[], str | None],
+    keep_planning_baseline: Callable[[str], None] | None = None,
 ) -> Callable[[str], str | None]:
     from .planning_execution import (
         governed_pickup_error,
@@ -659,6 +660,7 @@ def _window_pickup_block(
             error = governed_pickup_error(
                 store, project, task_id, config, pool, baseline,
                 current_baseline=current_baseline() if config.plan_approval == "approved-spec" else None,
+                keep_planning_baseline=keep_planning_baseline,
             )
         if error is None:
             return None
@@ -1582,7 +1584,10 @@ def run_window(
                     else store.task_baseline(task_id)
                 )
 
-            planning_block = _window_pickup_block(store, project, config, options, planned_baseline, hooks.target_sha)
+            keep_planning_baselines: set[str] = set()
+            planning_block = _window_pickup_block(
+                store, project, config, options, planned_baseline, hooks.target_sha, keep_planning_baselines.add,
+            )
             continuing, deferred = select_tasks(
                 store, attempted=set(), limit=room, only=list(resume), fingerprint=fingerprint,
                 project=project, compatible_with=[], required_label=options.required_label, materialize_contracts=True, planning_block=planning_block,
@@ -1720,6 +1725,7 @@ def run_window(
                 concurrency=options.concurrency,
                 max_steps=options.max_steps_per_task,
                 advance_baselines=options.advance_baselines,
+                keep_planning_baselines=keep_planning_baselines,
                 unblock_blocked=False,
                 open_prs=options.open_prs,
                 integration_mode=options.integration_mode,

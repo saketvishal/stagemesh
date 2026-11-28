@@ -1827,6 +1827,140 @@ def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
     assert load_planning_challenge(project, "4") == challenge
 
 
+@pytest.mark.parametrize("case", [
+    "resolved", "mixed", "mixed-advanced", "persisted-advance", "interrupted", "already-reviewed", "compound",
+])
+def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    import stagemesh.planning_execution as execution
+
+    project, _ = _project_spec_case(tmp_path, monkeypatch)
+    git = GitWorkspace(project)
+    original = git.head()
+    effective, _, _ = _refresh_project_spec(project, monkeypatch)
+    git.run("branch", "wave/staging")
+    revision_question = (
+        f"Confirm which spec revision ({original[:7]} with C01-C06 only, or the corrective {effective[:7]} with C01-C12) "
+        "is the authorized governing scope for task 4 acceptance, and record that binding before implementation proceeds."
+    )
+    if case == "compound":
+        revision_question = f"Confirm which specification revision ({original[:7]} or {effective[:7]}) governs acceptance and choose the retention period."
+    owner_question = "Choose the retention period."
+    has_owner_decision = case in {"mixed", "mixed-advanced", "persisted-advance"}
+    questions = [revision_question] + ([owner_question] if has_owner_decision else [])
+    reviewer = tmp_path / "revision-reviewer.py"
+    reviewer.write_text(
+        "import json, sys\n"
+        "prompt = sys.stdin.read()\n"
+        "verified = 'Recheck the saved revision question' in prompt\n"
+        "if verified:\n"
+        "    assert 'Verified correction: PR #25' in prompt\n"
+        f"    assert {effective!r} in prompt and {original!r} in prompt\n"
+        "    payload = {'verdict':'accept','findings':[],'required_decisions':[]}\n"
+        "else:\n"
+        f"    payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{questions!r}}}\n"
+        "print(json.dumps(payload))\n",
+        encoding="utf-8",
+    )
+    config_path = project / ".stagemesh" / "config.json"
+    config = json.loads(config_path.read_bytes())
+    config["providers"]["planner"]["command"] = shlex.join([sys.executable, str(_script(tmp_path)), "planner"])
+    config["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(reviewer)])
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    verify = execution.approved_project_spec
+
+    def legacy_handoff(*args, **kwargs):
+        return replace(verify(*args, **kwargs), handoff="")
+
+    with monkeypatch.context() as old:
+        if case != "already-reviewed":
+            old.setattr(execution, "approved_project_spec", legacy_handoff)
+        _, prior = _run(project, "--task", "4", "--max-steps", "1")
+    assert prior["stop_reason"] == "REFUSED:planning_gate", prior
+    previous = load_planning_challenge(project, "4")
+    assert previous["required_decisions"] == questions
+    staging = effective
+    if case in {"mixed-advanced", "persisted-advance"}:
+        git.run("switch", "--detach", STAGING_REF)
+        (project / "unrelated.md").write_text("Unrelated staging progress\n", encoding="utf-8")
+        git.run("add", "unrelated.md")
+        git.run("commit", "-m", "Advance staging for a different task")
+        staging = git.head()
+        git.run("update-ref", STAGING_REF, staging, effective)
+        git.run("switch", "main")
+    config = load_config(project)
+    db = project / ".stagemesh" / "stagemesh.sqlite3"
+    with contextlib.closing(Store(db)) as store:
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        if case == "persisted-advance":
+            store.advance_task_baseline("4", staging, {"task_id": "4", "new_baseline": staging})
+        selected, skipped = planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")
+        if case in {"already-reviewed", "compound", "persisted-advance"}:
+            assert not selected
+            assert revision_question in skipped["4"]
+            if case == "persisted-advance":
+                _, result = _run(project, "--task", "4", "--max-steps", "1")
+                assert "still open after an unrelated baseline advance" in result["message"], result
+                assert load_planning_challenge(project, "4") == previous
+            return
+        assert selected == ["4"], skipped
+        if case == "interrupted":
+            def interrupted_publish(*args):
+                raise PlanningExecutionError("planning_artifact_publish_failed", "interrupted after recording the recheck")
+
+            with monkeypatch.context() as crash:
+                crash.setattr(execution, "_publish_rechecked_challenge", interrupted_publish)
+                _, result = _run(project, "--task", "4", "--max-steps", "1")
+            assert "interrupted after recording the recheck" in result["message"], result
+            assert load_planning_challenge(project, "4") == previous
+
+        if case == "mixed-advanced":
+            advances: list[str] = []
+
+            def run_child(task_id, max_steps):
+                code, result = _run(project, "--task", task_id, "--max-steps", str(max_steps))
+                return RunResult(result["stop_reason"], result["message"], code)
+
+            report = run_window(
+                store, project, config, WindowOptions(max_tasks=1, max_steps_per_task=1),
+                WaveHooks(
+                    run_child, advances.append,
+                    target_sha=lambda: staging,
+                    is_ancestor=lambda old, new: git.run("merge-base", "--is-ancestor", old, new, check=False).returncode == 0,
+                    repo_state=lambda: RepoState(main_ref="main", main_sha=effective, origin_sha=effective, relation="in_sync"),
+                    main_sha=lambda: effective,
+                ),
+                base_ref="refs/heads/main", staging_ref=STAGING_REF, runtime=RuntimeFreshness(running_from="source"),
+                list_prs=lambda _project: [], live_baseline=Check("repo", True, "fixture main is current", revision=effective),
+            )
+            assert report.selected == ["4"] and not advances, report.to_dict()
+            assert store.task_baseline("4") == effective
+        else:
+            def unavailable(*_args, **_kwargs):
+                raise PlanningExecutionError("planning_roles_unavailable", "the challenger is offline after restart")
+
+            with monkeypatch.context() as resumed:
+                if case == "interrupted":
+                    resumed.setattr(execution, "_planning_candidates", unavailable)
+                    assert planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")[0] == ["4"]
+                _run(project, "--task", "4", "--max-steps", "1")
+        saved = load_planning_challenge(project, "4")
+        assert saved["required_decisions"] == ([owner_question] if has_owner_decision else [])
+        assert saved["verdict"] == ("needs-human-decision" if has_owner_decision else "accept")
+        latest = planning_execution_receipts(store, "4")["challenger"]
+        assert latest["rechecked_challenge_digest"] == freeze_planning_challenge(previous).digest
+        assert latest["spec_handoff_digest"]
+        assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 2
+        history = project / ".stagemesh" / "planning" / "history"
+        assert previous in [json.loads(file.read_bytes()) for file in history.glob("*.previous.json")]
+        if case == "mixed":
+            _, result = _run(project, "--task", "4", "--max-steps", "1")
+            assert result["stop_reason"] == "REFUSED:planning_gate", result
+            assert owner_question in result["message"] and revision_question not in result["message"]
+            assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 2
+
+
 def test_governed_approved_spec_binds_same_pin_source_updates_and_rejects_scope_expansion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -461,6 +461,7 @@ def run_wave(
     concurrency: int = 2,
     max_steps: int = 12,
     advance_baselines: bool = True,
+    keep_planning_baselines: set[str] | None = None,
     unblock_blocked: bool = True,
     open_prs: bool = True,
     stop_on_blocked: bool = False,
@@ -540,7 +541,7 @@ def run_wave(
         record = records[task_id]
         record.baseline_before = store.task_baseline(task_id)
         task = store.get_task(task_id)
-        if advance_baselines and should_advance_baseline(store, task_id, hooks):
+        if advance_baselines and task_id not in (keep_planning_baselines or ()) and should_advance_baseline(store, task_id, hooks):
             try:
                 hooks.advance_baseline(task_id)
                 record.baseline_advanced = True
