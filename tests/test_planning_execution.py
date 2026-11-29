@@ -192,11 +192,14 @@ elif mode == "revise-twice-until-updated":
 elif mode == "approved-spec-challenger":
     assert "# Owner-approved project requirements" in prompt
     converged = "Incorporate independent review findings" in prompt
-    print(json.dumps({
+    payload = {
         "verdict": "accept" if converged else "revise",
         "findings": [] if converged else [{"kind": "missing-test", "summary": "Verify the requested output"}],
         "required_decisions": [],
-    }))
+    }
+    for receipt in pathlib.Path.cwd().glob(".stagemesh-approved-spec-*.json"):
+        payload["spec_correction_receipt"] = json.loads(receipt.read_bytes())["receipt_digest"]
+    print(json.dumps(payload))
 elif mode == "approved-spec-implementer":
     assert "Incorporate independent review findings" in prompt
     pathlib.Path("README.md").write_text("delivered\n", encoding="utf-8")
@@ -2299,6 +2302,7 @@ def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
     "resolved", "mixed", "mixed-advanced", "persisted-advance", "interrupted", "already-reviewed", "compound",
     "verified-proof-held", "verified-proof-revise", "verified-proof-revise-mixed",
     "verified-proof-rechecked", "verified-proof-rechecked-mixed",
+    "verified-proof-rephrased", "verified-proof-rephrased-mixed",
 ])
 def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, case: str,
@@ -2318,6 +2322,8 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         revision_question = f"Confirm which specification revision ({original[:7]} or {effective[:7]}) governs acceptance and choose the retention period."
     verified_proof = case.startswith("verified-proof-")
     old_recheck = case.startswith("verified-proof-rechecked")
+    rephrased = case.startswith("verified-proof-rephrased")
+    review_fact_again = old_recheck or rephrased
     prior_verdict = "revise" if case.startswith("verified-proof-revise") else "needs-human-decision"
     if verified_proof:
         revision_question = (
@@ -2325,23 +2331,39 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
             f"is a genuine, owner-approved correction to the #46 specification pin, since no local evidence currently corroborates it "
             f"while the original {original[:8]}... pin is independently corroborated elsewhere in the repo."
         )
+    if rephrased:
+        revision_question = (
+            f"Confirm whether PR #25 at {effective} is an authentic, owner-approved correction to governing specification "
+            f"issue #46 that supersedes the frozen pin {original} recorded in the task contract; "
+            "this checkout holds no corroborating record of that PR."
+        )
     owner_question = "Choose the retention period."
-    if case == "verified-proof-rechecked-mixed":
+    if case in {"verified-proof-rechecked-mixed", "verified-proof-rephrased-mixed"}:
         owner_question = f"Choose the retention period for the change in PR #25 at {effective}."
     has_owner_decision = case in {
         "mixed", "mixed-advanced", "persisted-advance", "verified-proof-revise-mixed", "verified-proof-rechecked-mixed",
+        "verified-proof-rephrased-mixed",
     }
     questions = [revision_question] + ([owner_question] if has_owner_decision else [])
     paraphrase = revision_question.replace("evidence currently corroborates", "evidence corroborates")
-    verification_request = f"Verify approved spec correction PR #25 at {effective} for issue #46 from {original}"
     prior_findings = (
         [{"kind": "unsupported-assumption", "summary": "Independently verify the exact Node runtime."}]
         if prior_verdict == "revise" else []
     )
     reviewer = tmp_path / "revision-reviewer.py"
     reviewer.write_text(
-        "import json, os, sys\n"
+        "import hashlib, json, os, pathlib, subprocess, sys\n"
         "prompt = sys.stdin.read()\n"
+        "files = list(pathlib.Path.cwd().glob('.stagemesh-approved-spec-*.json'))\n"
+        "receipt = json.loads(files[0].read_bytes()) if files else None\n"
+        "if receipt:\n"
+        "    assert len(files) == 1 and files[0].name in prompt\n"
+        "    proof = receipt['evidence']\n"
+        "    assert receipt['receipt_digest'] == hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()\n"
+        f"    assert proof['original_merge']['commit'] == {original!r}\n"
+        f"    assert proof['current_spec_commit'] == {effective!r}\n"
+        "    assert proof['verified_corrections'][-1]['pull_request'] == 25\n"
+        f"    subprocess.run(['git','merge-base','--is-ancestor',{effective!r},'HEAD'], check=True)\n"
         "verified = 'Recheck the saved revision question' in prompt\n"
         "if verified:\n"
         "    assert 'Verified correction: PR #25' in prompt\n"
@@ -2349,15 +2371,21 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         f"    assert all(finding['summary'] in prompt for finding in {prior_findings!r})\n"
         f"    if {old_recheck!r} and os.getenv('STAGEMESH_TEST_PREVIOUS_RECHECK'):\n"
         f"        payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{[paraphrase]!r}}}\n"
-        f"    elif {old_recheck!r}:\n"
-        f"        assert {verification_request!r} in prompt\n"
-        f"        payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{[verification_request]!r}}}\n"
+        f"    elif {rephrased!r} and 'StageMesh rejected the previous response' not in prompt:\n"
+        f"        payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{[{'kind': 'owner-decision', 'question': revision_question}]!r}}}\n"
+        f"    elif {review_fact_again!r}:\n"
+        "        assert receipt and 'spec-correction-verification' in prompt\n"
+        "        payload = {'verdict':'needs-human-decision','findings':[],'required_decisions':[{'kind':'spec-correction-verification'}]}\n"
         "    else:\n"
         "        payload = {'verdict':'accept','findings':[],'required_decisions':[]}\n"
-        f"elif {old_recheck!r} and 'Incorporate independent review findings' in prompt:\n"
+        f"elif {review_fact_again!r} and 'Incorporate independent review findings' in prompt:\n"
         "    payload = {'verdict':'accept','findings':[],'required_decisions':[]}\n"
         "else:\n"
         f"    payload = {{'verdict':{prior_verdict!r},'findings':{prior_findings!r},'required_decisions':{questions!r}}}\n"
+        "    if receipt:\n"
+        "        payload['required_decisions'] = [{'kind':'owner-decision','question':q} for q in payload['required_decisions']]\n"
+        "if receipt:\n"
+        "    payload['spec_correction_receipt'] = receipt['receipt_digest']\n"
         "print(json.dumps(payload))\n",
         encoding="utf-8",
     )
@@ -2365,18 +2393,22 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     config = json.loads(config_path.read_bytes())
     config["providers"]["planner"]["command"] = shlex.join([sys.executable, str(_script(tmp_path)), "planner"])
     config["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(reviewer)])
-    use_window = prior_verdict == "revise" or old_recheck
+    use_window = prior_verdict == "revise" or review_fact_again
     if use_window:
         config["integration_ref"] = "refs/heads/main"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     verify = execution.approved_project_spec
 
     def legacy_handoff(*args, **kwargs):
-        return replace(verify(*args, **kwargs), handoff="")
+        return replace(verify(*args, **kwargs), handoff="", correction_receipt=None)
+
+    def legacy_receipt(*args, **kwargs):
+        return replace(verify(*args, **kwargs), correction_receipt=None)
 
     with monkeypatch.context() as old:
         if verified_proof:
             old.setattr(execution, "_verified_correction_answers", lambda *_args: False)
+            old.setattr(execution, "approved_project_spec", legacy_receipt)
         elif case != "already-reviewed":
             old.setattr(execution, "approved_project_spec", legacy_handoff)
         _, prior = _run(project, "--task", "4", "--max-steps", "1")
@@ -2394,6 +2426,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
 
         with monkeypatch.context() as old:
             old.setenv("STAGEMESH_TEST_PREVIOUS_RECHECK", "1")
+            old.setattr(execution, "approved_project_spec", legacy_receipt)
             old.setattr(execution, "_verified_correction_answers", lambda question, spec: (
                 question == revision_question and original_match(question, spec)
             ))
@@ -2484,13 +2517,15 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         previous_digest = freeze_planning_challenge(previous).digest
         upgrade, = [receipt for receipt in receipts if receipt.get("rechecked_challenge_digest") == previous_digest]
         assert upgrade["spec_handoff_digest"]
-        if old_recheck:
-            assert upgrade["correction_recheck_protocol"] == 1
-        count = (3 if has_owner_decision else 4) if old_recheck else 2
+        if review_fact_again:
+            assert upgrade["correction_recheck_protocol"] == 2 and upgrade["approval_evidence_digest"]
+        if rephrased:
+            assert len(list(store.task_audit_events("planning.provider_output_retry", "4"))) == 1
+        count = 2 + int(old_recheck) + int(review_fact_again and not has_owner_decision)
         assert len(receipts) == count
         history = project / ".stagemesh" / "planning" / "history"
         assert previous in [json.loads(file.read_bytes()) for file in history.glob("*.previous.json")]
-        if case in {"mixed", "verified-proof-revise-mixed", "verified-proof-rechecked-mixed"}:
+        if case in {"mixed", "verified-proof-revise-mixed", "verified-proof-rechecked-mixed", "verified-proof-rephrased-mixed"}:
             _, result = _run(project, "--task", "4", "--max-steps", "1")
             assert result["stop_reason"] == "REFUSED:planning_gate", result
             assert owner_question in result["message"]

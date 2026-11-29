@@ -123,7 +123,13 @@ _CORRECTION_PROOF_QUESTION = re.compile(
     r"original (?P<original>[a-f0-9]{7,40})(?:\.\.\.)? pin is independently corroborated elsewhere in the repo[?.]?",
     re.IGNORECASE,
 )
-_CORRECTION_RECHECK_PROTOCOL = 1
+_LEGACY_SUPERSEDES_QUESTION = re.compile(
+    r"confirm whether PR #(?P<pr>[1-9]\d*) at (?P<current>[a-f0-9]{40}) is an authentic, owner-approved "
+    r"correction to governing specification issue #(?P<issue>[1-9]\d*) that supersedes the frozen pin "
+    r"(?P<original>[a-f0-9]{40}) recorded in the task contract; this checkout holds no corroborating record of that PR[?.]?",
+    re.IGNORECASE,
+)
+_CORRECTION_RECHECK_PROTOCOL = 2
 _OUTPUT_LIMIT = 12_000
 _PLANNER_PATH_PROTOCOL = (
     "affected_paths entries must be project-relative paths using forward slashes. "
@@ -314,7 +320,10 @@ def governed_pickup_error(
                             handoff_digest = hashlib.sha256(project_spec.handoff.encode("utf-8")).hexdigest()
                             prepared = _rechecked_challenge_path(planning_challenge_path(project, task_id), frozen.digest, handoff_digest)
                             try:
-                                ready = _verified_rechecked_challenge(store, project, task_id, prepared, frozen, planner, handoff_digest)
+                                ready = _verified_rechecked_challenge(
+                                    store, project, task_id, prepared, frozen, planner, handoff_digest,
+                                    correction_receipt=project_spec.correction_receipt,
+                                )
                             except PlanningExecutionError as exc:
                                 return exc
                             error = None if ready else governed_planning_error(store, config, task_id=task_id, pool=pool, planner=planner)
@@ -531,12 +540,12 @@ def _unreviewed_revision_questions(
     frozen: FrozenPlanningChallenge, receipt: dict[str, Any],
 ) -> tuple[str, ...]:
     """Recheck a saved provenance question when StageMesh can verify its exact inputs."""
-    if spec is None or not spec.handoff or not spec.original_commit:
+    if spec is None or not spec.handoff or not spec.original_commit or receipt.get("approval_evidence_digest"):
         return ()
     if frozen.challenge.verdict not in {"needs-human-decision", "revise"} or receipt.get("project_spec_digest") != spec.digest:
         return ()
     if receipt.get("rechecked_challenge_digest") and (
-        receipt.get("correction_recheck_protocol") is not None
+        receipt.get("correction_recheck_protocol") not in (None, 1)
         or receipt.get("spec_handoff_digest") != hashlib.sha256(spec.handoff.encode("utf-8")).hexdigest()
     ):
         return ()
@@ -582,7 +591,7 @@ def _verified_correction_answers(question: str, spec: ApprovedProjectSpec) -> bo
         return False
     if question == request:
         return True
-    match = _CORRECTION_PROOF_QUESTION.fullmatch(question)
+    match = _CORRECTION_PROOF_QUESTION.fullmatch(question) or _LEGACY_SUPERSEDES_QUESTION.fullmatch(question)
     return bool(
         match and match["pr"] == str(spec.correction_pr) and match["issue"] == spec.governing_issue
         and match["current"].casefold() == spec.commit and spec.original_commit.startswith(match["original"].casefold())
@@ -596,7 +605,7 @@ def _rechecked_challenge_path(path: Path, previous_digest: str, handoff_digest: 
 
 def _verified_rechecked_challenge(
     store: Store, project: Path, task_id: str, prepared: Path, previous: FrozenPlanningChallenge,
-    planner: dict[str, Any], handoff_digest: str,
+    planner: dict[str, Any], handoff_digest: str, *, correction_receipt: dict[str, object] | None = None,
 ) -> bool:
     if not prepared.exists():
         return False
@@ -609,6 +618,11 @@ def _verified_rechecked_challenge(
         raise PlanningExecutionError("planning_history_unavailable", str(exc)) from exc
     receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task_id, frozen.digest)
     if not receipt or receipt.get("spec_handoff_digest") != handoff_digest or receipt.get("rechecked_challenge_digest") != previous.digest:
+        return False
+    if correction_receipt is not None and (
+        receipt.get("correction_recheck_protocol") != _CORRECTION_RECHECK_PROTOCOL
+        or receipt.get("approval_evidence_digest") != correction_receipt["receipt_digest"]
+    ):
         return False
     if not _receipt_matches(
         receipt, provider=str(receipt["provider"]), baseline_sha=str(planner["baseline_sha"]),
@@ -651,6 +665,7 @@ def _ensure_executed_planning_owned(
     requirements_digest = project_spec.requirements_digest if project_spec is not None else None
     spec_prompt = project_spec.prompt if project_spec is not None else ""
     handoff = project_spec.handoff if project_spec is not None else ""
+    correction_receipt = project_spec.correction_receipt if project_spec is not None and handoff else None
     contract = parse_contract(json.loads(contract_json)) if project_spec is not None else None
 
     def freeze_plan(payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -836,7 +851,9 @@ def _ensure_executed_planning_owned(
             return
     if recheck is not None:
         prepared = _rechecked_challenge_path(challenge_path, recheck.digest, str(handoff_digest))
-        if _verified_rechecked_challenge(store, project, task_id, prepared, recheck, planner, str(handoff_digest)):
+        if _verified_rechecked_challenge(
+            store, project, task_id, prepared, recheck, planner, str(handoff_digest), correction_receipt=correction_receipt,
+        ):
             _publish_rechecked_challenge(prepared, challenge_path, recheck)
             return
     providers = (
@@ -850,15 +867,6 @@ def _ensure_executed_planning_owned(
     protected_decisions: tuple[str, ...] = ()
     recovery_context = ""
     correction_request = _spec_correction_request(project_spec)
-    correction_context = ""
-    if correction_request is not None:
-        correction_context = (
-            "Use the StageMesh-verified owner merge above as evidence of the exact approved specification pin. "
-            "That receipt establishes provenance even when the checkout lacks a duplicate record. If your only question is whether "
-            "those exact merge facts were verified, report the following exact item in required_decisions so StageMesh "
-            "can reconcile it from its receipts. Keep any explicit recordkeeping requirement, concrete conflict, "
-            "or owner choice as a separate finding or decision.\n" + json.dumps(correction_request) + "\n\n"
-        )
     if recheck is not None:
         protected_decisions = tuple(question for question in recheck.challenge.required_decisions if question not in revision_questions)
         recovery_context = (
@@ -871,16 +879,16 @@ def _ensure_executed_planning_owned(
         )
     frozen_challenge, execution = _run_planning_candidates(
         store, project, task_id, baseline_sha, providers, "challenger",
-        handoff + correction_context + recovery_context + _challenger_prompt(
+        handoff + recovery_context + _challenger_prompt(
             task_id, frozen_spec.canonical_json, contract_json,
             automatic_planning_revision_count(store, task_id, frozen_spec.digest),
         ) + spec_prompt,
         lambda adapter, payload: _freeze_challenge(
             payload, frozen_spec.digest, str(planner["provider"]), adapter.name, protected_decisions=protected_decisions,
             validation_recovery=project_spec.validation_recovery if project_spec is not None else None,
-            project_spec=project_spec,
+            project_spec=project_spec, correction_receipt=correction_receipt,
         ),
-        protocol_role="challenger", pool=pool,
+        protocol_role="challenger", pool=pool, approval_evidence=correction_receipt,
     )
     if recheck is not None:
         try:
@@ -909,6 +917,7 @@ def _ensure_executed_planning_owned(
         spec_handoff_digest=handoff_digest,
         rechecked_challenge_digest=recheck.digest if recheck is not None else None,
         correction_recheck_protocol=_CORRECTION_RECHECK_PROTOCOL if recheck is not None and correction_request is not None else None,
+        approval_evidence_digest=str(correction_receipt["receipt_digest"]) if correction_receipt is not None else None,
     )
     if recheck is None:
         _write_new(challenge_path, frozen_challenge.canonical_json)
@@ -973,7 +982,7 @@ def _verified_planning_receipt(
 def _run_planning_candidates(
     store: Store, project: Path, task_id: str, baseline_sha: str, adapters: Iterable[RuntimeCommandAdapter],
     purpose: str, prompt: str, accept: Callable[[RuntimeCommandAdapter, dict[str, Any]], Any],
-    *, protocol_role: str, pool: ProviderPool | None,
+    *, protocol_role: str, pool: ProviderPool | None, approval_evidence: dict[str, object] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     last: PlanningExecutionError | None = None
     for adapter in adapters:
@@ -987,12 +996,15 @@ def _run_planning_candidates(
             return _run_role(
                 store, project, task_id, baseline_sha, adapter, purpose, prompt,
                 lambda payload, adapter=adapter: accept(adapter, payload), protocol_role=protocol_role,
+                approval_evidence=approval_evidence,
             )
         except PlanningExecutionError as exc:
-            if pool is None or exc.code != "planning_provider_unavailable":
+            protocol_failed = approval_evidence is not None and exc.code in {"challenger_invalid", "challenger_over_budget"}
+            if pool is None or (exc.code != "planning_provider_unavailable" and not protocol_failed):
                 raise
             last = exc
-            pool.record_failure(store, REVIEW, task_id, adapter.name, exc.failure_reason or "transient_provider_failure")
+            if not protocol_failed:
+                pool.record_failure(store, REVIEW, task_id, adapter.name, exc.failure_reason or "transient_provider_failure")
             store.add_audit_event("planning.provider_fallback", {
                 "task_id": task_id, "provider": adapter.name, "role": purpose, "reason": str(exc),
             })
@@ -1057,11 +1069,12 @@ def _run_role(
     accept: Callable[[dict[str, Any]], Any],
     *,
     protocol_role: str | None = None,
+    approval_evidence: dict[str, object] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Run one planning role with at most one protocol-only correction."""
     try:
         return _run_role_once(
-            store, project, task_id, baseline_sha, adapter, purpose, prompt, accept
+            store, project, task_id, baseline_sha, adapter, purpose, prompt, accept, approval_evidence=approval_evidence,
         )
     except PlanningExecutionError as exc:
         if protocol_role is None or exc.code not in {
@@ -1089,8 +1102,8 @@ def _run_role(
             baseline_sha,
             adapter,
             purpose,
-            _planning_protocol_correction_prompt(protocol_role, prompt, str(exc)),
-            accept,
+            _planning_protocol_correction_prompt(protocol_role, prompt, str(exc), corrected_spec=approval_evidence is not None),
+            accept, approval_evidence=approval_evidence,
         )
 
 
@@ -1103,6 +1116,7 @@ def _run_role_once(
     purpose: str,
     prompt: str,
     accept: Callable[[dict[str, Any]], Any],
+    *, approval_evidence: dict[str, object] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     temp_dir = Path(tempfile.mkdtemp(prefix=f"stagemesh-{purpose}-"))
     checkout = temp_dir / "snapshot"
@@ -1116,6 +1130,16 @@ def _run_role_once(
         setup_error = _prepare_review_checkout(project, checkout, baseline_sha)
         if setup_error:
             raise PlanningExecutionError(f"{purpose}_workspace_failed", setup_error)
+        if approval_evidence is not None:
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix=".stagemesh-approved-spec-", suffix=".json",
+                    dir=checkout, delete=False,
+                ) as receipt:
+                    json.dump(approval_evidence, receipt, sort_keys=True)
+                prompt = _approved_spec_review_instructions(Path(receipt.name).name) + prompt
+            except OSError as exc:
+                raise PlanningExecutionError(f"{purpose}_workspace_failed", "could not write the verified specification receipt") from exc
         before = source_snapshot(checkout)
         command, provider_input = _command_and_input(adapter.command_for("review"), prompt)
         refusal = _authorization_refusal(adapter, project, "review", command=command)
@@ -1324,8 +1348,20 @@ def _planner_revision_prompt(
     )
 
 
+def _approved_spec_review_instructions(filename: str) -> str:
+    return (
+        f"Read {filename}, created by StageMesh in this disposable checkout from the verified owner merges. "
+        "Its evidence.current_spec_commit and evidence.approved_documents are the governing approved inputs. The original merge "
+        "remains the historical pin. Report concrete scope conflicts or explicit recordkeeping requirements independently. "
+        "Return the file's receipt_digest in the top-level spec_correction_receipt field. For this review, "
+        'required_decisions must contain objects. Use {"kind":"spec-correction-verification"} for a request solely '
+        'to verify these merge facts. Use {"kind":"owner-decision","question":"..."} for a substantive unresolved '
+        "choice or separate approval. Record every separate genuine decision independently. Use [] when none apply.\n\n"
+    )
+
+
 def _planning_protocol_correction_prompt(
-    protocol_role: str, original_prompt: str, error: str
+    protocol_role: str, original_prompt: str, error: str, *, corrected_spec: bool = False,
 ) -> str:
     bounded_error = _truncate_provider_text(error)
     if protocol_role == "planner":
@@ -1336,7 +1372,8 @@ def _planning_protocol_correction_prompt(
             "verdict must be exactly accept, revise, or needs-human-decision. "
             "findings must be a list of objects containing only kind and summary; "
             f"kind must be one of: {allowed_kinds}. "
-            "required_decisions must be a list of strings. Do not add unknown fields. "
+            + ("Use the specification receipt and typed decisions described at the start. " if corrected_spec else
+               "required_decisions must be a list of strings. Do not add unknown fields. ")
         )
     else:  # pragma: no cover - internal callers select a known role
         raise ValueError(f"unsupported planning protocol role: {protocol_role}")
@@ -1481,8 +1518,11 @@ def _freeze_challenge(
     protected_decisions: tuple[str, ...] = (),
     validation_recovery: NodeValidationRecovery | None = None,
     project_spec: ApprovedProjectSpec | None = None,
+    correction_receipt: dict[str, object] | None = None,
 ) -> Any:
     allowed = {"verdict", "findings", "required_decisions"}
+    if correction_receipt is not None:
+        allowed.add("spec_correction_receipt")
     unknown = set(payload) - allowed
     if unknown:
         raise PlanningExecutionError(
@@ -1490,6 +1530,15 @@ def _freeze_challenge(
             "challenger output has unsupported fields: "
             + ", ".join(sorted(map(str, unknown))),
         )
+    decisions = payload.get("required_decisions", [])
+    correction_request = _spec_correction_request(project_spec)
+    if correction_receipt is not None:
+        if (
+            payload.get("spec_correction_receipt") != correction_receipt["receipt_digest"]
+            or correction_request is None or project_spec is None
+        ):
+            raise PlanningExecutionError("challenger_invalid", "read and acknowledge StageMesh's exact specification receipt")
+        decisions = _structured_correction_decisions(decisions, correction_request, project_spec)
     challenge_payload = {
         "version": 1,
         "planning_spec_hash": planning_spec_hash,
@@ -1497,14 +1546,16 @@ def _freeze_challenge(
         "challenger_provider": challenger_provider,
         "verdict": payload.get("verdict"),
         "findings": _bounded_challenge_findings(payload.get("findings", [])),
-        "required_decisions": payload.get("required_decisions", []),
+        "required_decisions": decisions,
     }
     try:
         frozen = fit_provider_planning_challenge(challenge_payload)
         if frozen.challenge.required_decisions:
             provenance_questions = tuple(
                 question for question in frozen.challenge.required_decisions
-                if project_spec is not None and _verified_correction_answers(question, project_spec)
+                if question == correction_request or (
+                    correction_receipt is None and project_spec is not None and _verified_correction_answers(question, project_spec)
+                )
             )
             unresolved = [
                 question for question in frozen.challenge.required_decisions
@@ -1528,6 +1579,25 @@ def _freeze_challenge(
     except PlanningSpecError as exc:
         code = "challenger_over_budget" if isinstance(exc, PlanningBudgetError) else "challenger_invalid"
         raise PlanningExecutionError(code, str(exc)) from exc
+
+
+def _structured_correction_decisions(decisions: Any, correction_request: str, project_spec: ApprovedProjectSpec) -> list[str]:
+    if not isinstance(decisions, list):
+        raise PlanningExecutionError("challenger_invalid", "required_decisions must be a list of typed decisions")
+    normalized = []
+    for decision in decisions:
+        if decision == {"kind": "spec-correction-verification"}:
+            normalized.append(correction_request)
+        elif (
+            isinstance(decision, dict) and set(decision) == {"kind", "question"}
+            and decision["kind"] == "owner-decision" and isinstance(decision["question"], str)
+        ):
+            if _verified_correction_answers(decision["question"], project_spec):
+                raise PlanningExecutionError("challenger_invalid", "the exact verified merge question must use spec-correction-verification")
+            normalized.append(decision["question"])
+        else:
+            raise PlanningExecutionError("challenger_invalid", "separate receipt verification from substantive typed owner decisions")
+    return normalized
 
 
 def _bounded_planner_text(value: Any) -> Any:
@@ -1588,6 +1658,7 @@ def _record_receipt(
     spec_handoff_digest: str | None = None,
     rechecked_challenge_digest: str | None = None,
     correction_recheck_protocol: int | None = None,
+    approval_evidence_digest: str | None = None,
 ) -> None:
     store.add_audit_event(
         event_type,
@@ -1608,6 +1679,7 @@ def _record_receipt(
             "spec_handoff_digest": spec_handoff_digest,
             "rechecked_challenge_digest": rechecked_challenge_digest,
             "correction_recheck_protocol": correction_recheck_protocol,
+            "approval_evidence_digest": approval_evidence_digest,
         },
     )
 
@@ -1680,6 +1752,7 @@ def _latest_receipt(
                 "spec_handoff_digest",
                 "rechecked_challenge_digest",
                 "correction_recheck_protocol",
+                "approval_evidence_digest",
             )
         }
     return None

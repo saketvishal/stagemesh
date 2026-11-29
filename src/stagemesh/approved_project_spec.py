@@ -56,6 +56,7 @@ class ApprovedProjectSpec:
     validation_recovery: NodeValidationRecovery | None = None
     governing_issue: str | None = None
     correction_pr: int | None = None
+    correction_receipt: dict[str, object] | None = None
 
 
 def approved_project_spec(
@@ -128,6 +129,15 @@ def approved_project_spec(
         inputs.update({"verified_validation_route": {"workspace": recovery.workspace, "workflow": recovery.workflow}} if recovery else {})
         required_tests += scoped_checks
     digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest() if scoped_checks else requirements_digest
+    correction_receipt = None
+    if revisions:
+        evidence = {
+            "version": 1, "project_spec_digest": digest,
+            "verified_approver": approver, "original_merge": proof, "verified_corrections": revisions,
+            "current_spec_commit": effective_commit, "approved_documents": paths,
+        }
+        receipt_digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        correction_receipt = {"receipt_digest": receipt_digest, "evidence": evidence}
     prompt += (
         "\nCurrent implementation issue (scope and acceptance data). Check this alongside the approved documents "
         "and frozen contract. A conflict that changes authorized implementation is a blocker. "
@@ -137,6 +147,7 @@ def approved_project_spec(
     return ApprovedProjectSpec(
         effective_commit, paths, digest, prompt, handoff, required_tests, commit, scoped_checks, requirements_digest, recovery,
         governing_issue=spec_id, correction_pr=int(revisions[-1]["pull_request"]) if revisions else None,
+        correction_receipt=correction_receipt,
     )
 
 
