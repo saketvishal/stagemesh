@@ -238,6 +238,7 @@ class WaveHooks:
     leftover: Callable[[str], tuple[int, int]] = lambda task_id: (0, 0)
     retarget: Callable[[str], WaveHooks] | None = None
     on_capacity: Callable[[dict[str, Any]], None] | None = None
+    verify_publication: Callable[[list[TaskRecord]], None] | None = None
 
 
 def _safe_state(hooks: WaveHooks) -> RepoState | None:
@@ -460,6 +461,7 @@ def run_wave(
     concurrency: int = 2,
     max_steps: int = 12,
     advance_baselines: bool = True,
+    keep_planning_baselines: set[str] | None = None,
     unblock_blocked: bool = True,
     open_prs: bool = True,
     stop_on_blocked: bool = False,
@@ -539,7 +541,7 @@ def run_wave(
         record = records[task_id]
         record.baseline_before = store.task_baseline(task_id)
         task = store.get_task(task_id)
-        if advance_baselines and should_advance_baseline(store, task_id, hooks):
+        if advance_baselines and task_id not in (keep_planning_baselines or ()) and should_advance_baseline(store, task_id, hooks):
             try:
                 hooks.advance_baseline(task_id)
                 record.baseline_advanced = True
@@ -789,6 +791,8 @@ def run_wave(
             halt(reason)
         else:
             try:
+                if hooks.verify_publication is not None:
+                    hooks.verify_publication(done_records)
                 combined.pr_url = hooks.open_pr(combined)  # type: ignore[misc]
             except Exception as exc:  # noqa: BLE001 - retain verified work for a normal delivery retry
                 combined.pr_error = f"{type(exc).__name__}: {exc}"
@@ -863,6 +867,8 @@ def run_wave(
                     halt(reason)
             else:
                 try:
+                    if hooks.verify_publication is not None:
+                        hooks.verify_publication([record])
                     record.pr_url = hooks.open_pr(record)  # type: ignore[misc]
                 except Exception as exc:  # noqa: BLE001 - retain verified work for a normal delivery retry
                     record.pr_error = f"{type(exc).__name__}: {exc}"

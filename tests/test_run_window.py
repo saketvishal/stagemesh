@@ -370,22 +370,53 @@ def test_cli_human_plan_compacts_left_alone_tasks(
     store.close()
     monkeypatch.setattr(rw, "check_runtime", lambda project: FRESH)
 
-    code = cli_module.main(
-        [
-            "--project",
-            str(project),
-            "run-window",
-            "--plan",
-            "--label",
-            "mobile",
-        ]
-    )
+    report = tmp_path / "existing-report.json"
+    report.write_text('{"status":"complete"}', encoding="utf-8")
+    argv = ["--project", str(project), "run-window", "--plan", "--label", "mobile", "--report", str(report)]
+    assert cli_module.main(argv) in (0, 2)
 
     output = capsys.readouterr().out
-    assert code in (0, 2)
-    assert output.count("left alone:") == 1
-    assert "... (+11 more)" in output
-    assert "left alone 2:" not in output
+    assert "would run: 1" in output
+    assert "left alone: 19 task(s)" in output
+    assert "[ok]" not in output and "... (+11 more)" not in output
+
+    assert cli_module.main([*argv, "--verbose"]) in (0, 2)
+    verbose = capsys.readouterr().out
+    assert "[ok]" in verbose and ", ".join(task_ids[1:]) in verbose
+    assert report.read_text(encoding="utf-8") == '{"status":"complete"}'
+
+
+def test_unscoped_cli_window_holds_unavailable_github_source_only(tmp_path: Path, capsys, monkeypatch) -> None:
+    from test_run_ready import FAKE_CONTRACT, _project
+
+    from stagemesh.persistence import Store
+    from stagemesh.task_sources import DiscoveredTask, GitHubApiIssueSource
+
+    project = _project(tmp_path, ["local-task"], config={
+        "github": {"owner": "fixture", "repo": "disposable"},
+        "task_sources": [{"type": "github", "name": "work"}],
+    })
+    (project / ".stagemesh" / "contracts" / "101.json").write_text(json.dumps(FAKE_CONTRACT), encoding="utf-8")
+    github_tasks = [DiscoveredTask("github", "101", "Update tracked inventory")]
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda self: (github_tasks, "OK", None))
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    store.migrate()
+    try:
+        cli_module._sync_all_sources(store, project, cli_module.load_config(project), None)
+    finally:
+        store.close()
+    argv = ["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--plan", "--json"]
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda self: ([], "UNKNOWN", None))
+    cli_module.main(argv)
+    held = json.loads(capsys.readouterr().out)
+    assert held["would_run"] == ["local-task"]
+    assert "unavailable (UNKNOWN)" in held["left_alone"]["101"]
+    assert "rerun stagemesh run-window" in held["left_alone"]["101"]
+
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda self: (github_tasks, "OK", None))
+    cli_module.main(argv)
+    recovered = json.loads(capsys.readouterr().out)
+    assert "101" in recovered["would_run"] and "101" not in recovered["left_alone"]
 
 
 def test_selection_picks_only_runnable_tasks_and_never_blocked_parked_or_claimed_ones(tmp_path: Path) -> None:
@@ -708,6 +739,27 @@ def test_a_window_runs_eligible_tasks_opens_prs_and_reports_everything(tmp_path:
     text = rw.format_window_report(report)
     for needle in ("run window", "preflight:", "what ran: 2 task(s)", "provider health:", "ledger:", "left behind: 0 running", "next:"):
         assert needle in text
+
+
+def test_compact_report_keeps_actionable_stops_and_saves_full_diagnostics(tmp_path: Path) -> None:
+    report, _, _, options = go(tmp_path, ["1"])
+    report.preflight.append(rw.Check("review", False, "independent review unavailable", fatal=False))
+    report.not_selected = {
+        **{str(task_id): f"source contract declares BLOCKED - dependency {task_id}" for task_id in range(3, 153)},
+        "2": "revise the frozen plan; next: read the approved spec",
+    }
+
+    output = rw.format_window_report(report, verbose=False)
+
+    assert f"report: {options.report_path}" in output
+    assert "what ran: 1 task(s)" in output and "PR opened" in output
+    assert "[warn] review: independent review unavailable" in output and "next:" in output
+    assert "left alone: 151 task(s)" in output and "read the approved spec" in output
+    assert "dependency 152" not in output and len(output.splitlines()) < 16
+    for detail in ("[ok]", "bounded work", "provider health:", "ledger:", "left behind:"):
+        assert detail not in output
+    assert "dependency 152" in rw.format_window_report(report)
+    assert report.to_dict()["not_selected"]["152"] == "source contract declares BLOCKED - dependency 152"
 
 
 def test_window_report_includes_bounded_task_capability_evidence(tmp_path: Path) -> None:
@@ -1512,16 +1564,18 @@ def test_cli_help_shows_the_defaults(capsys: pytest.CaptureFixture[str]) -> None
     assert "pr (default" in out and ".stagemesh/reports/run-window/<timestamp>.json" in out
 
 
-def test_cli_default_report_path_is_auto_created(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store, project = make_store(tmp_path, ["1"])
+def test_cli_default_report_path_is_created_only_for_a_real_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, project = make_store(tmp_path, [])
     store.close()
     monkeypatch.setattr(rw, "check_runtime", lambda project: FRESH)
+    argv = ["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--json"]
+    report_dir = project / ".stagemesh" / "reports" / "run-window"
 
-    cli_module.main(["--project", str(project), "run-window", "--plan", "--json"])
+    cli_module.main([*argv, "--plan"])
+    assert not report_dir.exists()
 
-    # --plan is read-only, but its preflight proves the default report location is creatable
-    reports = list((project / ".stagemesh" / "reports" / "run-window").glob("*.json"))
-    assert len(reports) == 1
+    cli_module.main(argv)
+    assert len(list(report_dir.glob("*.json"))) == 1
 
 
 @pytest.mark.parametrize("strict", [False, True])

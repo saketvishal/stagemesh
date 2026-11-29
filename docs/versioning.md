@@ -1,8 +1,8 @@
 # Versioning and stable installs
 
 StageMesh uses annotated Git tags, published GitHub releases, and immutable PyPI
-files as reinstallable package points. Version 0.6.53 selects independent planning providers from
-the authorized review pool and recovers stale governed plans. See the
+files as reinstallable package points. Version 0.6.53 adds governed planning recovery,
+shorter run-window output, and opt-in hosted merging for approved-spec projects. See the
 [0.6.53 release notes](releases/0.6.53.md),
 [0.6.52 release notes](releases/0.6.52.md),
 [0.6.51 release notes](releases/0.6.51.md),
@@ -67,8 +67,7 @@ python -m pip install "stagemesh @ git+https://github.com/saketvishal/stagemesh.
 
 Current lines:
 
-- `0.6.53`: dynamic governed planning, stale-plan recovery, and matching preview and live staging selection.
-
+- `0.6.53`: governed planning recovery, compact run-window output, and opt-in hosted merging for approved-spec projects.
 - `0.6.52`: live PR window baseline refresh, same-run orphan recovery, and exact planning-role preflight.
 - `0.6.51`: verified external-merge reconciliation and automatic GitHub source completion for StageMesh-published PRs.
 - `0.6.50`: role-aware review history, durable browser/review progress milestones, and automatic repair of the 0.6.49 false review step-cap block.
@@ -134,6 +133,22 @@ Release rule:
    release does not update installations, activate schedules or clear uncertain
    process ownership. Keep the previous verified wheel for rollback; inspect
    persisted-state compatibility before downgrading and preserve state backups.
+
+Before replacing a development runtime, record its `stagemesh --version` build
+commit and inventory any supported project settings or behavior carried by local
+patches. Carry those patches into reviewed StageMesh source before qualifying a
+successor. Run `python scripts/development_journey_acceptance.py` on the exact
+replacement revision. It installs that wheel, checks both planning approval
+modes and drives the operator approval workflow. The governed planning CI suite
+checks approved-spec authorization, independent challenge, and PR publication.
+Treat a compatibility failure as a release blocker unless the owner approves
+the behavior change and its migration.
+
+The unpublished dev6 runtime inferred `approved-spec` for some governed GitHub
+projects when the key was omitted. The published default is `operator`. For
+those development installations, verify the effective approval mode on both
+builds and have the project owner explicitly select the intended mode before
+switching. `stagemesh config --json` reports the effective mode on the candidate.
 
 ## Version 0.3.0: focused defaults in every repository
 

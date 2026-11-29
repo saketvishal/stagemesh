@@ -211,6 +211,7 @@ FILE_TIER_MAP: dict[str, TestTier] = {
     "tests/test_spec_governance_gate.py": TestTier.DETERMINISTIC_UNIT,
     "tests/test_spec_integrity_adapter.py": TestTier.DETERMINISTIC_UNIT,
     "tests/test_spec_audit.py": TestTier.DETERMINISTIC_UNIT,
+    "tests/test_scoped_validation.py": TestTier.DETERMINISTIC_UNIT,
     "tests/test_adverse_review_policy.py": TestTier.DETERMINISTIC_UNIT,
     "tests/test_review_evidence_report.py": TestTier.DETERMINISTIC_UNIT,
     "tests/test_adverse_review_gate.py": TestTier.DETERMINISTIC_UNIT,
@@ -400,6 +401,7 @@ FILE_TIER_MAP: dict[str, TestTier] = {
 # Historical pre-redesign planning estimates only. Execution and acceptance never
 # trust this table; canonical pytest collection is the sole current count source.
 FILE_TEST_COUNTS: dict[str, int] = {
+    "tests/test_scoped_validation.py": 10,
     "tests/test_active_gate_stop.py": 14,
     "tests/test_activity.py": 99,
     "tests/test_activity_cli.py": 29,

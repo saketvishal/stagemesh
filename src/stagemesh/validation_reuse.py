@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .git import GitError, GitWorkspace
+from .validation_recovery import node_test_policy
 
 GATE_REUSE_POLICY_VERSION = 1
 
@@ -77,12 +78,15 @@ def gate_input_fingerprint(tree: str, contract_digest: str, gate: Any) -> str:
         "platform": platform.platform(),
         "python": sys.version,
     }
+    policy = node_test_policy(gate)
+    if policy is not None:
+        material["native_node_evidence"] = policy
     return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def gate_identity(gate: Any) -> tuple[Any, ...]:
     """Two gates with the same identity do the same work; within one attempt only the first runs."""
-    return (tuple(gate.command), gate.cwd or ".", tuple(sorted(dict(gate.env).items())), gate.timeout_seconds)
+    return (tuple(gate.command), gate.cwd or ".", tuple(sorted(dict(gate.env).items())), gate.timeout_seconds, node_test_policy(gate))
 
 
 @dataclass

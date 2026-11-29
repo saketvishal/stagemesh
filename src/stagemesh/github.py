@@ -160,6 +160,12 @@ class GitHubClient:
         )
         return self._result(code, headers, payload)
 
+    def pull_requests_for_commit(self, sha: str) -> GitHubResult:
+        code, headers, payload = self.transport.request(
+            "GET", f"/repos/{self.owner}/{self.repo}/commits/{quote(sha, safe='')}/pulls?per_page=100"
+        )
+        return self._result(code, headers, payload)
+
     def branch(self, name: str) -> GitHubResult:
         code, headers, payload = self.transport.request(
             "GET", f"/repos/{self.owner}/{self.repo}/branches/{quote(name, safe='')}"

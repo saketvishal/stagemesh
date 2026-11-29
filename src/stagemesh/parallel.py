@@ -352,12 +352,14 @@ class ParallelRunner:
         sweep_worktrees: bool = True,
         clock: Callable[[], float] = time.time,
         provider_waiter: Callable[[float], bool] | None = None,
+        integration_ref: str | None = None,
     ):
         if concurrency < 1:
             raise ValueError("concurrency must be at least 1")
         self.store = store
         self._stop_control = QueueStopControl(store)
         self.project = Path(project)
+        self.integration_ref = integration_ref
         self.make_coordinator = make_coordinator
         self.concurrency = concurrency
         self.policy = policy or TaskSelectionConfig()
@@ -612,7 +614,7 @@ class ParallelRunner:
                 stop_reason="GLOBAL_SAFETY_FAILURE",
             )
         elif not self.stop.is_set():
-            for task_id, thread in list(self._threads.items()):
+            for thread in list(self._threads.values()):
                 thread.join()
 
     def _resume_provider_waits(self, attempted: set[str]) -> None:
@@ -657,7 +659,9 @@ class ParallelRunner:
         label = self.policy.required_label
         summary.recovered.extend(auto_rebaseline_blocked_stale_baselines(self.store, self.project, limit=free, required_label=label))
         summary.recovered.extend(auto_rebind_blocked_missing_validation_gates(self.store, self.project, limit=free, required_label=label))
-        summary.recovered.extend(auto_revalidate_blocked_validation_gates(self.store, self.project, limit=free, required_label=label))
+        summary.recovered.extend(auto_revalidate_blocked_validation_gates(
+            self.store, self.project, limit=free, required_label=label, integration_ref=self.integration_ref,
+        ))
         summary.recovered.extend(auto_reintegrate_blocked_runtime_failures(self.store, self.project, limit=free, required_label=label))
         retried = auto_retry_blocked_provider_failures(self.store, self.project, limit=free, exclude=attempted, required_label=label)
         summary.recovered.extend(retried)

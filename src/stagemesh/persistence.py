@@ -800,6 +800,8 @@ class Store:
         *,
         capability_digest: str | None = None,
         capability_json: str | None = None,
+        audit_event: tuple[str, dict[str, Any]] | None = None,
+        new_baseline: str | None = None,
     ) -> None:
         """Replace the frozen task contract (and the binding of `candidate_sha`, if any) in one transaction.
 
@@ -818,10 +820,18 @@ class Store:
             )
         if not isinstance(version, int) or isinstance(version, bool) or version < 1:
             raise StoreValidationError("contract version must be a positive integer")
+        if new_baseline is not None:
+            new_baseline = _validate_text(new_baseline, "baseline sha")
+            if candidate_sha is not None:
+                raise StoreValidationError("a manifest rebind cannot move a candidate baseline")
         with self.conn:
+            if new_baseline is not None:
+                self.conn.execute(
+                    "UPDATE task_baselines SET baseline_sha=? WHERE task_id=?", (new_baseline, task_id),
+                )
             updated = self.conn.execute(
-                "UPDATE task_contracts SET version=?, digest=?, canonical_json=? WHERE task_id=?",
-                (version, digest, canonical_json, task_id),
+                "UPDATE task_contracts SET version=?, digest=?, canonical_json=?, baseline_sha=COALESCE(?, baseline_sha) WHERE task_id=?",
+                (version, digest, canonical_json, new_baseline, task_id),
             ).rowcount
             if updated == 0:
                 baseline = self.task_baseline(task_id)
@@ -841,6 +851,13 @@ class Store:
                     "VALUES (?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET "
                     "digest=excluded.digest, canonical_json=excluded.canonical_json, created_at=excluded.created_at",
                     (task_id, capability_digest, capability_json, time.time()),
+                )
+            if audit_event is not None:
+                event_type, payload = audit_event
+                self.conn.execute(
+                    "INSERT INTO audit_events VALUES (?, ?, ?, ?)",
+                    (str(uuid.uuid4()), _validate_text(event_type, "audit event type"),
+                     json.dumps(_validate_payload(payload), sort_keys=True), time.time()),
                 )
 
     def rebaseline_task(self, task_id: str, baseline_sha: str, candidate_sha: str | None = None) -> None:
@@ -1409,6 +1426,15 @@ class Store:
                         now,
                     ),
                 )
+
+    def mark_source_unavailable(self, source: str, reason: str) -> None:
+        """Fence the last known snapshot until each affected task is published again."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE source_cache SET state=json_set(CASE WHEN json_valid(state) THEN state ELSE '{}' END, "
+                "'$.source_unavailable', ?) WHERE source=?",
+                (_validate_text(reason, "source outage reason"), _validate_text(source, "source")),
+            )
 
     def source_admission_pending(self, source: str, source_id: str | None) -> bool:
         # Presence is fail-closed, including malformed/falsey marker values; successful publication removes it.

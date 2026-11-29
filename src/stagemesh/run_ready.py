@@ -12,7 +12,10 @@ from .auto_plan import (
     AutoPlanError,
     create_contract,
     outside_label_selector,
+    refresh_source_contract,
     refresh_stale_generated_contract,
+    source_contract_replacement,
+    source_file_scope_problem,
 )
 from .blocked_recovery import auto_retry_blocked_provider_failures, exhaustion_message
 from .config import (
@@ -271,6 +274,20 @@ def select_task(store: Store, requested: str | None) -> str:
 def _ensure_contract(
     store: Store, project: Path, task_id: str, auto_plan: bool, plan_info: dict[str, Any], note: Callable[[str], None]
 ) -> None:
+    state = contract_state(store, project, task_id, auto_plan=auto_plan)
+    if state == "needs_source_refresh":
+        if not auto_plan:
+            raise RunReadyRefusal(
+                "source_contract_refresh", f"task {task_id} needs a fresh plan for updated requirements",
+                task_id=task_id, next_action="rerun without --no-auto-plan",
+            )
+        try:
+            if refresh_source_contract(store, project, task_id):
+                plan_info.update(occurred=True, refreshed_existing=True)
+                note(f"task {task_id}: refreshed requirements from its current source")
+        except (OSError, ValueError, AutoPlanError) as exc:
+            next_action = exc.next_action if isinstance(exc, AutoPlanError) else "inspect the task contract and rerun"
+            raise RunReadyRefusal("source_contract_refresh", str(exc), task_id=task_id, next_action=next_action) from exc
     refreshed = refresh_stale_generated_contract(store, project, task_id)
     if refreshed is not None:
         plan_info.update(occurred=True, refreshed_existing=True, **refreshed.to_dict())
@@ -311,9 +328,11 @@ def _ensure_contract(
         plan_info["reused_existing"] = True
     try:
         contract = parse_contract(json.loads(path.read_text(encoding="utf-8")))
-        problem = contract_admission_problem(contract)
+        problem = contract_admission_problem(contract) or source_file_scope_problem(store, task_id, contract)
         if problem:
             raise ContractError(problem)
+        if source_contract_replacement(store, project, task_id, contract) is not None:
+            raise ContractError("task requirements changed during admission; rerun to refresh the generated contract")
         size = len(canonical_contract_json(contract))
         feasibility = check_contract_feasibility(project, contract)
         if not feasibility.feasible:
@@ -321,6 +340,8 @@ def _ensure_contract(
                 "contract_policy_conflict", feasibility.message(task_id, contract), task_id=task_id,
                 conflicts=[conflict.to_dict() for conflict in feasibility.conflicts],
             )
+    except AutoPlanError as exc:
+        raise RunReadyRefusal("source_contract_refresh", exc.message, task_id=task_id, next_action=exc.next_action) from exc
     except (OSError, ValueError, ContractError) as exc:
         raise RunReadyRefusal("invalid_contract", f"contract for {task_id} is invalid: {exc}", task_id=task_id) from exc
     if size > MAX_CANONICAL_CONTRACT_CHARS:
@@ -398,7 +419,7 @@ def _enforce_planning_gate(
         if approved is not None and approved.allowed:
             return
     try:
-        ensure_executed_planning(
+        contract_hash = ensure_executed_planning(
             store,
             project,
             task_id,
@@ -1047,6 +1068,7 @@ def run_ready(
     planning_gate: bool | None = None,
     planning_runtime_config: StageMeshConfig | None = None,
     planning_live_acceptance: str | None = None,
+    integration_ref: str | None = None,
     adverse_policy: AdverseReviewPolicy | None = None,
     adverse_override: dict[str, str] | None = None,
 ) -> RunSummary:
@@ -1072,7 +1094,9 @@ def run_ready(
         label = policy.required_label if policy is not None else None
         recovered.extend(auto_rebaseline_blocked_stale_baselines(store, project, task_id=task_id, required_label=label))
         recovered.extend(auto_rebind_blocked_missing_validation_gates(store, project, task_id=task_id, required_label=label))
-        recovered.extend(auto_revalidate_blocked_validation_gates(store, project, task_id=task_id, required_label=label))
+        recovered.extend(auto_revalidate_blocked_validation_gates(
+            store, project, task_id=task_id, required_label=label, integration_ref=integration_ref,
+        ))
         recovered.extend(auto_reintegrate_blocked_runtime_failures(store, project, task_id=task_id, required_label=label))
         recovered.extend(auto_retry_blocked_provider_failures(store, project, task_id=task_id, exclude=no_auto_retry, required_label=label))
         selection = choose_task(store, project, task_id, policy or TaskSelectionConfig(), auto_plan, chooser)

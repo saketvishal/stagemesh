@@ -75,7 +75,7 @@ stagemesh init --governance-profile governed-sdd \
   --approver-id "github:LOGIN"
 ```
 
-The governed profile cannot disable approved planning specifications, independent plan challenge and review, or PR-only delivery. Existing projects may rerun the same command to configure the profile atomically; subsequent `stagemesh init` runs preserve it. Tasks whose source contract explicitly allows no repository edits or declares an operations gate are kept outside the coding queue and shown separately by `stagemesh doctor` instead of being sent repeatedly to coding providers.
+The governed profile requires approved planning specifications, an independent plan challenge, and independent implementation review. It defaults to PR-only delivery. Projects using `approved-spec` can explicitly authorize [hosted fast-forward merging](docs/run-window.md#opt-in-fast-forward-merge-and-continue). Existing projects may rerun the same command to configure the profile atomically. Subsequent `stagemesh init` runs preserve it. Tasks with an explicit no-edit contract or an operations gate stay outside the coding queue and appear separately in `stagemesh doctor`.
 
 `stagemesh --help` shows the small everyday operator interface rather than every maintenance and internal command. Existing advanced commands remain compatible and are listed by category with `stagemesh --help-all`; machine integrations use the stable hidden command-catalog JSON interface instead of scraping human help text.
 

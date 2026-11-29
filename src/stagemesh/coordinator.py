@@ -60,7 +60,7 @@ from .persistence import Store
 from .process_identity import classify_process, process_identity
 from .provider_pool import pool_exhaustion_evidence
 from .queue_control import OperatorStopRequested
-from .recovery import RecoveryRefusal, advance_baseline, rebaseline_task
+from .recovery import RecoveryRefusal, _advance_baseline_owned, rebaseline_task
 from .recovery_decision import (
     ENVIRONMENT_BLOCKED,
     INCONCLUSIVE_VALIDATION,
@@ -180,10 +180,10 @@ class Coordinator:
         self.store = store
         self.project = Path(project)
         self.executor = executor or FakeExecutor()
-        self.validator = validator or Validator()
         self.require_independent_review = require_independent_review
         self.reviewer = reviewer or Reviewer(require_independent=require_independent_review)
         self.integrator = integrator or Integrator(require_independent_review=require_independent_review)
+        self.validator = validator or Validator(integration_ref=getattr(self.integrator, "integration_ref", None))
         self.remediation_policy = remediation_policy or RemediationPolicy()
         self.target = target
         self.required_label: str | None = None  # the run's --label selector, enforced again at actual stage admission
@@ -416,6 +416,8 @@ class Coordinator:
         record_task(self.store, task_id)
         if self.store.task_contract(task_id) is not None or task_contract_path(self.project, task_id) is not None:
             state = contract_state(self.store, self.project, task_id, auto_plan=False)
+            if state == "needs_source_refresh":
+                return 0  # the next normal admission can rebuild the plan; never start the stale stage
             if state != "valid":
                 record_block(self.store, task_id, BlockKind.HUMAN_DECISION,
                     f"invalid_contract: {state}; code remediation cannot change the frozen contract",
@@ -1214,7 +1216,8 @@ class Coordinator:
             },
         )
         try:
-            advance_baseline(self.store, self.project, task_id, ref, reason=f"integration recovery: {failure.category}", yes=True)
+            # Stage dispatch already holds this task's lock for integration recovery.
+            _advance_baseline_owned(self.store, self.project, task_id, ref, reason=f"integration recovery: {failure.category}", yes=True)
         except RecoveryRefusal as exc:
             self.store.advance_task(task_id, Stage.INTEGRATE)
             if exc.code == "baseline_not_ancestor" and hasattr(self.integrator, "reconstruct_onto_current_tip"):

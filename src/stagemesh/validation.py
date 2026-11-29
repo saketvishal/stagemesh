@@ -42,6 +42,7 @@ from .persistence import Store
 from .process_identity import owner_execution_fields
 from .queue_control import OperatorStopRequested
 from .remediation import finding_identity
+from .scoped_validation import ScopedTestTargetsMissing
 from .review_identity import IMPLEMENTATION_DERIVATION, implementation_identity
 from .validation_plan import (
     DOCS_ONLY,
@@ -196,6 +197,9 @@ def _inspection_workspace(store: Store, project: Path, task_id: str, candidate_s
 
 
 class Validator:
+    def __init__(self, integration_ref: str | None = None):
+        self.integration_ref = integration_ref
+
     def validate(
         self, store: Store, task_id: str, candidate_sha: str, project: Path,
         *, e2e_evidence: E2EEvidenceManifest | None = None,
@@ -216,8 +220,14 @@ class Validator:
             contract = bound.contract
             contract, current_profile_validation = contract_with_current_profile_gates(store, project, task_id, bound)
             from .config import load_config
+            from .approved_project_spec import verify_approved_checks_before_execution
 
             project_config = load_config(project)
+            integration_ref = self.integration_ref or _integration_ref(project)
+            verify_approved_checks_before_execution(
+                store, project, task_id, bound.contract, bound.baseline_sha, project_config, integration_ref,
+                candidate_sha=candidate_sha,
+            )
             spec_config = project_config.spec_governance
             try:
                 inspected_files = tuple(changed_files(project, candidate_sha, bound.baseline_sha))
@@ -226,7 +236,7 @@ class Validator:
             # The bound baseline measures the change and the scope check sees all of it. Automatic selection (browser end-to-end,
             # nearby tests, risk class) uses only the candidate's own files when the baseline is demonstrably behind the integration ref.
             selection = select_files(
-                project, candidate_sha, bound.baseline_sha, inspected_files, _integration_ref(project), contract.gates,
+                project, candidate_sha, bound.baseline_sha, inspected_files, integration_ref, contract.gates,
             )
             selected_files = selection.selection_files
             declared_names = {gate.name for gate in contract.gates}
@@ -591,6 +601,15 @@ class Validator:
                     exc.add_note("validation cleanup detail audit could not be persisted")
                     raise exc from audit_error
             raise
+        except ScopedTestTargetsMissing as exc:
+            status = EvidenceStatus.FAILED
+            payload = {
+                "validator": "contract", **(bound.evidence_payload() if bound else {}),
+                "findings": [
+                    {"code": "scoped_test_missing", "path": path, "message": f"{exc}: {path}"}
+                    for path in exc.paths
+                ],
+            }
         except ValidationServiceError as exc:
             from .remediation import bounded_failure_text
 

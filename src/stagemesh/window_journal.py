@@ -36,18 +36,13 @@ def record_task_context(store: Store, window_id: str, task_id: str, details: dic
 
 
 def latest_task_context(store: Store, task_id: str) -> dict[str, Any] | None:
-    rows = store.conn.execute(
-        "SELECT payload FROM audit_events WHERE event_type=? ORDER BY created_at DESC, rowid DESC LIMIT 200",
-        (TASK_CONTEXT,),
-    ).fetchall()
-    for row in rows:
-        try:
-            payload = json.loads(row["payload"])
-        except (TypeError, ValueError):
-            continue
-        if isinstance(payload, dict) and str(payload.get("task_id")) == task_id:
-            return payload
-    return None
+    latest = None
+    for row in store.task_audit_events(TASK_CONTEXT, task_id):
+        latest = row["payload"]
+    if latest is None:
+        return None
+    payload: dict[str, Any] = json.loads(latest)
+    return payload
 
 
 def last_window(store: Store, *, now: float | None = None) -> dict[str, Any] | None:

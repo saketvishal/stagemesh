@@ -22,6 +22,7 @@ from .contracts import ContractError, _relative_paths
 from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
 
 if TYPE_CHECKING:
+    from .config import StageMeshConfig
     from .persistence import Store
 
 MAX_ITEMS = 20
@@ -607,6 +608,7 @@ def evaluate_planning_gate(
     baseline_sha: str,
     require_challenge: bool = False,
     challenge_payload: Any = None,
+    require_operator_approval: bool = True,
 ) -> PlanningGateDecision:
     """Decide whether implementation may start. Disabled (legacy) policy always allows; otherwise fail closed."""
     if not enabled:
@@ -657,7 +659,8 @@ def evaluate_planning_gate(
             )
         challenge_digest = freeze_planning_challenge(challenge_payload).digest
     approved = (
-        isinstance(approval, dict)
+        not require_operator_approval
+        or isinstance(approval, dict)
         and approval.get("approved") is True
         and approval.get("planning_spec_hash") == digest
         and (
@@ -697,6 +700,8 @@ def accepted_planning_context(
     baseline_sha: str,
     *,
     require_challenge: bool = False,
+    store: Store | None = None,
+    plan_approval: str = "operator",
 ) -> tuple[str, str] | None:
     """Return bounded accepted planning JSON plus its digest, or no context.
 
@@ -705,6 +710,15 @@ def accepted_planning_context(
     """
     spec_payload, approval = load_planning_artifacts(project, task_id)
     challenge_payload = load_planning_challenge(project, task_id)
+    if plan_approval == "approved-spec":
+        if store is None:
+            return None
+        trusted = check_accountable_approval(
+            store, project, task_id, BOUNDARY_PICKUP, contract_hash=contract_hash,
+            baseline_sha=baseline_sha, record_refusal=False,
+        )
+        if trusted is None or not trusted.allowed:
+            return None
     decision = evaluate_planning_gate(
         enabled=True,
         spec_payload=spec_payload,
@@ -713,6 +727,7 @@ def accepted_planning_context(
         baseline_sha=baseline_sha,
         require_challenge=require_challenge,
         challenge_payload=challenge_payload,
+        require_operator_approval=plan_approval != "approved-spec",
     )
     if not decision.allowed:
         return None
@@ -1785,13 +1800,16 @@ def _record_planning_approval_owned(
         raise PlanningApprovalRefusal(
             "task_identity_unbound", f"task {task_id} has no bound contract and baseline to approve against"
         )
-    contract_hash = str(contract["digest"])
     active = sorted(store.active_execution_kinds(task_id) & _APPROVAL_BLOCKING_EXECUTIONS)
     if active:
         raise PlanningApprovalRefusal(
             "execution_active",
             f"task {task_id} has active {', '.join(kind.lower() for kind in active)} execution; approve after it finishes",
         )
+    source_problem = _source_revision_problem(store, project, task_id, contract)
+    if source_problem:
+        raise PlanningApprovalRefusal(APPROVAL_BINDING_STALE, source_problem, NEXT_REVISE_SPEC)
+    contract_hash = str(contract["digest"])
 
     spec_payload, _ = load_planning_artifacts(project, task_id)
     challenge_payload = load_planning_challenge(project, task_id)
@@ -1914,21 +1932,29 @@ def protected_approval_policy(project: Path) -> tuple[ApprovalAuthority | None, 
     Returns (authority, require_challenge, refusal). No authority and no refusal means the legacy path applies; an
     unreadable configuration that names ``approval_authority`` fails closed instead of silently downgrading.
     """
+    config, refusal = _load_protected_approval_config(project)
+    if config is None:
+        return None, False, refusal
+    return config.approval_authority, config.require_plan_challenge, None
+
+
+def _load_protected_approval_config(project: Path) -> tuple[StageMeshConfig | None, AccountableApprovalDecision | None]:
     from .config import ConfigValidationError, load_config
 
     try:
         config = load_config(Path(project))
     except ConfigValidationError:
         try:
-            names_authority = "approval_authority" in (Path(project) / ".stagemesh" / "config.json").read_text(encoding="utf-8-sig")
+            raw = (Path(project) / ".stagemesh" / "config.json").read_text(encoding="utf-8-sig")
+            names_authority = "approval_authority" in raw or "plan_approval" in raw
         except (OSError, UnicodeDecodeError):
             names_authority = False
         if names_authority:
-            return None, False, _approval_block(
-                APPROVAL_AUTHORITY_MISSING, "project configuration naming approval_authority is invalid", NEXT_REPAIR_APPROVAL_AUTHORITY
+            return None, _approval_block(
+                APPROVAL_AUTHORITY_MISSING, "project configuration naming an approval policy is invalid", NEXT_REPAIR_APPROVAL_AUTHORITY
             )
-        return None, False, None
-    return config.approval_authority, config.require_plan_challenge, None
+        return None, None
+    return config, None
 
 
 def check_accountable_approval(
@@ -1943,6 +1969,7 @@ def check_accountable_approval(
     required_roles: tuple[str, ...] | None = None,
     contract_hash: str | None = None,
     baseline_sha: str | None = None,
+    current_spec_baselines: tuple[str, ...] = (),
     record_refusal: bool = True,
 ) -> AccountableApprovalDecision | None:
     """Evaluate accountable approval for one lifecycle boundary; ``None`` means legacy (no approval_authority).
@@ -1951,16 +1978,40 @@ def check_accountable_approval(
     come only from successful StageMesh execution receipts plus the actors the caller is about to select. A refusal is
     recorded as durable evidence and changes nothing else: no task, candidate, execution, or worktree state.
     """
-    authority, require_challenge, refusal = protected_approval_policy(project)
-    if refusal is None and authority is None:
+    config, refusal = _load_protected_approval_config(project)
+    if refusal is None and (config is None or config.approval_authority is None):
         return None
     decision = refusal or _boundary_decision(
-        store, Path(project), task_id, boundary, authority, require_challenge,
+        store, Path(project), task_id, boundary, config,
         candidate_sha, tuple(implementers), tuple(reviewers), required_roles, contract_hash, baseline_sha,
+        current_spec_baselines,
     )
     if not decision.allowed and record_refusal:
         _record_refusal(store, task_id, boundary, candidate_sha, decision)
     return decision
+
+
+def _source_revision_problem(store: Store, project: Path, task_id: str, record: Any) -> str | None:
+    from .auto_plan import AutoPlanError, source_contract_replacement
+    from .contracts import bound_contract_from_record
+
+    task = store.get_task(task_id)
+    if task is None or task["source_id"] is None:
+        return None
+    source = store.source_state(str(task["source"]), str(task["source_id"]))
+    if "source_unavailable" in source:
+        return f"{source['source_unavailable']}; restore GitHub access and refresh the task source"
+    if "source_revision" not in source:
+        return None
+    try:
+        bound = bound_contract_from_record(dict(record)).contract
+        if source_contract_replacement(store, project, task_id, bound) is not None:
+            return "task requirements changed; rerun the window to rebuild the plan"
+    except AutoPlanError as exc:
+        return f"{exc.message}; {exc.next_action}"
+    except (OSError, ValueError) as exc:
+        return f"could not verify the current task contract: {exc}"
+    return None
 
 
 def _boundary_decision(
@@ -1968,17 +2019,24 @@ def _boundary_decision(
     project: Path,
     task_id: str,
     boundary: str,
-    authority: ApprovalAuthority | None,
-    require_challenge: bool,
+    config: StageMeshConfig | None,
     candidate_sha: str | None,
     implementers: tuple[str, ...],
     reviewers: tuple[str, ...],
     required_roles: tuple[str, ...] | None,
     contract_hash: str | None,
     baseline_sha: str | None,
+    current_spec_baselines: tuple[str, ...],
 ) -> AccountableApprovalDecision:
+    assert config is not None and config.approval_authority is not None
+    authority = config.approval_authority
+    require_challenge = config.require_plan_challenge
+    contract = store.task_contract(task_id)
+    if contract is not None:
+        problem = _source_revision_problem(store, project, task_id, contract)
+        if problem is not None:
+            return _approval_block(APPROVAL_BINDING_STALE, problem, NEXT_REVISE_SPEC)
     if contract_hash is None:
-        contract = store.task_contract(task_id)
         contract_hash = str(contract["digest"]) if contract is not None else None
     if baseline_sha is None:
         baseline_sha = store.task_baseline(task_id)
@@ -2016,6 +2074,12 @@ def _boundary_decision(
     if candidate_sha is not None:
         reviewer_actors.update(_successful_actors(store, task_id, "REVIEW", {candidate_sha}))
     roles = _DEFAULT_ROLES[boundary] if required_roles is None else required_roles
+    if config.plan_approval == "approved-spec":
+        return _approved_spec_boundary(
+            store, project, task_id, config, contract_hash, baseline_sha, candidate_sha,
+            spec_payload, challenge_payload, tuple(sorted(actors)), tuple(sorted(reviewer_actors)), roles,
+            current_spec_baselines,
+        )
     receipts = store.planning_approval_receipts(task_id)
     decision = AccountableApprovalDecision(False, APPROVAL_EXECUTION_IDENTITY_MISSING, "no reviewer identity", NEXT_CHOOSE_ACTOR)
     reviewer_choices: tuple[str | None, ...] = tuple(sorted(reviewer_actors)) or (None,)
@@ -2032,6 +2096,93 @@ def _boundary_decision(
             challenge_payload=challenge_payload,
             identities=ExecutionIdentities(planner, challenger, tuple(sorted(actors)), reviewer),
             required_roles=roles,
+        )
+        if not decision.allowed:
+            return decision
+    return decision
+
+
+def _approved_spec_boundary(
+    store: Store, project: Path, task_id: str, config: StageMeshConfig,
+    contract_hash: str, baseline_sha: str, candidate_sha: str | None,
+    spec_payload: Any, challenge_payload: Any, actors: tuple[str, ...],
+    reviewers: tuple[str, ...], required_roles: tuple[str, ...],
+    current_spec_baselines: tuple[str, ...],
+) -> AccountableApprovalDecision:
+    from .approved_project_spec import (
+        APPROVED_SPEC_REQUIRED,
+        approved_project_spec,
+        plan_scope_problem,
+        require_current_spec,
+        require_current_test_authority,
+    )
+    from .contracts import append_required_tests, bound_contract_from_record
+    from .git import GitError, GitWorkspace
+    from .planning_execution import (
+        CHALLENGER_RECEIPT,
+        PLANNER_RECEIPT,
+        _independent_challenge_roles,
+        _receipt_matches,
+        _trusted_receipt,
+    )
+
+    gate = evaluate_planning_gate(
+        enabled=True, spec_payload=spec_payload, approval=None, contract_hash=contract_hash,
+        baseline_sha=baseline_sha, require_challenge=True, challenge_payload=challenge_payload,
+        require_operator_approval=False,
+    )
+    if not gate.allowed:
+        return _approval_block(PLANNING_INPUTS_INVALID, gate.reason, gate.next_action or NEXT_CHALLENGE_SPEC)
+    bound = store.task_contract(task_id)
+    if bound is None or bound["digest"] != contract_hash:
+        return _approval_block(APPROVED_SPEC_REQUIRED, "no matching task contract is bound", "verify_approved_spec")
+    try:
+        contract = bound_contract_from_record(dict(bound)).contract
+        project_spec = approved_project_spec(store, project, task_id, contract, baseline_sha, config)
+        require_current_spec(GitWorkspace(project), project_spec, current_spec_baselines)
+        require_current_test_authority(store, task_id, contract, project_spec)
+        if append_required_tests(contract, project_spec.required_tests) != contract:
+            return _approval_block(
+                APPROVED_SPEC_REQUIRED, "the verified specification's required tests are missing from the frozen contract",
+                "refresh_approved_spec_tests",
+            )
+    except (GitError, OSError, ValueError) as exc:
+        return _approval_block(APPROVED_SPEC_REQUIRED, str(exc), "verify_approved_spec")
+    problem = plan_scope_problem(contract, project_spec, gate.approved_scope)
+    if problem is not None:
+        return _approval_block(PLANNING_INPUTS_INVALID, problem, NEXT_REVISE_SPEC)
+    if candidate_sha is not None and GitWorkspace(project).run(
+        "--no-replace-objects", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+        "--quiet", project_spec.commit, candidate_sha, "--",
+        *project_spec.paths, check=False,
+    ).returncode:
+        return _approval_block(PLANNING_INPUTS_INVALID, "candidate changes approved specification files", NEXT_REVISE_SPEC)
+    spec = freeze_planning_spec(spec_payload)
+    challenge = freeze_planning_challenge(challenge_payload)
+    receipts = (
+        _trusted_receipt(store, PLANNER_RECEIPT, task_id, spec.digest),
+        _trusted_receipt(store, CHALLENGER_RECEIPT, task_id, challenge.digest),
+    )
+    providers = (challenge.challenge.planner_provider, challenge.challenge.challenger_provider)
+    for receipt, provider, spec_digest in zip(receipts, providers, (None, spec.digest), strict=True):
+        if receipt is None or receipt.get("project_spec_digest") != project_spec.digest or not _receipt_matches(
+            receipt, provider=provider, baseline_sha=baseline_sha, contract_hash=contract_hash,
+            planning_spec_hash=spec_digest,
+        ):
+            return _approval_block(
+                APPROVAL_EXECUTION_IDENTITY_MISSING, "plan and challenge must have successful execution receipts for the approved specification",
+                NEXT_CHALLENGE_SPEC,
+            )
+    planner_receipt, challenger_receipt = receipts
+    assert planner_receipt is not None and challenger_receipt is not None
+    if not _independent_challenge_roles(challenge.challenge, planner_receipt, challenger_receipt):
+        return _approval_block(APPROVAL_ROLE_CONFLICT, "plan and challenge must come from independent providers", NEXT_CHOOSE_ACTOR)
+    authority = config.approval_authority
+    assert authority is not None
+    for reviewer in reviewers or (None,):
+        decision = _check_role_separation(
+            authority.approver_id, ExecutionIdentities(*providers, actors, reviewer),
+            True, required_roles, str(challenger_receipt["execution_id"]), gate.approved_scope,
         )
         if not decision.allowed:
             return decision

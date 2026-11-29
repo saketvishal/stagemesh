@@ -124,8 +124,8 @@ class GoogleAxTaskSource(LocalBacklogSource):
     """Google AX export source using the local backlog task schema."""
 
 
-def task_sources_from_config(config: StageMeshConfig) -> list[object]:
-    sources: list[object] = []
+def task_sources_from_config(config: StageMeshConfig) -> list[LocalBacklogSource | ConfiguredGitHubTaskSource]:
+    sources: list[LocalBacklogSource | ConfiguredGitHubTaskSource] = []
     for source in config.task_sources:
         if source.kind == "github":
             if not config.github.owner or not config.github.repo:
@@ -276,6 +276,20 @@ class ConfiguredGitHubTaskSource:
                 )
             )
         return discovered
+
+
+def discover_for_admission(store: Store, source: LocalBacklogSource | ConfiguredGitHubTaskSource) -> list[DiscoveredTask]:
+    if not isinstance(source, ConfiguredGitHubTaskSource):
+        return source.discover()
+    try:
+        tasks = source.discover()
+    except (OSError, TaskSourceValidationError) as exc:
+        reason = f"GitHub task source {source.name} unavailable ({type(exc).__name__})"
+        store.mark_source_unavailable("github", reason)
+        return []
+    if source.last_status != "OK":
+        store.mark_source_unavailable("github", source.last_error or "GitHub task source unavailable")
+    return tasks
 
 
 def _github_issue_to_task(issue: dict[str, object]) -> DiscoveredTask:
@@ -489,6 +503,8 @@ def sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_
 
 
 def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool) -> list[str]:
+    from .auto_plan import SOURCE_OBJECTIVE_LIMIT, AutoPlanError, explicit_github_file_scope
+
     ids: list[str] = []
     publications: list[tuple[str, str, dict[str, object], str]] = []
     dependency_tasks: list[tuple[str, set[str], tuple[tuple[str, str], ...]]] = []
@@ -556,9 +572,18 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
             cached["labels"] = list(task.labels)
         if task.created_at:
             cached["created_at"] = task.created_at
+        source_inputs = [task.title, task.body, task.dependencies] if is_github else [task.title.strip(), task.body.strip()]
+        cached["source_revision"] = hashlib.sha256(json.dumps(source_inputs, ensure_ascii=False).encode("utf-8")).hexdigest()
         if task.body:
             # Lets auto-planning build a contract from the issue text.
-            cached["objective"] = task.body[:6000]
+            cached["objective"] = task.body[:SOURCE_OBJECTIVE_LIMIT]
+        if is_github:
+            cached["planning_source"] = task.body[:48_000]
+            cached["planning_source_complete"] = len(task.body) <= 48_000
+            try:
+                cached["github_file_scope"] = explicit_github_file_scope(task.body)
+            except AutoPlanError as exc:
+                cached["github_file_scope_error"] = exc.message
         if task.dependencies:
             cached["dependencies"] = list(task.dependencies)
         if task.satisfied_dependencies:

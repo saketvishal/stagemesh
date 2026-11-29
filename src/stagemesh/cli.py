@@ -199,9 +199,11 @@ from .spec_planning import (
 from .spec_refs import SpecAdapterError
 from .stage_dispatch import stage_dispatch_refusal
 from .task_sources import (
+    ConfiguredGitHubTaskSource,
     GitHubOutboundSync,
     LocalBacklogSource,
     TaskSourceValidationError,
+    discover_for_admission,
     reconcile_project_spec_dependencies,
     sync_source,
     task_sources_from_config,
@@ -519,12 +521,17 @@ def _configure_governance_profile(
     authority_id: str | None,
     approver_id: str | None,
     available_providers: tuple[str, ...],
+    plan_approval: str | None = None,
 ) -> bool:
     """Atomically opt a project into a fail-closed governance profile.
 
     Provider roles may be selected deterministically from already-authorized,
     currently installed adapters. Accountable authority is never inferred.
     """
+    if plan_approval is not None and profile is None:
+        profile = load_config(project).governance_profile
+        if profile is None:
+            raise ConfigValidationError("--plan-approval requires a governed-sdd project")
     supplied = any((planner_provider, challenger_provider, authority_id, approver_id))
     if profile is None:
         if supplied:
@@ -616,6 +623,8 @@ def _configure_governance_profile(
             },
         }
     )
+    if plan_approval is not None:
+        gate["plan_approval"] = plan_approval
     data["planning_gate"] = gate
     rendered = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     if rendered == original:
@@ -915,6 +924,7 @@ def command_init(args: argparse.Namespace) -> int:
         authority_id=args.approval_authority_id,
         approver_id=args.approver_id,
         available_providers=available_providers,
+        plan_approval=getattr(args, "plan_approval", None),
     )
     authorization_after = tuple(load_config(project).authorized_providers or ())
     store = Store(db_path(project))
@@ -1250,10 +1260,15 @@ def _sync_all_sources(
     backlog = project / ".stagemesh" / "backlog.json"
     sync_source(store, _filter_targeted_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
                 preserve_existing_dependencies=preserve_existing_dependencies)
+    approved_spec_mode = config is not None and config.plan_approval == "approved-spec"
+    if approved_spec_mode:
+        store.project_spec_source_ids = set()
     for source in task_sources_from_config(config):
-        discovered = reconcile_project_spec_dependencies(source.discover(), project, integration_ref)
-        sync_source(store, _filter_targeted_tasks(discovered, targeted_task_id),
+        discovered = reconcile_project_spec_dependencies(discover_for_admission(store, source), project, integration_ref)
+        sync_source(store, discovered if approved_spec_mode else _filter_targeted_tasks(discovered, targeted_task_id),
                     preserve_existing_dependencies=preserve_existing_dependencies)
+        if approved_spec_mode and isinstance(source, ConfiguredGitHubTaskSource):
+            store.project_spec_source_ids.update(task.source_id for task in discovered if task.source == "github")
 
 
 # Live provider acceptance in provider selection. Default queue runs only skip providers whose recorded live check failed; refusing
@@ -1428,6 +1443,9 @@ def _build_coordinator(
         integration_ref = getattr(args, "integration_ref", None) or config.integration_ref or _current_branch_ref(project)
         if integration_ref is None:
             print("no integration_ref configured and the project has no current branch", file=sys.stderr)
+            raise _SetupError(2)
+        if config.plan_approval == "approved-spec" and not integration_ref.startswith("refs/heads/wave/"):
+            print("approved-spec stages implementation for a PR; use stagemesh run-window", file=sys.stderr)
             raise _SetupError(2)
         integrator = (
             SerializedIntegrator(
@@ -1666,6 +1684,10 @@ def _repair_command(args: argparse.Namespace, action) -> int:  # type: ignore[no
     store = Store(db_path(project))
     store.migrate()
     try:
+        if getattr(args, "validate", False):
+            config = load_config(project)
+            if config.plan_approval == "approved-spec":
+                _sync_all_sources(store, project, config, args.task, preserve_existing_dependencies=True)
         report = action(store, project)
     except RecoveryRefusal as exc:
         print(json.dumps(exc.to_dict(), indent=2, sort_keys=True) if args.json else f"refused ({exc.code}): {exc}", file=None if args.json else sys.stderr)
@@ -1680,13 +1702,20 @@ def _repair_command(args: argparse.Namespace, action) -> int:  # type: ignore[no
 def command_rebind_contract(args: argparse.Namespace) -> int:
     def run(store, project):  # type: ignore[no-untyped-def]
         report = rebind_contract(store, project, args.task, validate=args.validate, reason=args.reason, force=args.force,
-                                 review_invariants=tuple(args.review_invariant), command_invariants=tuple(args.command_invariant), plan=args.plan)
+                                 review_invariants=tuple(args.review_invariant), command_invariants=tuple(args.command_invariant),
+                                 plan=args.plan, from_manifest=args.from_manifest,
+                                 allow_workflow_modification=args.allow_workflow_modification,
+                                 add_required_tests=Path(args.add_required_tests) if args.add_required_tests else None)
         if report.get("plan"):
             if not args.json:
                 print(f"task {args.task}: rebind plan only; no task, contract file, evidence or binding changed")
                 for item in report["classification"]:
                     print(f"  invariant {item['index']} -> {item['kind']}: {item['original']}")
                 print(f"  {len(report['invalidated_evidence'])} passed evidence row(s) would stop counting; --force required: {report['requires_force']}")
+            return report
+        if args.add_required_tests and not report["digest_changed"]:
+            if not args.json:
+                print(f"task {args.task}: all supplied required checks are already bound")
             return report
         if not args.json:
             old, new = (report["old_digest"] or "none")[:12], report["new_digest"][:12]
@@ -1869,6 +1898,8 @@ def command_approve_planning(args: argparse.Namespace) -> int:
             config = load_config(project)  # the operator's project root only; never a candidate worktree or --config
         except ConfigValidationError as exc:
             raise RecoveryRefusal("invalid_config", f"config is invalid, approval authority unknown: {exc}") from exc
+        if config.plan_approval == "approved-spec":
+            raise RecoveryRefusal("spec_approval_policy", "this project authorizes plans through a verified project spec and independent challenge")
         try:
             report = record_planning_approval(
                 store,
@@ -2000,11 +2031,45 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
     )
 
     facts = GitFacts(project)
+    starting_plan_approval = load_config(project).plan_approval
 
     def advance(task_id: str) -> dict[str, object]:
         return advance_task_baseline(
             store, project, task_id, advance_ref, reason=f"survivor wave: baseline moved to {advance_ref}", yes=True
         )
+
+    def verify_publication(records):
+        from .approved_project_spec import PROJECT_SPEC_VERIFIED_EVENT
+        from .run_window import _remote_baseline
+        from .spec_planning import BOUNDARY_PROMOTION, check_accountable_approval
+
+        config = load_config(project)
+        if config.plan_approval != starting_plan_approval:
+            raise RuntimeError("planning approval mode changed while the window was active; rerun the window to check current authorization")
+        spec_baselines = ()
+        if config.plan_approval == "approved-spec":
+            _sync_all_sources(store, project, config, None, preserve_existing_dependencies=True, integration_ref=base_ref)
+            try:
+                live_base = _remote_baseline(project, base_ref, plan=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError("could not verify the live PR base; rerun the window before publishing") from exc
+            if live_base is None:
+                raise RuntimeError("could not verify the live PR base; rerun the window before publishing")
+            spec_baselines = tuple(dict.fromkeys(filter(None, (live_base, facts.resolve(advance_ref)))))
+        for record in records:
+            if config.plan_approval != "approved-spec" and not any(
+                store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, record.task_id)
+            ):
+                continue
+            if not record.integrated_candidate:
+                raise RuntimeError(f"task {record.task_id} has no exact candidate to publish")
+            approval = check_accountable_approval(
+                store, project, record.task_id, BOUNDARY_PROMOTION, candidate_sha=record.integrated_candidate,
+                current_spec_baselines=spec_baselines,
+            )
+            if approval is None or not approval.allowed:
+                detail = approval.detail if approval is not None else "approval evidence is unavailable"
+                raise RuntimeError(f"task {record.task_id} cannot publish under the current planning approval policy: {detail}")
 
     return WaveHooks(
         run_task=subprocess_task_runner(
@@ -2013,6 +2078,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
         ),
         advance_baseline=advance,
         open_pr=None if no_pr or local else git_gh_pr_opener(project, base=base_ref.removeprefix("refs/heads/")),
+        verify_publication=verify_publication,
         target_sha=lambda: facts.resolve(advance_ref),
         is_ancestor=facts.is_ancestor,
         repo_state=git_repo_state(store, project, base_ref),
@@ -2045,7 +2111,7 @@ def command_run_window(args: argparse.Namespace) -> int:
         resolve_merge_defaults,
         run_window,
     )
-    from .survivor_wave import INTEGRATION_LOCAL, STAGING_REF, parse_task_ids, prepare_staging_ref
+    from .survivor_wave import INTEGRATION_LOCAL, STAGING_REF, TaskRecord, parse_task_ids, prepare_staging_ref
 
     try:
         duration = parse_duration(args.duration)
@@ -2068,8 +2134,8 @@ def command_run_window(args: argparse.Namespace) -> int:
     missing_source = _missing_github_task_source_check(config, project)
     if missing_source is not None:
         payload = {"preflight": [missing_source], "would_run": [], "left_alone": {}, "ok": False}
-        early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-        if not args.plan or args.report:
+        if not args.plan:
+            early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now(tz=UTC).astimezone():%Y%m%d-%H%M%S}.json"
             early_report.parent.mkdir(parents=True, exist_ok=True)
             early_report.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         if args.json:
@@ -2084,11 +2150,14 @@ def command_run_window(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     local = args.integration == INTEGRATION_LOCAL
+    if local and config.plan_approval == "approved-spec":
+        print("approved-spec requires PR delivery from a staging branch", file=sys.stderr)
+        return 2
     base_ref = resolve_integration_ref(project, config.integration_ref) or "HEAD"
     if not local and not base_ref.startswith("refs/heads/"):
         print(f"PR mode needs the integration branch to be a local branch (refs/heads/...), got {base_ref}; use --integration local or set integration_ref", file=sys.stderr)
         return 2
-    report_path = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
+    report_path = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now(tz=UTC).astimezone():%Y%m%d-%H%M%S}.json"
     options = WindowOptions(
         duration_seconds=duration,
         **merge_defaults,
@@ -2159,10 +2228,26 @@ def command_run_window(args: argparse.Namespace) -> int:
         if options.auto_merge_ff:
             from .fast_forward import make_merger
 
+            def verify_promotion(task_id: str, sha: str) -> None:
+                if config.plan_approval == "approved-spec":
+                    if hooks.verify_publication is None:
+                        raise RuntimeError("approved-spec source verification is unavailable")
+                    hooks.verify_publication([TaskRecord(task_id, integrated_candidate=sha)])
+                current = load_config(project)
+                if current.plan_approval != config.plan_approval:
+                    raise RuntimeError("planning approval mode changed; rerun the window to verify merge authorization")
+                if config.plan_approval == "approved-spec" and (
+                    current.merging != config.merging
+                    or (current.github.owner, current.github.repo) != (config.github.owner, config.github.repo)
+                ):
+                    raise RuntimeError("project merge authorization, repository or required checks changed; rerun the window")
+
             try:
-                merger = (make_merger(store, project, base_ref, options.required_checks,
-                                      policy="stagemesh", check_app_id=options.check_app_id)
-                          if options.merge_policy == "stagemesh" else make_merger(store, project, base_ref, options.required_checks))
+                merger = make_merger(
+                    store, project, base_ref, options.required_checks,
+                    policy=options.merge_policy, check_app_id=options.check_app_id, verify_promotion=verify_promotion,
+                    approved_repository=(config.github.owner, config.github.repo) if config.plan_approval == "approved-spec" else None,
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 merger_error = f"fast-forward adapter unavailable: {exc}"
         if args.plan:  # read-only: the same preflight (without recovering anything) and the same selection, nothing started
@@ -2197,11 +2282,15 @@ def command_run_window(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(payload, indent=2, sort_keys=True))
             else:
-                for c in checks:
-                    print(f"[{'ok' if c.ok else 'FAIL' if c.fatal else 'warn'}] {c.name}: {c.detail}")
+                for check in checks:
+                    if args.verbose or not check.ok:
+                        status = "ok" if check.ok else "FAIL" if check.fatal else "warn"
+                        print(f"[{status}] {check.name}: {check.detail}")
+                        if not args.verbose and check.fix:
+                            print(f"  fix: {check.fix}")
                 print("would run: " + (", ".join(picked) or "nothing (no eligible work)"))
                 if skipped:
-                    print(format_left_alone(skipped))
+                    print(format_left_alone(skipped, verbose=args.verbose))
             return 0 if payload["ok"] else 2
         if not args.no_progress:  # progress goes to stderr, so the report (and --json) on stdout is unchanged
             from .progress import ProgressReporter, with_progress
@@ -2244,7 +2333,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True, default=str))
     else:
-        print(format_window_report(report))
+        print(format_window_report(report, verbose=args.verbose))
     if report.report_error:
         print(f"report not written: {report.report_error}", file=sys.stderr)
     return report.exit_code
@@ -2966,7 +3055,11 @@ def command_survivor_wave(args: argparse.Namespace) -> int:
         return 2
     project = Path(args.project).resolve()
     local = args.integration == INTEGRATION_LOCAL
-    base_ref = resolve_integration_ref(project, load_config(project).integration_ref) or "HEAD"
+    config = load_config(project)
+    if local and config.plan_approval == "approved-spec":
+        print("approved-spec requires PR delivery from a staging branch", file=sys.stderr)
+        return 2
+    base_ref = resolve_integration_ref(project, config.integration_ref) or "HEAD"
     if not local and not base_ref.startswith("refs/heads/"):
         print(f"PR mode needs the integration branch to be a local branch (refs/heads/...), got {base_ref}; check out a branch, set integration_ref in .stagemesh/config.json, or use --integration local", file=sys.stderr)
         return 2
@@ -3641,6 +3734,7 @@ def command_run_ready(args: argparse.Namespace) -> int:
                 no_auto_retry=held_for_retry,
                 planning_runtime_config=config if getattr(args, "providers", None) else None,
                 planning_live_acceptance=getattr(args, "live_acceptance", None),
+                integration_ref=getattr(args, "integration_ref", None),
             )
             if blocked_tasks and summary.stop_reason == "REFUSED:no_eligible_task":
                 retryable = [item for item in blocked_tasks if can_auto_retry(store, str(item.task_id))]
@@ -3885,6 +3979,7 @@ def command_run_parallel(args: argparse.Namespace, *, queue: bool = False) -> in
         emit=emit,
         wait_for_providers=queue and not getattr(args, "no_wait_for_providers", False),
         sweep_worktrees=not queue or getattr(args, "sweep_worktrees", False),
+        integration_ref=getattr(args, "integration_ref", None),
         **(
             {"focus": getattr(args, "focus", None), "sprint": getattr(args, "sprint", None)}
             if queue
@@ -4221,6 +4316,10 @@ def command_adopt_candidate(args: argparse.Namespace) -> int:
     store = Store(db_path(project))
     store.migrate()
     try:
+        if args.validate:
+            config = load_config(project)
+            if config.plan_approval == "approved-spec":
+                _sync_all_sources(store, project, config, args.task, preserve_existing_dependencies=True)
         report = adopt_candidate(store, project, args.task, args.sha, args.producer, validate=args.validate)
     except (OperatorActionError, StoreValidationError) as exc:
         print(f"adopt-candidate rejected: {exc}", file=sys.stderr)
@@ -5381,6 +5480,13 @@ def command_config(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "source": config.source,
+                    "planning_gate": {
+                        "plan_approval": config.plan_approval,
+                        "require_approved_spec": config.require_approved_spec,
+                        "require_plan_challenge": config.require_plan_challenge,
+                        **({"scoped_test_rules": {rule.name: rule.pattern for rule in config.scoped_test_rules}}
+                           if config.scoped_test_rules else {}),
+                    },
                     "github": {
                         "owner": config.github.owner,
                         "repo": config.github.repo,
@@ -5415,6 +5521,7 @@ def command_config(args: argparse.Namespace) -> int:
         )
         return 0
     print(f"source: {config.source}")
+    print(f"planning_gate.plan_approval: {config.plan_approval}")
     print(f"github.owner: {config.github.owner or ''}")
     print(f"github.repo: {config.github.repo or ''}")
     print(f"github.configured: {config.github.configured}")
@@ -6466,6 +6573,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--planner-provider", help="Authorized provider responsible for governed planning")
     init.add_argument("--challenger-provider", help="Distinct authorized provider responsible for plan challenge")
     init.add_argument("--approval-authority-id", help="Stable accountable authority id recorded in planning approvals")
+    init.add_argument("--plan-approval", choices=("operator", "approved-spec"), help="Choose how governed plans obtain approval")
     init.add_argument("--approver-id", help="Stable identity permitted to approve governed plans")
     init.add_argument("--json", action="store_true")
     init.set_defaults(func=command_init)
@@ -6491,6 +6599,9 @@ def build_parser() -> argparse.ArgumentParser:
     rebind.add_argument("--validate", action="store_true", help="Validate the latest candidate against the new contract and advance if it passes")
     rebind.add_argument("--force", action="store_true", help="Accept that passed evidence bound to the old contract stops counting (it is kept as history)")
     rebind.add_argument("--reason", help="Why the contract changed (recorded in the audit event)")
+    rebind.add_argument("--from-manifest", metavar="COMMIT:PATH", help="Bind a reviewed JSON file manifest from an exact commit")
+    rebind.add_argument("--add-required-tests", metavar="FILE", help="Append approved checks from a JSON list before implementation, preserving the frozen scope")
+    rebind.add_argument("--allow-workflow-modification", action="store_true", help="Allow only the existing workflow modifications named in the reviewed manifest")
     rebind.add_argument("--review-invariant", type=int, action="append", default=[], metavar="INDEX", help="Explicitly classify an ambiguous legacy invariant as a review requirement (one-based frozen index; repeatable; --reason required)")
     rebind.add_argument("--command-invariant", type=int, action="append", default=[], metavar="INDEX", help="Explicitly classify a legacy invariant as an executable command (one-based frozen index; repeatable)")
     rebind.add_argument("--plan", action="store_true", help="Preview the rebind and evidence invalidation without changing task bindings or running validation")
@@ -6626,6 +6737,7 @@ def build_parser() -> argparse.ArgumentParser:
     window.add_argument("--allow-stale-runtime", action="store_true", help="Start even though the installed CLI is stale (development only; reported in the output)")
     window.add_argument("--plan", action="store_true", help="Read-only: run the preflight checks and show what would be picked, start nothing")
     window.add_argument("--report", metavar="PATH", help="Write the JSON report here (default: .stagemesh/reports/run-window/<timestamp>.json, created automatically)")
+    window.add_argument("--verbose", action="store_true", help="Show full terminal diagnostics, including all preflight and task exclusions")
     window.add_argument("--no-progress", action="store_true", help="Do not stream live progress lines to stderr")
     window.add_argument("--heartbeat", type=float, default=60.0, metavar="SECONDS", help="Seconds of silence before a running step prints a heartbeat line (default 60, 0 = off)")
     window.add_argument(

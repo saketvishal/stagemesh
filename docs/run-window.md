@@ -19,6 +19,13 @@ up worktrees, closes no issues (only a PR merge does), and writes a report to `.
 (the directory is created for you). Preflight and stop rules are unchanged. Flags override only themselves, so
 `stagemesh run-window --concurrency 3` changes only the concurrency.
 
+The terminal shows attempted tasks, warnings and failures, and the next action. The saved JSON report
+contains the full preflight results, provider health, and task exclusions. Use `--verbose` for complete
+terminal diagnostics, `--json` for structured stdout, or `--no-progress` to suppress live events.
+`--plan` previews the window without writing or replacing a report, even when `--report` is supplied.
+When GitHub task refresh is unavailable, cached GitHub tasks wait for a successful refresh. Other
+eligible sources can still supply work.
+
 ## Options
 
 | Option | Default | Description |
@@ -38,6 +45,7 @@ up worktrees, closes no issues (only a PR merge does), and writes a report to `.
 | `--follow-up` | Off | Explicitly authorize ONE scheduled follow-up per delivery the window leaves pending (publication deferred, or a published PR waiting for hosted checks). It may publish unless `--no-pr`, and merge only when automatic merging was requested in this same command; it ends itself when delivered, blocked or expired, and removes its schedule. See `docs/reliable-delivery.md`. |
 | `--follow-up-interval` | `10m` | How often a scheduled follow-up wakes. |
 | `--follow-up-ttl` | `24h` | How long a follow-up may keep trying before it ends with one actionable blocker. |
+| `--verbose` | Off | Show the full human-readable diagnostics, including successful preflight checks and all task exclusions. |
 | `--report` | Auto-generated | Path to write the JSON report (defaults to `.stagemesh/reports/run-window/<timestamp>.json`, created automatically). |
 
 ## Live Progress
@@ -186,6 +194,15 @@ Git ancestry order rather than task ID, completion time or PR number. Unrelated 
 duplicate candidate heads fail closed before any batch member is merged.
 PR publication also follows this ancestor-first order. A failed or expired
 publication defers its descendants rather than exposing an incomplete stack.
+
+Projects using `planning_gate.plan_approval: approved-spec` can opt in by setting
+`merging.mode` to `hosted` and listing `merging.required_checks` in their
+project-root `.stagemesh/config.json`. A normal `stagemesh run-window` then lands
+each eligible PR after independent review and green checks on the exact candidate.
+StageMesh rechecks the current governing issues, spec approval and merge policy
+before landing. Use `--plan` to check compatibility and `--pr-only` for a
+publication-only window. This combination uses `--ci-mode immediate`. GitHub
+rules that require a native PR merge or merge queue still require PR-only delivery.
 
 Multiple pending same-repository wave PRs can resume before new work when every
 canonical task is DONE with durable candidate, validation, review and staging

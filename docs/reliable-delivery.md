@@ -163,6 +163,73 @@ are omitted, and the whole policy remains disabled by default.
 
 ## Accountable planning approval
 
+A governed GitHub project can set `planning_gate.plan_approval` to `approved-spec`. StageMesh checks the
+current implementation and governing issues, the exact specification commit in the task baseline, and
+the merge by the configured `github:<owner-login>` approver. The planner and independent challenger
+must both produce successful receipts for those inputs. StageMesh rechecks the binding before review,
+integration, and PR publication. Projects that opt into [hosted fast-forward merging](run-window.md#opt-in-fast-forward-merge-and-continue)
+also get a fresh source and approval check at landing. Use `operator` for per-plan approval receipts. This is the default.
+
+The original pin establishes the task's exact specification paths. When those paths change on the
+baseline, StageMesh checks each intervening first-parent change against the exact same-repository PR
+merge by the configured approver. Each revision PR must explicitly list the implementation issue or
+governing specification issue, for example `- #42 Revise the task's requirements`. Unrelated documents in a
+bulk merge stay outside the planning input. A verified revision invalidates planning and challenge
+receipts for the previous specification. Tasks without implementation candidates can replan within
+their existing file scope. Existing candidates are preserved for review when their governing inputs
+change. Publication also compares the approved documents with the live PR base and current staging ref.
+
+Put task-specific checks in the reviewed Markdown specification when approving the requirements.
+For example, this binds a focused Node test to implementation issue 42:
+
+````markdown
+```stagemesh-required-tests
+{"implementation_issue":42,"required_tests":[{"name":"focused contract tests","command":["node","--test","test/contract.test.mjs"]}]}
+```
+````
+
+StageMesh reads these commands from the verified Git revision and binds them at normal pickup.
+They use explicit argument arrays, with optional `cwd` and `timeout_seconds`. Preview checks the
+binding without writing it. A literal source file scope and an approved check can supply the
+initial contract when there is no detected root test command. StageMesh retains existing checks
+and exact file scope, then challenges the plan against the resulting contract. A conflict, a
+withdrawn check, or existing implementation work that uses different inputs holds the task.
+An unresolved owner decision remains held while its governing inputs are identical.
+For a project-wide convention, declare named rules once under `planning_gate.scoped_test_rules`
+in the protected project-root configuration. For example:
+
+```json
+{
+  "native-node-tests": {
+    "match": "scripts/quality/*.test.mjs",
+    "command": ["node", "--test", "{test_file}"]
+  }
+}
+```
+
+In approved-spec mode, StageMesh expands the last argument to one exact relative file
+already in the task's literal scope. It applies the rule to future tasks with matching files,
+adds the check alongside existing gates, and includes it in the fresh independent planning
+challenge. The exact candidate must contain the test file and pass its command. A local
+rule cannot supply a separately required hosted CI check or authorize workflow edits.
+Patterns are case-sensitive, and wildcards stay within each path segment. An unresolved
+owner decision stays on hold across changes to test rules alone.
+
+In approved-spec mode, StageMesh can also recover a validation-only hold when the
+verified requirements and exact file scope already prove a native Node test route.
+This includes an explicitly named candidate test with an authorized hosted workflow,
+or a scoped TypeScript test supported by the existing workspace build and the checked-in
+Node 24 workflow. It keeps the aggregate check, executes the additive command on the
+exact candidate, checks that the authorized workflow includes the separately required
+step when applicable, and independently challenges the revised plan. A local result
+cannot supply hosted evidence. Work already in progress and genuine owner decisions
+retain their existing gates.
+
+If a saved challenge predates recorded delivery of the verified correction and asks which of the
+original and corrected commits governs, StageMesh can independently recheck that question at pickup.
+Other saved owner decisions remain active. The old challenge is retained in history, and the recheck
+does not replace an accepted challenge, an approval, or any implementation work.
+
 A project that sets `planning_gate.approval_authority` in its protected project-root `.stagemesh/config.json`
 (`{"version":1,"authority_id":"...","approver_id":"..."}`, strict, lowercase identity grammar, no extra keys) makes approval an
 explicit operator action: `stagemesh approve-planning --task <id>`. It requires the approved-spec gate, and also the accepted

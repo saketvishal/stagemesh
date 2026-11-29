@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .audit import record_audit
-from .auto_plan import outside_label_selector
+from .auto_plan import AutoPlanError, _github_scope, has_implementation_work, outside_label_selector
 from .autonomy.destructive_git import execute_preserved_cleanup
 from .baseline import BaselineAnalysis, analyze_baseline, resolve_integration_ref
 from .capabilities import (
@@ -22,12 +25,15 @@ from .capabilities import (
     capability_policy_snapshot,
     task_capability_summary,
 )
+from .concurrency import IntegrationLockTimeout
 from .config import AdverseReviewPolicy, ConfigValidationError, load_config
 from .contract_binding import contract_for_candidate
 from .contracts import (
     CONTRACT_VERSION,
+    ChangeContract,
     ContractError,
     _invariant_gate,
+    append_required_tests,
     bound_contract_from_record,
     canonical_contract_json,
     changed_files,
@@ -53,6 +59,7 @@ from .planning_execution import planning_execution_receipts
 from .redaction import redact_mapping
 from .remediation import finding_identity, latest_candidate_findings
 from .review import adverse_gate, adverse_outcome
+from .scope_manifest import manifest_contract, validate_manifest_binding
 from .spec_planning import (
     NEXT_APPROVE_SPEC,
     NEXT_CHALLENGE_SPEC,
@@ -62,12 +69,14 @@ from .spec_planning import (
     NEXT_RESOLVE_DECISIONS,
     NEXT_REVISE_SPEC,
     NEXT_WRITE_SPEC,
+    PROVIDER_PROCESS_ENV,
     evaluate_planning_gate,
     load_planning_artifacts,
     load_planning_challenge,
     planning_artifact_paths,
     planning_challenge_path,
 )
+from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
 from .timing import format_task_summary, task_timing
 from .validation import Validator
 from .validation_services import (
@@ -176,7 +185,7 @@ def resume_task(
     return {"unblocked": unblocked, "stage": store.get_task(task_id)["stage"]}
 
 
-def _revalidate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
+def _revalidate(store: Store, project: Path, task_id: str, *, integration_ref: str | None = None) -> dict[str, Any]:
     candidate = store.latest_candidate(task_id)
     if candidate is None:
         return {"ran": False, "reason": "task has no candidate"}
@@ -184,7 +193,7 @@ def _revalidate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
     stage = store.get_task(task_id)["stage"]
     if stage != Stage.VALIDATE:
         return {"ran": False, "reason": f"task is at {stage}, not VALIDATE", "candidate_sha": sha}
-    status = Validator().validate(store, task_id, sha, project)
+    status = Validator(integration_ref=integration_ref).validate(store, task_id, sha, project)
     result: dict[str, Any] = {"ran": True, "candidate_sha": sha, "status": str(status), "advanced": False}
     if status is EvidenceStatus.PASSED:
         bound = contract_for_candidate(store, task_id, sha, project)
@@ -201,9 +210,92 @@ def _revalidate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
 # --- rebind-contract -------------------------------------------------------------------------------------------------------------
 
 
+def _contract_from_manifest(
+    store: Store, project: Path, task: Any, contract: ChangeContract, reference: str, allow_workflow: bool,
+) -> tuple[ChangeContract, str]:
+    task_id = str(task["id"])
+    baseline = store.task_baseline(task_id)
+    if not baseline or task["stage"] not in (Stage.PLAN, Stage.IMPLEMENT) or task["status"] != TaskStatus.OPEN or store.latest_candidate(task_id):
+        raise RecoveryRefusal("manifest_rebind_started_task", "a manifest rebind requires an open task with a frozen baseline and no candidate")
+    try:
+        config = load_config(project)
+        target = resolve_integration_ref(project, config.integration_ref) or "HEAD"
+        baseline = _baseline_for_manifest(project, task_id, baseline, reference.partition(":")[0], target)
+        authority = config.approval_authority
+        resolved = manifest_contract(
+            project, baseline, reference, contract, scope_owner=authority.approver_id if authority else _operator(),
+            allow_workflow_modification=allow_workflow,
+        )
+        declared = _github_scope(store, task) if task["source"] == "github" else None
+        if task["source"] == "github" and set(declared or ()) != set(resolved.allowed_files):
+            raise ContractError("the manifest must match the GitHub issue's explicit file list; refresh source or resolve the difference")
+        return resolved, baseline
+    except (AutoPlanError, OSError, ValueError) as exc:
+        raise RecoveryRefusal("manifest_rebind_refused", str(exc)) from exc
+
+
+def _baseline_for_manifest(project: Path, task_id: str, current: str, revision: str, integration_ref: str) -> str:
+    from .workspaces import task_workspace
+
+    git = GitWorkspace(project)
+    if (
+        re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision) and revision != current
+        and git.run("merge-base", "--is-ancestor", current, revision, check=False).returncode == 0
+    ):
+        if git.run("merge-base", "--is-ancestor", revision, integration_ref, check=False).returncode:
+            raise ContractError("the newer manifest pin must be reachable from the project integration ref")
+        if task_workspace(project, task_id).exists():
+            raise ContractError("the task has a workspace on its old baseline; preserve it before moving to a newer manifest pin")
+        return revision
+    return current
+
+
 def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool = False, reason: str | None = None,
                     force: bool = False, review_invariants: tuple[int, ...] = (), command_invariants: tuple[int, ...] = (),
-                    plan: bool = False) -> dict[str, Any]:
+                    plan: bool = False, from_manifest: str | None = None,
+                    allow_workflow_modification: bool = False, add_required_tests: Path | None = None) -> dict[str, Any]:
+    if from_manifest is not None and (os.environ.get(PROVIDER_PROCESS_ENV) or not re.fullmatch(r"[\w-]+", task_id)):
+        raise RecoveryRefusal("manifest_operator_required", "manifest rebind requires an operator and a plain task ID")
+    if add_required_tests is not None and (os.environ.get(PROVIDER_PROCESS_ENV) or not re.fullmatch(r"[\w-]+", task_id)):
+        raise RecoveryRefusal("test_rebind_operator_required", "adding required checks requires an operator and a plain task ID")
+    explicit = from_manifest is not None or add_required_tests is not None
+    database = connected_dispatch_database(store.conn) if explicit and not plan else None
+    lock = stage_dispatch_lock(database, task_id).hold("contract rebind") if database is not None else nullcontext()
+    try:
+        with lock:
+            return _rebind_contract(store, project, task_id, validate=validate, reason=reason, force=force,
+                                    review_invariants=review_invariants, command_invariants=command_invariants,
+                                    plan=plan, from_manifest=from_manifest,
+                                    allow_workflow_modification=allow_workflow_modification, add_required_tests=add_required_tests)
+    except IntegrationLockTimeout as exc:
+        operation = "manifest rebind" if from_manifest is not None else "contract rebind"
+        raise RecoveryRefusal("active_dispatch", f"the task has an active dispatch; retry the {operation} once it is idle") from exc
+
+
+def _append_test_contract(store: Store, project: Path, task_id: str, contract: ChangeContract, source: Path) -> ChangeContract:
+    """Add explicit checks to the frozen contract while retaining the exact task scope."""
+    baseline = store.task_baseline(task_id)
+    if baseline is None:
+        raise RecoveryRefusal("missing_baseline", "the task has no frozen baseline for its validation amendment")
+    if has_implementation_work(store, project, task_id):
+        raise RecoveryRefusal("test_binding_implementation_exists", "review existing implementation work and evidence before changing required tests")
+    validate_manifest_binding(project, baseline, contract)
+    path = source if source.is_absolute() else project / source
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CANONICAL_CONTRACT_CHARS + 1)
+    if len(raw) > MAX_CANONICAL_CONTRACT_CHARS:
+        raise ContractError("required test data exceeds the contract size limit")
+    document = json.loads(raw)
+    if not isinstance(document, list) or not document:
+        raise ContractError("required test data must be a nonempty JSON list of check definitions")
+    extra = parse_contract({"objective": "Append required tests", "required_tests": document}).required_tests
+    return append_required_tests(contract, extra)
+
+
+def _rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool, reason: str | None,
+                     force: bool, review_invariants: tuple[int, ...], command_invariants: tuple[int, ...],
+                     plan: bool, from_manifest: str | None, allow_workflow_modification: bool,
+                     add_required_tests: Path | None) -> dict[str, Any]:
     """Re-read .stagemesh/contracts/<id>.json, canonicalize it and replace the task's frozen contract with it.
 
     The stored version is always this build's CONTRACT_VERSION: it is not read from the old row, so a hand-edited row
@@ -213,19 +305,32 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
     old = store.task_contract(task_id)
     path = task_contract_path(project, task_id)
     classifying = bool(review_invariants or command_invariants)
+    append_tests = add_required_tests is not None
+    if append_tests and (from_manifest is not None or classifying or validate or force):
+        raise RecoveryRefusal("conflicting_rebind_options", "add required tests in a separate rebind before implementation")
+    if append_tests and (old is None or not (reason or "").strip()):
+        raise RecoveryRefusal("test_binding_required", "adding required tests requires a frozen contract and the approval rationale in --reason")
+    if allow_workflow_modification and from_manifest is None:
+        raise RecoveryRefusal("manifest_required", "--allow-workflow-modification requires --from-manifest")
+    if from_manifest is not None and (classifying or force or validate):
+        raise RecoveryRefusal("conflicting_rebind_options", "a manifest rebind must be performed before candidate validation or invariant classification")
     if classifying and not (reason or "").strip():
         raise RecoveryRefusal("reason_required", "classifying legacy invariants requires --reason")
-    if path is None and not (classifying and old is not None):
+    if path is None and not ((classifying or from_manifest is not None or append_tests) and old is not None):
         raise RecoveryRefusal("missing_contract_file", f"no contract file at .stagemesh/contracts/{task_id}.json to rebind")
     try:
         # Classification starts from the verified frozen payload, never a possibly
         # edited file. Only selected prefixes may change; all requirements survive.
-        if classifying and old is not None:
+        if (classifying or from_manifest is not None or append_tests) and old is not None:
             original_canonical = str(old["canonical_json"])
             contract = bound_contract_from_record(dict(old)).contract
         else:
             original_canonical = path.read_text(encoding="utf-8")
             contract = parse_contract(json.loads(original_canonical))
+        if add_required_tests is not None:
+            contract = _append_test_contract(store, project, task_id, contract, add_required_tests)
+    except RecoveryRefusal:
+        raise
     except (OSError, ValueError) as exc:
         raise RecoveryRefusal("invalid_contract", f"contract file is invalid: {exc}") from exc
     if not contract.explicit:
@@ -234,6 +339,14 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
         previous_contract = parse_contract(json.loads(str(old["canonical_json"]))) if old is not None else None
     except (ContractError, ValueError):
         previous_contract = None  # legacy repair still proceeds; an unreadable old policy cannot authorize a widening
+    manifest_baseline = None
+    if from_manifest is not None:
+        contract, manifest_baseline = _contract_from_manifest(store, project, task, contract, from_manifest, allow_workflow_modification)
+        reason = reason or f"operator bound the reviewed manifest {from_manifest}"
+    elif not append_tests and (contract.scope_manifest_ref or contract.scope_file_operations or (
+        previous_contract and previous_contract.scope_manifest_ref
+    )) and contract != previous_contract:
+        raise RecoveryRefusal("manifest_rebind_required", "use --from-manifest to introduce or revise a manifest binding")
     scope_revised = bool(
         previous_contract is not None
         and previous_contract.scope_mode is not None
@@ -279,13 +392,23 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
     if len(canonical) > MAX_CANONICAL_CONTRACT_CHARS:
         raise RecoveryRefusal("invalid_contract", f"contract is {len(canonical)} characters canonicalized; the limit is {MAX_CANONICAL_CONTRACT_CHARS}")
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    try:
-        capability_policy = capability_policy_snapshot(project, contract.capability_refs)
-    except CapabilityRegistryError as exc:
-        raise RecoveryRefusal("capability_policy_unavailable", str(exc)) from exc
+    if append_tests:
+        frozen_capabilities = store.task_capability_policy(task_id)
+        capability_digest = str(frozen_capabilities["digest"]) if frozen_capabilities is not None else None
+        capability_json = None  # Passing neither value to the store preserves the existing policy row.
+    else:
+        try:
+            capability_policy = capability_policy_snapshot(project, contract.capability_refs)
+        except CapabilityRegistryError as exc:
+            raise RecoveryRefusal("capability_policy_unavailable", str(exc)) from exc
+        capability_digest = str(capability_policy["digest"])
+        capability_json = str(capability_policy["canonical_json"])
 
     old_digest = str(old["digest"]) if old is not None else None
     old_version = int(old["version"]) if old is not None else None
+    if append_tests and digest == old_digest and not plan:
+        return {"task_id": task_id, "old_digest": old_digest, "new_digest": digest, "digest_changed": False,
+                "stage": task["stage"], "status": task["status"], "validation": None}
     candidate = store.latest_candidate(task_id)
     candidate_sha = str(candidate["sha"]) if candidate is not None else None
     # Candidate history: evidence that passed under a different digest stops satisfying the task once the digest changes.
@@ -294,10 +417,11 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
     at_risk = [row for d in sorted(stale_digests) for row in store.passed_evidence_for_digest(task_id, d)]
     if plan:
         return {"plan": True, "task_id": task_id, "old_digest": old_digest, "new_digest": digest,
-                "capability_policy_digest": capability_policy["digest"],
+                "capability_policy_digest": capability_digest,
                 "classification": classification, "invalidated_evidence": [str(r["id"]) for r in at_risk],
                 "requires_force": bool(at_risk), "new_canonical_json": canonical,
-                "stage": task["stage"], "status": task["status"]}
+                "stage": task["stage"], "status": task["status"],
+                **({"manifest": from_manifest, "manifest_baseline": manifest_baseline} if from_manifest is not None else {})}
     if at_risk and not force:
         kinds = sorted({str(r["kind"]) for r in at_risk})
         raise RecoveryRefusal(
@@ -316,30 +440,6 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
             "invariant_classification": classification, "candidate_sha": candidate_sha,
             "reason": reason.strip(), "operator": _operator(), "forced": bool(force),
         })
-    store.rebind_task_contract(
-        task_id,
-        CONTRACT_VERSION,
-        digest,
-        canonical,
-        candidate_sha if binding is not None else None,
-        capability_digest=str(capability_policy["digest"]),
-        capability_json=str(capability_policy["canonical_json"]),
-    )
-    changes = _resume_at_validate(store, task_id, task)
-    # Even an unchanged rebind must repair a stage that has no current validation.
-    if (
-        candidate_sha is not None
-        and store.get_task(task_id)["stage"] in (Stage.REVIEW, Stage.INTEGRATE)
-        and not store.has_bound_evidence(task_id, candidate_sha, EvidenceKind.VALIDATION, digest, EvidenceStatus.PASSED)
-    ):
-        store.advance_task(task_id, Stage.VALIDATE)
-        record_audit(store, "task.advance", {
-            "task_id": task_id,
-            "stage": Stage.VALIDATE,
-            "candidate_sha": candidate_sha,
-            "reason": "operator rebind: current candidate and contract require passed validation",
-        })
-        changes["stage_reset"] = True
     payload: dict[str, Any] = {
         "task_id": task_id,
         "old_digest": old_digest,
@@ -348,7 +448,7 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
         "new_version": CONTRACT_VERSION,
         "old_canonical_json": str(old["canonical_json"]) if old is not None else original_canonical,
         "new_canonical_json": canonical,
-        "capability_policy_digest": capability_policy["digest"],
+        "capability_policy_digest": capability_digest,
         "invariant_classification": classification,
         "candidate_sha": candidate_sha,
         "binding_updated": binding is not None,
@@ -357,10 +457,23 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
         "reason": (reason or "").strip() or f"operator rebound the contract from {path.name}",
         "operator": _operator(),
         "operator_action": "REBIND_CONTRACT",
-        **changes,
+        **({"manifest": from_manifest, "previous_baseline": store.task_baseline(task_id), "manifest_baseline": manifest_baseline}
+           if from_manifest is not None else {}),
     }
-    record_audit(store, REBIND_EVENT, payload)
-    if scope_revised and previous_contract is not None:
+    if from_manifest is not None:
+        payload.update(unblocked=False, stage_reset=False)
+    if append_tests:
+        payload.update(operator_action="ADD_REQUIRED_TESTS", unblocked=False, stage_reset=False)
+    store.rebind_task_contract(
+        task_id, CONTRACT_VERSION, digest, canonical, candidate_sha if binding is not None else None,
+        capability_digest=capability_digest if capability_json is not None else None, capability_json=capability_json,
+        audit_event=(REBIND_EVENT, redact_mapping(payload)) if from_manifest is not None or append_tests else None,
+        new_baseline=manifest_baseline,
+    )
+    if from_manifest is None and not append_tests:
+        payload.update(_resume_after_contract_rebind(store, task_id, task, candidate_sha, digest))
+        record_audit(store, REBIND_EVENT, payload)
+    if scope_revised and previous_contract is not None and from_manifest is None:
         record_audit(
             store,
             "task.scope_policy_revised",
@@ -383,6 +496,22 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
     current = store.get_task(task_id)
     report["stage"], report["status"] = current["stage"], current["status"]
     return report
+
+
+def _resume_after_contract_rebind(store: Store, task_id: str, task: Any, candidate_sha: str | None, digest: str) -> dict[str, Any]:
+    changes = _resume_at_validate(store, task_id, task)
+    if (
+        candidate_sha is not None
+        and store.get_task(task_id)["stage"] in (Stage.REVIEW, Stage.INTEGRATE)
+        and not store.has_bound_evidence(task_id, candidate_sha, EvidenceKind.VALIDATION, digest, EvidenceStatus.PASSED)
+    ):
+        store.advance_task(task_id, Stage.VALIDATE)
+        record_audit(store, "task.advance", {
+            "task_id": task_id, "stage": Stage.VALIDATE, "candidate_sha": candidate_sha,
+            "reason": "operator rebind: current candidate and contract require passed validation",
+        })
+        changes["stage_reset"] = True
+    return changes
 
 
 # --- rebaseline-task -------------------------------------------------------------------------------------------------------------
@@ -469,6 +598,28 @@ def advance_baseline(
     yes: bool = False,
     allow_integrating: bool = False,
 ) -> dict[str, Any]:
+    """Advance the baseline while excluding dispatch and reviewed scope changes for the same task."""
+    database = connected_dispatch_database(store.conn)
+    lock = stage_dispatch_lock(database, task_id).hold("baseline advance") if database is not None else nullcontext()
+    try:
+        with lock:
+            return _advance_baseline_owned(
+                store, project, task_id, target_ref, reason=reason, yes=yes, allow_integrating=allow_integrating,
+            )
+    except IntegrationLockTimeout as exc:
+        raise RecoveryRefusal("active_dispatch", "the task has an active dispatch; retry the baseline advance once it is idle") from exc
+
+
+def _advance_baseline_owned(
+    store: Store,
+    project: Path,
+    task_id: str,
+    target_ref: str | None = None,
+    *,
+    reason: str | None = None,
+    yes: bool = False,
+    allow_integrating: bool = False,
+) -> dict[str, Any]:
     """Move a task's baseline forward to `target_ref` (default: the integration ref) so the next run starts fresh from current code.
 
     Everything is validated before anything changes. Old candidates, evidence and findings are kept as history: they stay bound to the
@@ -505,6 +656,11 @@ def advance_baseline(
         raise RecoveryRefusal("already_at_target", f"task {task_id}: baseline is already {new_base[:12]}")
     if not facts.exists(old_base) or not facts.is_ancestor(old_base, new_base):
         raise RecoveryRefusal("baseline_not_ancestor", f"task {task_id}: baseline {old_base[:12]} is not an ancestor of {ref} ({new_base[:12]}); refusing to move it sideways or backwards")
+    if (record := store.task_contract(task_id)) is not None:
+        try:
+            validate_manifest_binding(project, new_base, bound_contract_from_record(dict(record)).contract)
+        except ContractError as exc:
+            raise RecoveryRefusal("manifest_scope_stale", f"{exc}; rebind the reviewed scope before advancing") from exc
 
     worktree = task_workspace(project, task_id)
     has_worktree = (worktree / ".git").exists()
@@ -754,6 +910,7 @@ def auto_revalidate_blocked_validation_gates(
     task_id: str | None = None,
     limit: int = 1,
     required_label: str | None = None,
+    integration_ref: str | None = None,
 ) -> list[dict[str, Any]]:
     """Re-run a validation candidate once after an environment/gate setup failure.
 
@@ -822,7 +979,7 @@ def auto_revalidate_blocked_validation_gates(
                     "reason": "missing gate executable is an environment failure, not a code defect",
                 },
             )
-        report = _revalidate(store, project, current_id)
+        report = _revalidate(store, project, current_id, integration_ref=integration_ref)
         closed_findings: list[str] = []
         cleared_remediations = 0
         if report.get("status") == str(EvidenceStatus.PASSED):
@@ -1219,6 +1376,8 @@ def _planning_summary(store: Store, project: Path, task_id: str) -> dict[str, An
         "reason": "" if required else "the approved-spec gate is disabled",
         "approved_scope": [],
     }
+    if config.plan_approval == "approved-spec":
+        summary["plan_approval"] = config.plan_approval
     if not required:
         return summary
     contract = store.task_contract(task_id)
@@ -1234,7 +1393,19 @@ def _planning_summary(store: Store, project: Path, task_id: str) -> dict[str, An
         baseline_sha=baseline,
         require_challenge=challenge_required,
         challenge_payload=challenge_payload,
+        require_operator_approval=config.plan_approval != "approved-spec",
     )
+    if decision.allowed and config.plan_approval == "approved-spec":
+        from .spec_planning import BOUNDARY_PICKUP, check_accountable_approval
+
+        trusted = check_accountable_approval(store, project, task_id, BOUNDARY_PICKUP, record_refusal=False)
+        if trusted is None or not trusted.allowed:
+            summary.update(
+                status="blocked",
+                reason=trusted.detail if trusted is not None else "project specification approval is unavailable",
+                next_action=trusted.next_action if trusted is not None else "verify_approved_spec",
+            )
+            return summary
     statuses = {
         NEXT_WRITE_SPEC: "missing" if spec_payload is None else "invalid",
         NEXT_RESOLVE_DECISIONS: "needs-decision",

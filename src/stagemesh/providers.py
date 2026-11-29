@@ -5,6 +5,7 @@ import filecmp
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -380,6 +381,7 @@ class RuntimeCommandAdapter:
                 task_id, task, run_path, contract=bound.contract, remediation=remediation,
                 planning_project=project,
                 planning_baseline_sha=baseline_sha,
+                planning_store=store,
                 research_findings=research_text,
                 provider_name=self.name,
                 capability_audit=capability_audit,
@@ -1710,13 +1712,23 @@ def _prepare_review_checkout(project: Path, review_path: Path, candidate_sha: st
         detail = _bounded_process_output(init)
         return _review_infrastructure_failure("review workspace setup failed" + (f": {detail}" if detail else ""))
 
-    # A sandboxed reviewer cannot read an alternate object directory outside
-    # its workspace. Import candidate history locally so diff/log remain usable.
-    imported = subprocess.run(
-        ["git", "-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags",
-         "--no-recurse-submodules", "--no-auto-maintenance", project.resolve().as_uri(), candidate_sha],
-        cwd=review_path, text=True, capture_output=True, check=False,
-    )
+    # Copy candidate history without an external alternate or a file transport
+    # that spawns Git's shell on Windows.
+    if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", candidate_sha) is None:
+        return _review_infrastructure_failure("review object import requires a full candidate SHA")
+    with tempfile.TemporaryFile(dir=review_path / ".git") as pack:
+        exported = subprocess.run(
+            ["git", "--no-replace-objects", "pack-objects", "--stdout", "--revs"],
+            cwd=project, input=(candidate_sha + "\n").encode("ascii"), stdout=pack, stderr=subprocess.PIPE, check=False,
+        )
+        if exported.returncode != 0:
+            detail = " ".join(exported.stderr.decode(errors="replace").split())[:MAX_EXECUTION_RESULT_CHARS]
+            return _review_infrastructure_failure("review object export failed" + (f": {detail}" if detail else ""))
+        pack.seek(0)
+        imported = subprocess.run(
+            ["git", "index-pack", "--stdin"], cwd=review_path, stdin=pack,
+            text=True, capture_output=True, check=False,
+        )
     if imported.returncode != 0:
         detail = _bounded_process_output(imported)
         return _review_infrastructure_failure("review object import failed" + (f": {detail}" if detail else ""))
@@ -1972,6 +1984,7 @@ def _build_task_prompt(
     provider_name: str | None = None,
     capability_audit: list[dict[str, object]] | None = None,
     effective_agent_policy: EffectiveAgentPolicy | None = None,
+    planning_store: Store | None = None,
 ) -> str:
     """Build the prompt string sent via stdin to a provider CLI.
 
@@ -2015,6 +2028,7 @@ def _build_task_prompt(
             task_id,
             effective_contract,
             planning_baseline_sha,
+            store=planning_store,
         )
     skill_text = skill_prompt(
         title,
@@ -2183,6 +2197,8 @@ def _approved_planning_prompt(
     task_id: str,
     contract: object,
     baseline_sha: str,
+    *,
+    store: Store | None = None,
 ) -> str:
     """Deliver only exact-identity accepted planning data to implementation."""
     from .config import ConfigValidationError, load_config
@@ -2204,6 +2220,8 @@ def _approved_planning_prompt(
         digest,
         baseline_sha,
         require_challenge=config.require_plan_challenge,
+        store=store,
+        plan_approval=config.plan_approval,
     )
     if context is None:
         return ""

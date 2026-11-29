@@ -15,6 +15,7 @@ from .audit import record_audit
 from .auto_plan import cached_state, task_labels
 from .domain import Stage
 from .task_sources import (
+    ConfiguredGitHubTaskSource,
     LocalBacklogSource,
     reconcile_project_spec_dependencies,
     sync_source,
@@ -258,7 +259,10 @@ def attach(store, project: Path, config, scope, *, integration_ref: str | None =
 
     def sync():
         store.selection_fresh = False
+        if config.plan_approval == "approved-spec":
+            store.project_spec_source_ids = set()
         discovered = []
+        github_ids = set()
         try:
             sources = [LocalBacklogSource(project / ".stagemesh/backlog.json"), *task_sources_from_config(config)]
             for source in sources:
@@ -268,10 +272,14 @@ def attach(store, project: Path, config, scope, *, integration_ref: str | None =
                 if hasattr(source, "source") and scope.label:
                     store.selection_catalog = label_catalog(source.source)
                 discovered.extend(tasks)
+                if isinstance(source, ConfiguredGitHubTaskSource):
+                    github_ids.update(task.source_id for task in tasks if task.source == "github")
             # Publish only after every configured source was read successfully.
             discovered = reconcile_project_spec_dependencies(discovered, project, integration_ref)
             sync_source(store, discovered, preserve_existing_dependencies=True)
             store.selection_seen = {(task.source, task.source_id) for task in discovered}
+            if config.plan_approval == "approved-spec":
+                store.project_spec_source_ids = github_ids
             store.selection_discovered = discovered
             store.selection_fresh = True
         except Exception as exc:

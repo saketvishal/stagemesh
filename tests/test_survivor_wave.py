@@ -120,6 +120,27 @@ def test_finished_batch_defers_publication_after_deadline(tmp_path: Path) -> Non
     assert report.tasks[0].validation == report.tasks[0].review == "PASSED"
 
 
+def test_batch_checks_every_task_before_publishing_the_combined_candidate(tmp_path: Path) -> None:
+    store, project = make_store(tmp_path, ["1", "2"])
+    rig = Rig(project)
+    hooks = rig.hooks()
+    hooks.is_ancestor = lambda before, after: before == OLD or before.startswith("1") and after.startswith("2")
+    inspected = []
+
+    def verify(records):
+        inspected.extend(record.task_id for record in records)
+        raise RuntimeError("task 1 approved inputs changed")
+
+    hooks.verify_publication = verify
+    try:
+        report = run_wave(store, ["1", "2"], hooks, batch_ci=True)
+        assert inspected == ["1", "2"]
+        assert rig.prs == []
+        assert "approved inputs changed" in report.stop_reason
+    finally:
+        store.close()
+
+
 def test_publication_commands_are_bounded_and_stop_at_deadline(tmp_path: Path, monkeypatch) -> None:
     import subprocess
 

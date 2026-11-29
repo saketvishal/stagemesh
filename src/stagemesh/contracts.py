@@ -94,8 +94,11 @@ class ChangeContract:
     scope_exceptions: tuple[str, ...] = ()
     scope_write_enabled: bool = True
     forbid_new_imports: bool = False
+    scope_file_operations: tuple[tuple[str, str], ...] = ()
+    scope_manifest_ref: str | None = None
     agent_policy_exceptions: tuple[str, ...] = ()
     agent_policy_owner: str | None = None
+    source_revision: str | None = None
 
     @property
     def gates(self) -> tuple[GateCommand, ...]:
@@ -277,6 +280,12 @@ def contract_admission_problem(contract: ChangeContract) -> str | None:
             return "allowed_symbols may only target files already present in allowed_files"
         if contract.approved_scope_expansions and not contract.scope_exceptions:
             return "approved_scope_expansions require a recorded scope_exceptions justification"
+    if (contract.scope_manifest_ref or contract.scope_file_operations) and (
+        not contract.scope_manifest_ref or contract.scope_mode != "STRICT"
+        or set(dict(contract.scope_file_operations)) != set(contract.allowed_files)
+        or contract.allowed_generated_files or contract.approved_scope_expansions
+    ):
+        return "a manifest binding requires a strict contract with exactly one operation per allowed file"
     if contract.agent_policy_exceptions:
         if contract.agent_policy_owner is None:
             return "agent policy exceptions require agent_policy_owner"
@@ -328,6 +337,8 @@ def bind_contract(
     candidate_sha: str | None = None,
 ) -> BoundChangeContract:
     contract = load_contract(project, task_id)
+    if contract.scope_manifest_ref or contract.scope_file_operations:
+        raise ContractError("use rebind-contract --from-manifest to create a manifest binding")
     canonical_json = canonical_contract_json(contract)
     digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
     return BoundChangeContract(contract, CONTRACT_VERSION, digest, canonical_json, baseline_sha, candidate_sha)
@@ -369,6 +380,11 @@ def parse_contract(payload: dict[str, Any]) -> ChangeContract:
     if not isinstance(payload, dict):
         raise ContractError("change contract must be a JSON object")
     objective = _required_text(payload.get("objective"), "objective")
+    operations = payload.get("scope_file_operations", {})
+    if not isinstance(operations, dict) or any(
+        not isinstance(path, str) or operation not in ("create", "modify", "delete") for path, operation in operations.items()
+    ):
+        raise ContractError("scope_file_operations must map paths to create, modify or delete")
     return ChangeContract(
         objective=objective,
         explicit=bool(payload.get("explicit", True)),
@@ -404,8 +420,11 @@ def parse_contract(payload: dict[str, Any]) -> ChangeContract:
         scope_exceptions=_texts(payload.get("scope_exceptions", ()), "scope_exceptions"),
         scope_write_enabled=_optional_bool(payload.get("scope_write_enabled"), "scope_write_enabled", default=True),
         forbid_new_imports=_optional_bool(payload.get("forbid_new_imports"), "forbid_new_imports", default=False),
+        scope_file_operations=tuple(sorted(operations.items())),
+        scope_manifest_ref=_optional_text(payload.get("scope_manifest_ref"), "scope_manifest_ref"),
         agent_policy_exceptions=_texts(payload.get("agent_policy_exceptions", ()), "agent_policy_exceptions"),
         agent_policy_owner=_optional_text(payload.get("agent_policy_owner"), "agent_policy_owner"),
+        source_revision=_optional_text(payload.get("source_revision"), "source_revision"),
     )
 
 
@@ -615,6 +634,7 @@ def _run_planned_gates(project: Path, candidate_sha: str, contract: ChangeContra
     from dataclasses import replace
 
     from .validation_reuse import gate_identity
+    from .validation_recovery import node_test_policy, node_test_target_digest
 
     planned = [*contract.gates, *invariant_gates(contract)]
     slots: list[GateResult | tuple[str, GateCommand] | None] = []
@@ -654,8 +674,20 @@ def _run_planned_gates(project: Path, candidate_sha: str, contract: ChangeContra
     executed: dict[tuple[Any, ...], GateResult] = {}
     if to_run:
         with candidate_workspace(project, candidate_sha) as gate_project:
+            native_targets = {
+                identity: node_test_target_digest(gate_project, gate) for identity, gate in to_run.items() if node_test_policy(gate)
+            }
             for identity, gate in to_run.items():
-                result = run_gate(gate_project, gate)
+                if identity in native_targets and (
+                    native_targets[identity] is None or native_targets[identity] != node_test_target_digest(gate_project, gate)
+                ):
+                    result = GateResult(
+                        gate.name, "FAILED", tuple(gate.command), None, "",
+                        "the verified native test file changed after candidate checkout; examine preceding build steps",
+                        "environment",
+                    )
+                else:
+                    result = run_gate(gate_project, gate)
                 executed[identity] = replace(result, input_fingerprint=fingerprints.get(identity))
     results: list[GateResult] = []
     shared: dict[tuple[Any, ...], GateResult] = {}
@@ -873,15 +905,21 @@ def _gate_temporary_directory() -> Iterator[str]:
 
 def run_gate(project: Path, gate: GateCommand) -> GateResult:
     from .gate_execution import bounded_output, classify_timeout, resolve_gate_executable
+    from .validation_recovery import node_test_evidence_problem, node_test_policy, node_test_reporter_argument
     from .validation_slot import validation_slot
 
     run_dir = project / gate.cwd if gate.cwd else project
     declared = tuple(gate.command)
     environment = _gate_environment(run_dir, gate)
+    native_policy = node_test_policy(gate)
+    if native_policy is not None:
+        environment = {k: v for k, v in (environment or os.environ).items() if k.casefold() != "node_options"}
     resolution = resolve_gate_executable(list(gate.command), run_dir, search_path=(environment or os.environ).get("PATH"))
     command = list(gate.command)
     if resolution is not None and resolution.executed:
         command[0] = resolution.executed
+    if native_policy is not None:
+        command.insert(2, node_test_reporter_argument())
     provenance = {
         "executed_command": tuple(command),
         "resolution": None if resolution is None else resolution.to_dict(),
@@ -942,13 +980,18 @@ def run_gate(project: Path, gate: GateCommand) -> GateResult:
             **provenance,
             policy_hash=policy_hash,
         )
+    stdout, stderr = _gate_output_text(result.stdout), _gate_output_text(result.stderr)
+    evidence_problem = (
+        node_test_evidence_problem(gate, stdout)
+        if result.returncode == 0 and native_policy is not None else None
+    )
     return GateResult(
         gate.name,
-        "PASSED" if result.returncode == 0 else "FAILED",
+        "PASSED" if result.returncode == 0 and evidence_problem is None else "FAILED",
         declared,
         result.returncode,
-        _gate_output_text(result.stdout),
-        _gate_output_text(result.stderr),
+        stdout,
+        "\n".join(part for part in (stderr, evidence_problem) if part),
         duration_seconds=round(time.monotonic() - started, 3),
         wait_seconds=waited, execution_seconds=ran,
         **provenance,
@@ -979,7 +1022,7 @@ def _gate_environment(run_dir: Path, gate: GateCommand) -> dict[str, str] | None
 
 def scope_policy_payload(contract: ChangeContract) -> dict[str, Any]:
     """Canonical provider-neutral write policy embedded in a bound task contract."""
-    return {
+    payload = {
         "mode": contract.scope_mode,
         "allowed_write_files": list(contract.allowed_files),
         "allowed_read_files": list(contract.allowed_read_files),
@@ -992,6 +1035,10 @@ def scope_policy_payload(contract: ChangeContract) -> dict[str, Any]:
         "write_enabled": contract.scope_write_enabled,
         "forbid_new_imports": contract.forbid_new_imports,
     }
+    if contract.scope_manifest_ref:
+        payload["manifest_ref"] = contract.scope_manifest_ref
+        payload["file_operations"] = dict(contract.scope_file_operations)
+    return payload
 
 
 def scope_policy_hash(contract: ChangeContract) -> str:
@@ -1011,6 +1058,8 @@ def _atomic_scope_findings(
     changed: tuple[str, ...],
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
+    if contract.scope_file_operations:
+        findings.extend(_file_operation_findings(project, baseline_sha, candidate_sha, contract))
     symbol_policy = dict(contract.allowed_symbols)
     for path in changed:
         symbols = symbol_policy.get(path.replace("\\", "/"))
@@ -1040,6 +1089,32 @@ def _atomic_scope_findings(
                     }
                 )
     return findings
+
+
+def _file_operation_findings(
+    project: Path, baseline: str | None, candidate: str, contract: ChangeContract,
+) -> list[dict[str, str]]:
+    if not baseline:
+        return [{"severity": "error", "code": "scope_operation_unverified", "message": "manifest validation needs a frozen baseline"}]
+    git = GitWorkspace(project)
+    try:
+        from .scope_manifest import validate_manifest_binding
+
+        validate_manifest_binding(project, baseline, contract)
+        diff = git.run("diff", "--name-status", "--no-renames", "-z", baseline, candidate, encoding="utf-8").stdout
+    except ContractError as exc:
+        return [{"severity": "error", "code": "manifest_scope_stale", "message": str(exc)}]
+    except (GitError, OSError, UnicodeDecodeError):
+        return [{"severity": "error", "code": "scope_operation_unverified", "message": "manifest operations could not be read from Git"}]
+    tokens = diff.split("\0")[:-1]
+    expected = dict(contract.scope_file_operations)
+    actions = {"A": "create", "M": "modify", "D": "delete"}
+    return [
+        {"severity": "error", "code": "scope_operation_not_approved", "path": path,
+         "message": f"{path} changed with Git status {status}; manifest permits {expected.get(path, 'no operation')}"}
+        for status, path in zip(tokens[::2], tokens[1::2], strict=True)
+        if expected.get(path, "") != actions.get(status, "unknown")
+    ]
 
 
 def _git_source(project: Path, sha: str | None, path: str) -> str | None:
@@ -1146,6 +1221,9 @@ def contract_prompt(contract: ChangeContract) -> str:
     ]
     if contract.forbidden_files:
         lines.append(f"- Forbidden files: {', '.join(contract.forbidden_files)}")
+    if contract.scope_manifest_ref:
+        lines.append(f"- Approved file operations from {contract.scope_manifest_ref}:")
+        lines.extend(f"  - {operation} {path}" for path, operation in contract.scope_file_operations)
     if contract.exclusions:
         lines.append(f"- Exclusions: {', '.join(contract.exclusions)}")
     if contract.protected_files:
@@ -1304,6 +1382,28 @@ def _optional_bool(value: Any, field: str, *, default: bool) -> bool:
     return value
 
 
+def append_required_tests(contract: ChangeContract, extra: tuple[GateCommand, ...]) -> ChangeContract:
+    """Add exact check definitions while retaining every check already required."""
+    from dataclasses import replace
+
+    if not extra:
+        return contract
+    by_name = {gate.name.casefold(): gate for gate in contract.gates}
+    appended = []
+    for gate in extra:
+        if not gate.command:
+            raise ContractError("each added required test must have a nonempty command")
+        name = gate.name.casefold()
+        prior = by_name.get(name)
+        if prior is not None:
+            if prior != gate:
+                raise ContractError(f"required test {gate.name!r} is already bound to a different check")
+            continue
+        by_name[name] = gate
+        appended.append(gate)
+    return replace(contract, required_tests=contract.required_tests + tuple(appended)) if appended else contract
+
+
 def _commands(value: Any, field: str) -> tuple[GateCommand, ...]:
     if value is None:
         return ()
@@ -1412,6 +1512,11 @@ def _contract_payload(contract: ChangeContract) -> dict[str, Any]:
     if contract.agent_policy_exceptions:
         payload["agent_policy_exceptions"] = list(contract.agent_policy_exceptions)
         payload["agent_policy_owner"] = contract.agent_policy_owner
+    if contract.scope_manifest_ref:
+        payload["scope_manifest_ref"] = contract.scope_manifest_ref
+        payload["scope_file_operations"] = dict(contract.scope_file_operations)
+    if contract.source_revision:
+        payload["source_revision"] = contract.source_revision
     return payload
 
 

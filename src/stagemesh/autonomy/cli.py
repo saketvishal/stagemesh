@@ -99,6 +99,8 @@ def _github_token() -> str | None:
 
 def command_deliver(args: argparse.Namespace) -> int:
     """Publish the task's validated, reviewed candidate as a branch and PR, observe hosted CI and report merge-readiness."""
+    from ..approved_project_spec import PROJECT_SPEC_VERIFIED_EVENT
+    from ..config import load_config
     from ..github import UrlLibGitHubTransport, detect_github_repository
     from .delivery import deliver, write_report
     from .github_adapter import GitHubHostedCI, GitHubPullRequests
@@ -106,6 +108,9 @@ def command_deliver(args: argparse.Namespace) -> int:
     from .wiring import load_settings
 
     project = Path(args.project).resolve()
+    if load_config(project).plan_approval == "approved-spec":
+        print("approved-spec delivery requires a fresh governing source check; use stagemesh run-window --pr-only")
+        return 2
     settings = load_settings(project / ".stagemesh")
     if not settings.enabled:
         print("the supervisor is not enabled for this project (set autonomy.enabled in .stagemesh/config.json)")
@@ -123,6 +128,10 @@ def command_deliver(args: argparse.Namespace) -> int:
     ci = GitHubHostedCI(repository.owner, repository.repo, transport)
     pulls = GitHubPullRequests(repository.owner, repository.repo, transport, ci)
     store = _store(project)
+    if any(store.task_audit_events(PROJECT_SPEC_VERIFIED_EVENT, args.task)):
+        store.close()
+        print("previous approved-spec work requires current approval verification; use stagemesh run-window --pr-only")
+        return 2
     task = store.get_task(args.task)
     if task is None:
         print(f"task does not exist: {args.task}")
