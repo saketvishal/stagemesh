@@ -2298,6 +2298,7 @@ def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
 @pytest.mark.parametrize("case", [
     "resolved", "mixed", "mixed-advanced", "persisted-advance", "interrupted", "already-reviewed", "compound",
     "verified-proof-held", "verified-proof-revise", "verified-proof-revise-mixed",
+    "verified-proof-rechecked", "verified-proof-rechecked-mixed",
 ])
 def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, case: str,
@@ -2316,6 +2317,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     if case == "compound":
         revision_question = f"Confirm which specification revision ({original[:7]} or {effective[:7]}) governs acceptance and choose the retention period."
     verified_proof = case.startswith("verified-proof-")
+    old_recheck = case.startswith("verified-proof-rechecked")
     prior_verdict = "revise" if case.startswith("verified-proof-revise") else "needs-human-decision"
     if verified_proof:
         revision_question = (
@@ -2324,21 +2326,35 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
             f"while the original {original[:8]}... pin is independently corroborated elsewhere in the repo."
         )
     owner_question = "Choose the retention period."
-    has_owner_decision = case in {"mixed", "mixed-advanced", "persisted-advance", "verified-proof-revise-mixed"}
+    if case == "verified-proof-rechecked-mixed":
+        owner_question = f"Choose the retention period for the change in PR #25 at {effective}."
+    has_owner_decision = case in {
+        "mixed", "mixed-advanced", "persisted-advance", "verified-proof-revise-mixed", "verified-proof-rechecked-mixed",
+    }
     questions = [revision_question] + ([owner_question] if has_owner_decision else [])
+    paraphrase = revision_question.replace("evidence currently corroborates", "evidence corroborates")
+    verification_request = f"Verify approved spec correction PR #25 at {effective} for issue #46 from {original}"
     prior_findings = (
         [{"kind": "unsupported-assumption", "summary": "Independently verify the exact Node runtime."}]
         if prior_verdict == "revise" else []
     )
     reviewer = tmp_path / "revision-reviewer.py"
     reviewer.write_text(
-        "import json, sys\n"
+        "import json, os, sys\n"
         "prompt = sys.stdin.read()\n"
         "verified = 'Recheck the saved revision question' in prompt\n"
         "if verified:\n"
         "    assert 'Verified correction: PR #25' in prompt\n"
         f"    assert {effective!r} in prompt and {original!r} in prompt\n"
         f"    assert all(finding['summary'] in prompt for finding in {prior_findings!r})\n"
+        f"    if {old_recheck!r} and os.getenv('STAGEMESH_TEST_PREVIOUS_RECHECK'):\n"
+        f"        payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{[paraphrase]!r}}}\n"
+        f"    elif {old_recheck!r}:\n"
+        f"        assert {verification_request!r} in prompt\n"
+        f"        payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{[verification_request]!r}}}\n"
+        "    else:\n"
+        "        payload = {'verdict':'accept','findings':[],'required_decisions':[]}\n"
+        f"elif {old_recheck!r} and 'Incorporate independent review findings' in prompt:\n"
         "    payload = {'verdict':'accept','findings':[],'required_decisions':[]}\n"
         "else:\n"
         f"    payload = {{'verdict':{prior_verdict!r},'findings':{prior_findings!r},'required_decisions':{questions!r}}}\n"
@@ -2349,7 +2365,8 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     config = json.loads(config_path.read_bytes())
     config["providers"]["planner"]["command"] = shlex.join([sys.executable, str(_script(tmp_path)), "planner"])
     config["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(reviewer)])
-    if prior_verdict == "revise":
+    use_window = prior_verdict == "revise" or old_recheck
+    if use_window:
         config["integration_ref"] = "refs/heads/main"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     verify = execution.approved_project_spec
@@ -2367,6 +2384,24 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     previous = load_planning_challenge(project, "4")
     assert previous["verdict"] == prior_verdict
     assert previous["required_decisions"] == questions
+    if old_recheck:
+        original_match = execution._verified_correction_answers
+        record = execution._record_receipt
+
+        def record_legacy_recheck(*args, **kwargs):
+            kwargs.pop("correction_recheck_protocol", None)
+            return record(*args, **kwargs)
+
+        with monkeypatch.context() as old:
+            old.setenv("STAGEMESH_TEST_PREVIOUS_RECHECK", "1")
+            old.setattr(execution, "_verified_correction_answers", lambda question, spec: (
+                question == revision_question and original_match(question, spec)
+            ))
+            old.setattr(execution, "_record_receipt", record_legacy_recheck)
+            _, prior = _run(project, "--task", "4", "--max-steps", "1")
+        assert prior["stop_reason"] == "REFUSED:planning_gate", prior
+        previous = load_planning_challenge(project, "4")
+        assert previous["required_decisions"] == ([owner_question] if has_owner_decision else []) + [paraphrase]
     staging = effective
     if case in {"mixed-advanced", "persisted-advance"}:
         git.run("switch", "--detach", STAGING_REF)
@@ -2382,6 +2417,9 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
         if verified_proof:
             assert planning_execution_receipts(store, "4")["challenger"]["spec_handoff_digest"]
+        if old_recheck:
+            before_upgrade = planning_execution_receipts(store, "4")["challenger"]
+            assert before_upgrade["rechecked_challenge_digest"] and not before_upgrade.get("correction_recheck_protocol")
         if case == "persisted-advance":
             store.advance_task_baseline("4", staging, {"task_id": "4", "new_baseline": staging})
         selected, skipped = planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")
@@ -2394,7 +2432,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
                 assert load_planning_challenge(project, "4") == previous
             return
         assert selected == ["4"], skipped
-        if prior_verdict == "revise":
+        if use_window:
             capsys.readouterr()
             cli_module.main(["--project", str(project), "run-window", "--plan", "--pr-only", "--no-progress", "--json"])
             preview = json.loads(capsys.readouterr().out)
@@ -2409,7 +2447,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
             assert "interrupted after recording the recheck" in result["message"], result
             assert load_planning_challenge(project, "4") == previous
 
-        if case == "mixed-advanced" or prior_verdict == "revise":
+        if case == "mixed-advanced" or use_window:
             advances: list[str] = []
 
             def run_child(task_id, max_steps):
@@ -2442,17 +2480,22 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         saved = load_planning_challenge(project, "4")
         assert saved["required_decisions"] == ([owner_question] if has_owner_decision else [])
         assert saved["verdict"] == ("needs-human-decision" if has_owner_decision else "accept")
-        latest = planning_execution_receipts(store, "4")["challenger"]
-        assert latest["rechecked_challenge_digest"] == freeze_planning_challenge(previous).digest
-        assert latest["spec_handoff_digest"]
-        assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 2
+        receipts = [json.loads(row["payload"]) for row in store.task_audit_events(CHALLENGER_RECEIPT, "4")]
+        previous_digest = freeze_planning_challenge(previous).digest
+        upgrade, = [receipt for receipt in receipts if receipt.get("rechecked_challenge_digest") == previous_digest]
+        assert upgrade["spec_handoff_digest"]
+        if old_recheck:
+            assert upgrade["correction_recheck_protocol"] == 1
+        count = (3 if has_owner_decision else 4) if old_recheck else 2
+        assert len(receipts) == count
         history = project / ".stagemesh" / "planning" / "history"
         assert previous in [json.loads(file.read_bytes()) for file in history.glob("*.previous.json")]
-        if case in {"mixed", "verified-proof-revise-mixed"}:
+        if case in {"mixed", "verified-proof-revise-mixed", "verified-proof-rechecked-mixed"}:
             _, result = _run(project, "--task", "4", "--max-steps", "1")
             assert result["stop_reason"] == "REFUSED:planning_gate", result
-            assert owner_question in result["message"] and revision_question not in result["message"]
-            assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 2
+            assert owner_question in result["message"]
+            assert revision_question not in result["message"] and paraphrase not in result["message"]
+            assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == count
 
 
 def test_governed_approved_spec_binds_same_pin_source_updates_and_rejects_scope_expansion(

@@ -119,10 +119,11 @@ _REVISION_QUESTION = re.compile(
 _CORRECTION_PROOF_QUESTION = re.compile(
     r"confirm via (?:the )?decision register \(or an equivalent recorded, reviewed governance entry\) "
     r"whether PR #(?P<pr>[1-9]\d*) at (?P<current>[a-f0-9]{40}) is a genuine, owner-approved correction to the "
-    r"#(?P<issue>[1-9]\d*) specification pin, since no local evidence currently corroborates it while the "
+    r"#(?P<issue>[1-9]\d*) specification pin, since no local evidence (?:currently )?corroborates it while the "
     r"original (?P<original>[a-f0-9]{7,40})(?:\.\.\.)? pin is independently corroborated elsewhere in the repo[?.]?",
     re.IGNORECASE,
 )
+_CORRECTION_RECHECK_PROTOCOL = 1
 _OUTPUT_LIMIT = 12_000
 _PLANNER_PATH_PROTOCOL = (
     "affected_paths entries must be project-relative paths using forward slashes. "
@@ -530,9 +531,14 @@ def _unreviewed_revision_questions(
     frozen: FrozenPlanningChallenge, receipt: dict[str, Any],
 ) -> tuple[str, ...]:
     """Recheck a saved provenance question when StageMesh can verify its exact inputs."""
-    if spec is None or not spec.handoff or not spec.original_commit or receipt.get("rechecked_challenge_digest"):
+    if spec is None or not spec.handoff or not spec.original_commit:
         return ()
     if frozen.challenge.verdict not in {"needs-human-decision", "revise"} or receipt.get("project_spec_digest") != spec.digest:
+        return ()
+    if receipt.get("rechecked_challenge_digest") and (
+        receipt.get("correction_recheck_protocol") is not None
+        or receipt.get("spec_handoff_digest") != hashlib.sha256(spec.handoff.encode("utf-8")).hexdigest()
+    ):
         return ()
     questions = tuple(
         question for question in frozen.challenge.required_decisions
@@ -561,9 +567,21 @@ def _cites_verified_revision_pair(question: str, original: str, current: str) ->
     return len(original_refs) == len(current_refs) == 1 and original_refs.isdisjoint(current_refs)
 
 
+def _spec_correction_request(spec: ApprovedProjectSpec | None) -> str | None:
+    if (
+        spec is None or not spec.handoff or not spec.original_commit or spec.commit == spec.original_commit
+        or spec.correction_pr is None or not spec.governing_issue
+    ):
+        return None
+    return f"Verify approved spec correction PR #{spec.correction_pr} at {spec.commit} for issue #{spec.governing_issue} from {spec.original_commit}"
+
+
 def _verified_correction_answers(question: str, spec: ApprovedProjectSpec) -> bool:
-    if not spec.handoff or not spec.original_commit or spec.commit == spec.original_commit or spec.correction_pr is None:
+    request = _spec_correction_request(spec)
+    if request is None or spec.original_commit is None:
         return False
+    if question == request:
+        return True
     match = _CORRECTION_PROOF_QUESTION.fullmatch(question)
     return bool(
         match and match["pr"] == str(spec.correction_pr) and match["issue"] == spec.governing_issue
@@ -831,6 +849,16 @@ def _ensure_executed_planning_owned(
         )
     protected_decisions: tuple[str, ...] = ()
     recovery_context = ""
+    correction_request = _spec_correction_request(project_spec)
+    correction_context = ""
+    if correction_request is not None:
+        correction_context = (
+            "Use the StageMesh-verified owner merge above as evidence of the exact approved specification pin. "
+            "That receipt establishes provenance even when the checkout lacks a duplicate record. If your only question is whether "
+            "those exact merge facts were verified, report the following exact item in required_decisions so StageMesh "
+            "can reconcile it from its receipts. Keep any explicit recordkeeping requirement, concrete conflict, "
+            "or owner choice as a separate finding or decision.\n" + json.dumps(correction_request) + "\n\n"
+        )
     if recheck is not None:
         protected_decisions = tuple(question for question in recheck.challenge.required_decisions if question not in revision_questions)
         recovery_context = (
@@ -843,7 +871,7 @@ def _ensure_executed_planning_owned(
         )
     frozen_challenge, execution = _run_planning_candidates(
         store, project, task_id, baseline_sha, providers, "challenger",
-        handoff + recovery_context + _challenger_prompt(
+        handoff + correction_context + recovery_context + _challenger_prompt(
             task_id, frozen_spec.canonical_json, contract_json,
             automatic_planning_revision_count(store, task_id, frozen_spec.digest),
         ) + spec_prompt,
@@ -880,6 +908,7 @@ def _ensure_executed_planning_owned(
         requirements_digest=requirements_digest,
         spec_handoff_digest=handoff_digest,
         rechecked_challenge_digest=recheck.digest if recheck is not None else None,
+        correction_recheck_protocol=_CORRECTION_RECHECK_PROTOCOL if recheck is not None and correction_request is not None else None,
     )
     if recheck is None:
         _write_new(challenge_path, frozen_challenge.canonical_json)
@@ -1558,6 +1587,7 @@ def _record_receipt(
     requirements_digest: str | None = None,
     spec_handoff_digest: str | None = None,
     rechecked_challenge_digest: str | None = None,
+    correction_recheck_protocol: int | None = None,
 ) -> None:
     store.add_audit_event(
         event_type,
@@ -1577,6 +1607,7 @@ def _record_receipt(
             "requirements_digest": requirements_digest,
             "spec_handoff_digest": spec_handoff_digest,
             "rechecked_challenge_digest": rechecked_challenge_digest,
+            "correction_recheck_protocol": correction_recheck_protocol,
         },
     )
 
@@ -1648,6 +1679,7 @@ def _latest_receipt(
                 "requirements_digest",
                 "spec_handoff_digest",
                 "rechecked_challenge_digest",
+                "correction_recheck_protocol",
             )
         }
     return None
