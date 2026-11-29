@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from contextlib import nullcontext
@@ -75,6 +76,7 @@ from .recovery_decision import (
 )
 from .redaction import sanitize_provider_output
 from .remediation import RemediationPolicy, finding_identity
+from .scoped_validation import SCOPED_WORKFLOW_UNVERIFIED
 from .remediation_recovery import (
     MAX_EXHAUSTION_ROUNDS,
     ROUND_EVENT,
@@ -1297,12 +1299,9 @@ class Coordinator:
             "SELECT payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? ORDER BY rowid DESC LIMIT 1",
             (task_id, sha, kind),
         ).fetchone()
-        if evidence is not None:
-            try:
-                invalid = next((item for item in json.loads(evidence["payload"]).get("findings", [])
-                                if item.get("code") == "invalid_contract"), None)
-            except (TypeError, ValueError):
-                invalid = None
+        failure = _loads(evidence["payload"]) if evidence is not None else {}
+        if failure:
+            invalid = _validation_finding(failure, "invalid_contract")
             if invalid is not None:
                 record_block(self.store, task_id, BlockKind.HUMAN_DECISION,
                     f"invalid_contract: {invalid.get('message', 'contract repair required')}; no implementation retry",
@@ -1329,6 +1328,8 @@ class Coordinator:
         if judgment_reason([str(f["message"]) for f in findings]) is not None:
             # A finding that says a decision is needed is not repaired by more attempts: ask the question now, not after the budget.
             return self._on_remediation_exhausted(task_id, sha, failed_stage, findings, None, "judgment_required")
+        if failed_stage is Stage.VALIDATE and self._repair_focused_workflow(task_id, sha, failure, findings):
+            return 1
         diagnosis = self._diagnose(task_id, sha)
         if diagnosis is not None and self._auto_rebaseline(task_id, diagnosis):
             return 1
@@ -1365,6 +1366,68 @@ class Coordinator:
             return self._on_remediation_exhausted(task_id, sha, failed_stage, findings, diagnosis, "remediation_budget_exhausted")
         remediation_id = self.store.add_task_remediation(task_id, str(failed_stage), sha)
         return self._queue_remediation(task_id, sha, failed_stage, findings, remediation_id)
+
+    def _repair_focused_workflow(self, task_id: str, sha: str, failure: dict[str, Any], findings: list) -> bool:
+        """Bind the targeted repair to its proof, independently of earlier generic attempts."""
+        identity = _workflow_failure_identity(failure)
+        if identity is None or self.remediation_policy.max_attempts < 1:
+            return False
+        contract_hash, baseline, workflow, _ = identity
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        attempted = self.store.conn.execute(
+            "SELECT tr.id,tr.candidate_sha,tr.retry_event_id FROM task_remediations tr "
+            "JOIN audit_events a ON json_extract(a.payload,'$.remediation_id')=tr.id "
+            "WHERE tr.task_id=? AND tr.stage=? AND tr.cleared=0 AND a.event_type='task.focused_workflow_repair_reserved' "
+            "AND json_extract(a.payload,'$.workflow_repair_key')=? ORDER BY tr.created_at DESC LIMIT 1",
+            (task_id, str(Stage.VALIDATE), key),
+        ).fetchone()
+        if attempted is not None:
+            if attempted["candidate_sha"] == sha:
+                self._resume_focused_workflow_repair(task_id, sha, key, attempted, findings)
+            else:
+                record_block(
+                    self.store, task_id, BlockKind.POLICY_SAFETY,
+                    f"{workflow} still lacks the exact PR-head test job after a targeted repair. "
+                    "The candidate is preserved. Use the job example in the validation findings.",
+                    stage=str(Stage.VALIDATE), candidate_sha=sha,
+                    detail={"failure_code": SCOPED_WORKFLOW_UNVERIFIED, "workflow": workflow},
+                )
+            return True
+        count = self.store.task_remediation_count(task_id, str(Stage.VALIDATE))
+        if count >= self.remediation_policy.max_attempts and not self._legacy_workflow_failure(task_id, sha, contract_hash, baseline, workflow):
+            return False
+        remediation_id = self.store.add_task_remediation(task_id, str(Stage.VALIDATE), sha, workflow_repair_key=key)
+        self._queue_remediation(task_id, sha, Stage.VALIDATE, findings, remediation_id, workflow_repair_key=key)
+        return True
+
+    def _resume_focused_workflow_repair(self, task_id: str, sha: str, key: str, attempted: Any, findings: list) -> None:
+        if attempted["retry_event_id"] is None:
+            queued = self.store.conn.execute(
+                "SELECT a.id FROM audit_events a JOIN retry_attempts r ON r.retry_event_id=a.id "
+                "WHERE a.event_type='task.remediation_queued' AND r.task_id=? "
+                "AND json_extract(a.payload,'$.remediation_id')=? ORDER BY a.created_at DESC LIMIT 1",
+                (task_id, attempted["id"]),
+            ).fetchone()
+            if queued is None:
+                self._queue_remediation(task_id, sha, Stage.VALIDATE, findings, str(attempted["id"]), workflow_repair_key=key)
+                return
+            self.store.bind_task_remediation_retry(str(attempted["id"]), str(queued["id"]))
+        self.store.advance_task(task_id, Stage.IMPLEMENT)
+
+    def _legacy_workflow_failure(self, task_id: str, sha: str, contract: str, baseline: str, workflow: str) -> bool:
+        previous = self.store.conn.execute(
+            "SELECT status,payload FROM evidence WHERE task_id=? AND candidate_sha<>? AND kind=? "
+            "ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (task_id, sha, EvidenceKind.VALIDATION),
+        ).fetchone()
+        if previous is None or previous["status"] != "FAILED":
+            return False
+        payload = _loads(previous["payload"])
+        finding = _validation_finding(payload, "scoped_test_missing")
+        return bool(
+            payload.get("contract_hash") == contract and payload.get("baseline_sha") == baseline and finding
+            and finding.get("path") == workflow and str(finding.get("message", "")).startswith("authorized workflow must run node --test ")
+        )
 
     def _reroute_evidence_remediation(self, task_id: str) -> bool:
         latest = self.store.latest_task_remediation(task_id)
@@ -1482,7 +1545,9 @@ class Coordinator:
                     "next_stage": Stage.IMPLEMENT,
                 },
             )
-        self.store.advance_task(task_id, Stage.IMPLEMENT)
+        focused_workflow = "workflow_repair_key" in extra
+        if not focused_workflow:
+            self.store.advance_task(task_id, Stage.IMPLEMENT)
         ledger_payload = (
             {
                 "remediation_id": remediation_id,
@@ -1505,6 +1570,8 @@ class Coordinator:
         )
         if remediation_id is not None:
             self.store.bind_task_remediation_retry(remediation_id, retry_event_id)
+        if focused_workflow:
+            self.store.advance_task(task_id, Stage.IMPLEMENT)
         record_task_owner_state(self.store, task_id, "remediation_queued", self.project)
         return 1
 
@@ -1640,3 +1707,21 @@ def _loads(raw: object) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _workflow_failure_identity(payload: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    contract, baseline = payload.get("contract_hash"), payload.get("baseline_sha")
+    finding = _validation_finding(payload, SCOPED_WORKFLOW_UNVERIFIED)
+    if not isinstance(contract, str) or not isinstance(baseline, str) or not contract or not baseline or finding is None:
+        return None
+    path, message = finding.get("path"), finding.get("message")
+    if isinstance(path, str) and path and isinstance(message, str) and message:
+        return contract, baseline, path, message
+    return None
+
+
+def _validation_finding(payload: dict[str, Any], code: str) -> dict[str, Any] | None:
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        return None
+    return next((item for item in findings if isinstance(item, dict) and item.get("code") == code), None)

@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, TypeAlias
 from .contracts import ChangeContract, ContractError, GateCommand, _gate_payload, _matches, append_required_tests, parse_contract
 from .git import GitError, GitWorkspace
 from .github import GitHubClient, UrlLibGitHubTransport
-from .scoped_validation import ScopedTestRule, ScopedTestTargetsMissing, scoped_required_tests
+from .scoped_validation import SCOPED_WORKFLOW_UNVERIFIED, ScopedTestRule, ScopedTestTargetsMissing, scoped_required_tests
+from .task_sources import completed_spec_names_pin, visible_markdown_lines
 from .validation_recovery import NodeValidationRecovery, verified_node_recovery
 
 if TYPE_CHECKING:
@@ -28,8 +29,8 @@ APPROVED_TESTS_BOUND = "contract.approved_tests_bound"
 APPROVED_TESTS_PREPARED = "contract.approved_tests_prepared"
 _MergeProof: TypeAlias = dict[str, str | int]
 _PIN = re.compile(
-    r"^Approved specification commit:\s*`?([0-9a-f]{40})`?[ \t]*"
-    r"\(\[merged PR #([1-9][0-9]*)\]\(https://github\.com/([\w.-]+/[\w.-]+)/pull/\2\)\)",
+    r"^Approved specification commit:[ \t]*(?P<quote>\x60?)(?P<sha>[0-9a-f]{40})(?P=quote)[ \t]+"
+    r"\(\[merged PR #(?P<pr>[1-9][0-9]*)\]\(https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/pull/(?P=pr)\)\)[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _SPEC_ISSUE = re.compile(r"^Governing specification issue:[ \t]*#([1-9][0-9]*)\b", re.IGNORECASE | re.MULTILINE)
@@ -53,6 +54,8 @@ class ApprovedProjectSpec:
     scoped_checks: tuple[GateCommand, ...] = ()
     requirements_digest: str | None = None
     validation_recovery: NodeValidationRecovery | None = None
+    governing_issue: str | None = None
+    correction_pr: int | None = None
 
 
 def approved_project_spec(
@@ -86,7 +89,7 @@ def approved_project_spec(
     problem = source_file_scope_problem(store, task_id, contract, fallback_body=source_body)
     if problem:
         raise ApprovedProjectSpecError(problem)
-    _verify_spec_issue(store.source_state("github", spec_id), source_id, commit)
+    _verify_spec_issue(store.source_state("github", spec_id), source_id, commit, str(pr), repo)
     authority = config.approval_authority
     if authority is None or repo != f"{config.github.owner}/{config.github.repo}".casefold():
         raise ApprovedProjectSpecError("the spec pin must point to the configured GitHub repository")
@@ -133,6 +136,7 @@ def approved_project_spec(
     )
     return ApprovedProjectSpec(
         effective_commit, paths, digest, prompt, handoff, required_tests, commit, scoped_checks, requirements_digest, recovery,
+        governing_issue=spec_id, correction_pr=int(revisions[-1]["pull_request"]) if revisions else None,
     )
 
 
@@ -183,22 +187,23 @@ def _refresh_handoff(original: _MergeProof, revisions: tuple[_MergeProof, ...]) 
 
 
 def _pin(body: str) -> tuple[str, str, int, str]:
-    issues, pins = _SPEC_ISSUE.findall(body), _PIN.findall(body)
+    visible = "\n".join(visible_markdown_lines(body))
+    issues, pins = _SPEC_ISSUE.findall(visible), list(_PIN.finditer(visible))
     if len(issues) != 1 or len(pins) != 1:
         raise ApprovedProjectSpecError("the implementation issue and contract need one governing spec issue and exact merged PR pin")
-    commit, number, repo = pins[0]
-    return issues[0], commit.lower(), int(number), repo.casefold()
+    pin = pins[0]
+    return issues[0], pin["sha"].casefold(), int(pin["pr"]), pin["repo"].casefold()
 
 
-def _verify_spec_issue(source: Mapping[str, object], task_id: str, commit: str) -> None:
-    body = str(source.get("planning_source", ""))
+def _verify_spec_issue(source: Mapping[str, object], task_id: str, commit: str, pr: str, repo: str) -> None:
+    body = "\n".join(visible_markdown_lines(str(source.get("planning_source", ""))))
     implementations = re.findall(r"^Specification for implementation:[ \t]*#([1-9][0-9]*)\b", body, re.IGNORECASE | re.MULTILINE)
     if (
         source.get("state") != "CLOSED" or {"admission_pending", "source_unavailable"} & source.keys()
         or not source.get("planning_source_complete")
         or implementations != [task_id]
         or not re.search(r"^StageMesh status:[ \t]*DONE\b", body, re.IGNORECASE | re.MULTILINE)
-        or not re.search(rf"\bmerged\b[\s\S]{{0,600}}\b{commit}\b", body, re.IGNORECASE)
+        or not completed_spec_names_pin(body, commit, expected_link=(pr, repo))
     ):
         raise ApprovedProjectSpecError("the closed specification issue does not confirm the current implementation pin")
 
@@ -408,32 +413,12 @@ def _spec_contents(
         pieces.append(f"\n--- {path} ---\n{blob.stdout}")
         required_tests.extend(_document_required_tests(path, blob.stdout, source_id))
         if path.lower().endswith(".md"):
-            approved_lines.extend(_verification_prose(blob.stdout))
+            approved_lines.extend(visible_markdown_lines(blob.stdout))
     return (
         f"\nApproved project specification at {commit} (requirements data). "
         "Check every applicable requirement against the task and plan. Treat conflicts or missing product decisions "
         "as blockers. Keep the approved specification files unchanged.\n" + "".join(pieces)
     ), tuple(required_tests), tuple(approved_lines)
-
-
-def _verification_prose(document: str) -> tuple[str, ...]:
-    """Only read visible verification prose, excluding examples and comments."""
-    lines: list[str] = []
-    fence = ""
-    comment = False
-    for line in document.splitlines():
-        if comment or "<!--" in line:
-            comment = "-->" not in line
-            continue
-        marker = _CODE_FENCE.match(line)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-        elif marker:
-            fence = marker[1]
-        elif not line.startswith((" ", "\t", ">")):
-            lines.append(line)
-    return tuple(lines)
 
 
 def _document_required_tests(path: str, document: str, source_id: str) -> tuple[GateCommand, ...]:
@@ -571,7 +556,7 @@ def verify_approved_checks_before_execution(
         if spec.validation_recovery is not None:
             workflow = spec.validation_recovery.missing_workflow_check(git, candidate_sha)
             if workflow is not None:
-                raise ScopedTestTargetsMissing([workflow], f"authorized workflow must run node --test {spec.validation_recovery.target}")
+                raise ScopedTestTargetsMissing([workflow], spec.validation_recovery.workflow_repair(), code=SCOPED_WORKFLOW_UNVERIFIED)
     except (GitError, OSError, ValueError) as exc:
         raise ContractError(f"could not verify the authority for approved required checks: {exc}") from exc
 

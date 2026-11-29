@@ -26,6 +26,9 @@ from .objective_roots import (
 from .persistence import Store
 from .retry import RetryRegistry
 
+_VISIBLE_CODE_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+_COMPLETED_SPEC_LINK = r"\(\[merged PR #(?P<pr>[1-9][0-9]*)\]\(https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/pull/(?P=pr)\)\)"
+
 
 class TaskSourceValidationError(ValueError):
     pass
@@ -423,7 +426,7 @@ def _governing_spec_dependency(task: DiscoveredTask) -> str | None:
         return None
     match = re.search(
         r"^\s*governing\s+specification\s+issue\s*:\s*#(\d+)\b",
-        task.body,
+        "\n".join(visible_markdown_lines(task.body)),
         flags=re.IGNORECASE | re.MULTILINE,
     )
     return match.group(1) if match is not None else None
@@ -435,9 +438,10 @@ def _completed_spec_evidence(
     commit_is_merged: Callable[[str], bool],
 ) -> tuple[str, str] | None:
     dependency_id = _governing_spec_dependency(task)
+    task_body = "\n".join(visible_markdown_lines(task.body))
     pin_match = re.search(
         r"^\s*approved\s+specification\s+commit\s*:\s*`?([0-9a-f]{40})\b`?",
-        task.body,
+        task_body,
         flags=re.IGNORECASE | re.MULTILINE,
     )
     if dependency_id is None or pin_match is None:
@@ -446,26 +450,61 @@ def _completed_spec_evidence(
     specification = github.get(dependency_id)
     if specification is None or _normalized_state(specification.state) != "CLOSED":
         return None
+    specification_body = "\n".join(visible_markdown_lines(specification.body))
     implementation_match = re.search(
         r"^\s*specification\s+for\s+implementation\s*:\s*#(\d+)\b",
-        specification.body,
+        specification_body,
         flags=re.IGNORECASE | re.MULTILINE,
     )
     done = re.search(
         r"^\s*stagemesh\s+status\s*:\s*DONE\b",
-        specification.body,
+        specification_body,
         flags=re.IGNORECASE | re.MULTILINE,
-    )
-    merged_pin = re.search(
-        rf"\bmerged\b[\s\S]{{0,600}}\b{re.escape(commit)}\b",
-        specification.body,
-        flags=re.IGNORECASE,
     )
     if implementation_match is None or implementation_match.group(1) != task.source_id:
         return None
-    if done is None or merged_pin is None or not commit_is_merged(commit):
+    remainder = task_body[pin_match.end():].split("\n", 1)[0].strip()
+    link = re.fullmatch(_COMPLETED_SPEC_LINK, remainder, re.IGNORECASE)
+    if remainder and link is None:
+        return None
+    expected_link = (link["pr"], link["repo"].casefold()) if link is not None else None
+    if done is None or not completed_spec_names_pin(specification_body, commit, expected_link=expected_link) or not commit_is_merged(commit):
         return None
     return dependency_id, commit
+
+
+def completed_spec_names_pin(body: str, commit: str, *, expected_link: tuple[str, str] | None = None) -> bool:
+    """Match a closed issue's current pin and, when known, the same PR and repository."""
+    commit = re.escape(commit)
+    explicit_pins = re.findall(r"^Approved specification commit:[ \t]*([^\r\n]*)", body, re.IGNORECASE | re.MULTILINE)
+    if explicit_pins:
+        if len(explicit_pins) != 1:
+            return False
+        pin = re.fullmatch(
+            rf"(?:{commit}|`{commit}`)[ \t]+{_COMPLETED_SPEC_LINK}[ \t]*",
+            explicit_pins[0], re.IGNORECASE,
+        )
+        return bool(pin and (expected_link is None or (pin["pr"], pin["repo"].casefold()) == expected_link))
+    return bool(re.search(rf"\bmerged\b[\s\S]{{0,600}}\b{commit}\b", body, re.IGNORECASE))
+
+
+def visible_markdown_lines(document: str) -> tuple[str, ...]:
+    """Read active top-level prose, excluding fenced examples and HTML comments."""
+    lines: list[str] = []
+    fence = ""
+    comment = False
+    for line in document.splitlines():
+        marker = _VISIBLE_CODE_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif comment or "<!--" in line:
+            comment = line.rfind("-->") <= line.rfind("<!--")
+        elif marker:
+            fence = marker[1]
+        elif not line.startswith((" ", "\t", ">")):
+            lines.append(line)
+    return tuple(lines)
 
 
 def _validate_source_name(value: str) -> str:

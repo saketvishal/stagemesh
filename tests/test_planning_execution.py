@@ -2169,12 +2169,26 @@ def test_governed_saved_validation_hold_recovers_with_verified_inputs(
         + "test('executed named focused check', () => assert.equal(value, 42));\n"
     )
     implementer = tmp_path / "validation-implementation.py"
+    workflow_write = ""
+    if case == "workflow":
+        wrapped = original_workflow + focused_workflow.replace(
+            f"      - run: node --test {target}\n",
+            f"      - run: npm ci\n      - run: |\n          node --test {target}\n",
+        )
+        workflow_write = (
+            "import sys\nprompt = sys.stdin.read()\n"
+            f"body = {wrapped!r}\n"
+            "if 'Findings recorded against candidate' in prompt:\n"
+            "    start = prompt.index('  stagemesh-focused-test:\\n')\n"
+            f"    command = '      - run: node --test {target}'\n"
+            "    body += prompt[start:prompt.index(command, start) + len(command)] + '\\n'\n"
+            f"Path({workflow!r}).write_text(body, encoding='utf-8')\n"
+        )
     implementer.write_text(
         "from pathlib import Path\n"
         f"target=Path({target!r}); target.parent.mkdir(parents=True, exist_ok=True)\n"
         f"target.write_text({test_text!r}, encoding='utf-8')\n"
-        + (f"Path({workflow!r}).write_text({(original_workflow + focused_workflow)!r}, encoding='utf-8')\n"
-           if case != "workspace" else ""),
+        + workflow_write,
         encoding="utf-8",
     )
     settings["providers"]["planner"]["command"] = shlex.join([sys.executable, str(planner)])
@@ -2231,6 +2245,12 @@ def test_governed_saved_validation_hold_recovers_with_verified_inputs(
         assert [gate["command"] for gate in saved["required_tests"]] == [["npm", "run", "check"], ["node", "--test", target]]
         row = store.conn.execute("SELECT payload FROM evidence WHERE task_id='4' AND kind='VALIDATION' AND status='PASSED'").fetchone()
         assert json.loads(row[0])["validation_reuse"]["ran"] == ["aggregate", f"recovery:node-test:{target}"]
+        if case == "workflow":
+            failed, = store.conn.execute("SELECT payload FROM evidence WHERE task_id='4' AND kind='VALIDATION' AND status='FAILED'")
+            finding, = json.loads(failed["payload"])["findings"]
+            assert finding["code"] == "scoped_workflow_unverified"
+            assert "  stagemesh-focused-test:\n" in finding["message"]
+            assert store.task_remediation_count("4", "VALIDATE") == 1
 
 
 def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
@@ -2277,6 +2297,7 @@ def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
 
 @pytest.mark.parametrize("case", [
     "resolved", "mixed", "mixed-advanced", "persisted-advance", "interrupted", "already-reviewed", "compound",
+    "verified-proof-held",
 ])
 def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
@@ -2294,6 +2315,12 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     )
     if case == "compound":
         revision_question = f"Confirm which specification revision ({original[:7]} or {effective[:7]}) governs acceptance and choose the retention period."
+    if case == "verified-proof-held":
+        revision_question = (
+            f"Confirm via the decision register (or an equivalent recorded, reviewed governance entry) whether PR #25 at {effective} "
+            f"is a genuine, owner-approved correction to the #46 specification pin, since no local evidence currently corroborates it "
+            f"while the original {original[:8]}... pin is independently corroborated elsewhere in the repo."
+        )
     owner_question = "Choose the retention period."
     has_owner_decision = case in {"mixed", "mixed-advanced", "persisted-advance"}
     questions = [revision_question] + ([owner_question] if has_owner_decision else [])
@@ -2322,7 +2349,9 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         return replace(verify(*args, **kwargs), handoff="")
 
     with monkeypatch.context() as old:
-        if case != "already-reviewed":
+        if case == "verified-proof-held":
+            old.setattr(execution, "_verified_correction_answers", lambda *_args: False)
+        elif case != "already-reviewed":
             old.setattr(execution, "approved_project_spec", legacy_handoff)
         _, prior = _run(project, "--task", "4", "--max-steps", "1")
     assert prior["stop_reason"] == "REFUSED:planning_gate", prior
@@ -2341,6 +2370,8 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     db = project / ".stagemesh" / "stagemesh.sqlite3"
     with contextlib.closing(Store(db)) as store:
         cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        if case == "verified-proof-held":
+            assert planning_execution_receipts(store, "4")["challenger"]["spec_handoff_digest"]
         if case == "persisted-advance":
             store.advance_task_baseline("4", staging, {"task_id": "4", "new_baseline": staging})
         selected, skipped = planned_selection(store, WindowOptions(), project, config=config, base_ref="refs/heads/main")

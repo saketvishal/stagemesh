@@ -16,11 +16,13 @@ _MAX_RULES = 32
 _MAX_CHECKS = 64
 _MAX_TIMEOUT_SECONDS = 86_400
 _CONTROL_DIRS = frozenset({".stagemesh", ".git", ".codex", ".agents"})
+SCOPED_WORKFLOW_UNVERIFIED = "scoped_workflow_unverified"
 
 
 class ScopedTestTargetsMissing(RuntimeError):
-    def __init__(self, paths: list[str], requirement: str = "scoped test must be a regular file"):
+    def __init__(self, paths: list[str], requirement: str = "scoped test must be a regular file", *, code: str = "scoped_test_missing"):
         self.paths = paths
+        self.code = code
         super().__init__(requirement)
 
 

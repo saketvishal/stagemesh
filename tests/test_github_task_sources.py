@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 from autonomy_support import commit, git, init_repo
@@ -181,6 +182,64 @@ def test_completed_approved_merged_pinned_spec_satisfies_only_its_bound_dependen
 
     assert tasks[0].dependencies == ("20",)
     assert tasks[0].satisfied_dependencies == (("137", _SPEC_PIN),)
+
+
+@pytest.mark.parametrize("explicit_pin", [_SPEC_PIN, "a" * 40])
+def test_closed_spec_accepts_the_explicit_pin_and_rejects_a_conflicting_pin(explicit_pin):
+    implementation, specification = _completed_spec_pair()
+    body = (
+        "Specification for implementation: #138\nStageMesh status: DONE — specification published.\n"
+        f"Approved specification commit: `{explicit_pin}` "
+        "([merged PR #263](https://github.com/example/repo/pull/263))\n"
+    )
+    if explicit_pin != _SPEC_PIN:
+        body += f"The previous spec merged at {_SPEC_PIN}.\n"
+    pair = [implementation, replace(specification, body=body)]
+    tasks = reconcile_completed_spec_dependencies(pair, commit_is_merged=lambda commit: commit == _SPEC_PIN)
+
+    assert tasks[0].satisfied_dependencies == ((("137", _SPEC_PIN),) if explicit_pin == _SPEC_PIN else ())
+    assert ("137" in tasks[0].dependencies) == (explicit_pin != _SPEC_PIN)
+
+
+@pytest.mark.parametrize("declaration", ["comment", "fence", "foreign-pr", "unapproved"])
+def test_completed_spec_requires_a_visible_matching_merged_pin(declaration):
+    implementation, specification = _completed_spec_pair()
+    stub = f"Approved specification commit: `{_SPEC_PIN}`"
+    pin = stub + " ([merged PR #263](https://github.com/example/repo/pull/263))"
+    implementation = replace(implementation, body=f"Governing specification issue: #137\n{pin}")
+    claims = {
+        "comment": f"<!--\n{pin}\n-->",
+        "fence": f"~~~md\n{pin}\n~~~",
+        "foreign-pr": pin.replace("example/repo", "foreign/repo"),
+        "unapproved": stub + " (awaiting approval)",
+    }
+    body = f"Specification for implementation: #138\nStageMesh status: DONE\n{claims[declaration]}"
+    tasks = reconcile_completed_spec_dependencies(
+        [implementation, replace(specification, body=body)], commit_is_merged=lambda _: True,
+    )
+    assert tasks[0].satisfied_dependencies == ()
+    assert "137" in tasks[0].dependencies
+
+
+@pytest.mark.parametrize("declaration", ["comment", "fence", "mismatched-pr"])
+def test_completed_spec_requires_a_visible_valid_implementation_pin(declaration):
+    from stagemesh.approved_project_spec import ApprovedProjectSpecError, _pin
+
+    implementation, specification = _completed_spec_pair()
+    pin = f"Approved specification commit: `{_SPEC_PIN}`"
+    invalid = {
+        "comment": f"<!--\n{pin}\n-->",
+        "fence": f"~~~md\n{pin}\n~~~",
+        "mismatched-pr": pin + " ([merged PR #263](https://github.com/example/repo/pull/999))",
+    }
+    body = f"Governing specification issue: #137\n{invalid[declaration]}"
+    tasks = reconcile_completed_spec_dependencies(
+        [replace(implementation, body=body), specification], commit_is_merged=lambda _: True,
+    )
+    assert tasks[0].satisfied_dependencies == ()
+    assert "137" in tasks[0].dependencies
+    with pytest.raises(ApprovedProjectSpecError, match="exact merged PR pin"):
+        _pin(body)
 
 
 def test_project_reconciliation_proves_the_pin_is_on_the_integration_branch(tmp_path):

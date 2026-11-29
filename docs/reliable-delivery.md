@@ -225,8 +225,16 @@ step when applicable, and independently challenges the revised plan. A local res
 cannot supply hosted evidence. Work already in progress and genuine owner decisions
 retain their existing gates.
 
+When the focused command appears only in a wrapper or after unverified setup steps,
+the validator includes an example of the exact PR-head job in the repair findings.
+If the same proof fails again after a targeted repair, StageMesh preserves the
+candidate and stops spending implementation attempts on that task.
+
 If a saved challenge predates recorded delivery of the verified correction and asks which of the
 original and corrected commits governs, StageMesh can independently recheck that question at pickup.
+It can also recheck a saved request to verify a correction that names the already verified
+PR, governing issue, and exact revisions. Fresh requests for the same verified provenance
+go through plan revision and independent challenge.
 Other saved owner decisions remain active. The old challenge is retained in history, and the recheck
 does not replace an accepted challenge, an approval, or any implementation work.
 

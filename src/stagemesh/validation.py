@@ -606,7 +606,7 @@ class Validator:
             payload = {
                 "validator": "contract", **(bound.evidence_payload() if bound else {}),
                 "findings": [
-                    {"code": "scoped_test_missing", "path": path, "message": f"{exc}: {path}"}
+                    {"code": exc.code, "path": path, "message": f"{exc}: {path}" if exc.code == "scoped_test_missing" else str(exc)}
                     for path in exc.paths
                 ],
             }

@@ -43,6 +43,7 @@ from stagemesh.recovery import (
 from stagemesh.remediation import finding_identity, remediation_context
 from stagemesh.run_ready import RunSummary, format_stop
 from stagemesh.run_window import WindowOptions, planned_selection
+from stagemesh.scoped_validation import SCOPED_WORKFLOW_UNVERIFIED
 from stagemesh.stage_dispatch import connected_dispatch_database, stage_dispatch_lock
 from stagemesh.survivor_wave import INTEGRATION_LOCAL
 from stagemesh.validation import Validator
@@ -106,6 +107,65 @@ def frozen_task_with_candidate(tmp_path: Path, contract: dict | None = None):
     store.add_candidate(TASK, sha, "provider", durable_handoff=True)
     store.advance_task(TASK, Stage.VALIDATE)
     return project, store, base, sha
+
+
+@pytest.mark.parametrize("history", ["none", "unrelated-repair", "exhausted-legacy", "interrupted-queue", "interrupted-binding"])
+def test_repeated_workflow_proof_failure_stops_after_a_targeted_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str,
+) -> None:
+    project, store, base, first = frozen_task_with_candidate(tmp_path)
+    workflow = ".github/workflows/quality.yml"
+    message = "Add a focused job with exact PR-head checkout, Node 24, and the direct test command."
+    contract_hash = store.task_contract(TASK)["digest"]
+    evidence = {
+        "contract_hash": contract_hash,
+        "baseline_sha": base,
+        "findings": [{"code": SCOPED_WORKFLOW_UNVERIFIED, "path": workflow, "message": message}],
+    }
+    coordinator = Coordinator(store, project, target=TargetSelection(TASK))
+    previous_count = 0
+    if history in {"unrelated-repair", "exhausted-legacy"}:
+        previous = {**evidence}
+        if history == "exhausted-legacy":
+            previous["findings"] = [{
+                "code": "scoped_test_missing", "path": workflow,
+                "message": f"authorized workflow must run node --test scripts/focused.test.mjs: {workflow}",
+            }]
+            previous_count = coordinator.remediation_policy.max_attempts
+        else:
+            previous_count = 1
+        for _ in range(previous_count):
+            store.add_task_remediation(TASK, str(Stage.VALIDATE), base)
+        store.add_evidence(TASK, base, EvidenceKind.VALIDATION, EvidenceStatus.FAILED, previous)
+    store.add_evidence(TASK, first, EvidenceKind.VALIDATION, EvidenceStatus.FAILED, evidence)
+    store.upsert_finding(finding_identity(first, message, workflow), TASK, first, "error", message)
+    if history.startswith("interrupted"):
+        def stop_before_write(*_args, **_kwargs):
+            raise RuntimeError("interrupted focused repair")
+
+        with monkeypatch.context() as interrupted:
+            if history == "interrupted-queue":
+                interrupted.setattr(coordinator, "_queue_remediation", stop_before_write)
+            else:
+                interrupted.setattr(store, "bind_task_remediation_retry", stop_before_write)
+            with pytest.raises(RuntimeError, match="interrupted focused repair"):
+                coordinator._remediate_or_block(TASK, first, Stage.VALIDATE)
+        assert store.get_task(TASK)["stage"] == Stage.VALIDATE
+        assert store.task_remediation_count(TASK, str(Stage.VALIDATE)) == 1
+    assert coordinator._remediate_or_block(TASK, first, Stage.VALIDATE) == 1
+    assert remediation_context(store, TASK)["findings"][0]["message"] == message
+    assert store.task_remediation_count(TASK, str(Stage.VALIDATE)) == previous_count + 1
+    assert store.latest_task_remediation(TASK)["retry_event_id"]
+
+    (project / "docs" / "a.md").write_text("second candidate\n", encoding="utf-8")
+    second = GitWorkspace(project).commit_all("Candidate still missing workflow proof")
+    store.add_candidate(TASK, second, "provider", durable_handoff=True)
+    store.advance_task(TASK, Stage.VALIDATE)
+    store.add_evidence(TASK, second, EvidenceKind.VALIDATION, EvidenceStatus.FAILED, evidence)
+    assert coordinator._remediate_or_block(TASK, second, Stage.VALIDATE) == 1
+    assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
+    assert store.latest_candidate(TASK)["sha"] == second
+    assert store.task_remediation_count(TASK, str(Stage.VALIDATE)) == previous_count + 1
 
 
 # --- 1. rebind-contract ------------------------------------------------------------------------------------------------------------

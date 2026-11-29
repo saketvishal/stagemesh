@@ -50,7 +50,7 @@ _YAML_SCALAR = re.compile(r":\s*[|>][-+1-9]*\s*(?:#.*)?$")
 _YAML_KEY = re.compile(r"(?P<key>[\w-]+)\s*:(?:\s+(?P<value>.*))?$")
 _WORKFLOW_OVERRIDES = {"if", "continue-on-error", "working-directory", "defaults", "needs", "env", "shell", "container"}
 _EXACT_PR_HEAD = "${{ github.event.pull_request.head.sha }}"
-_PR_JOB_CONDITION = "${{ github.event_name == 'pull_request' }}"
+_PR_JOB_CONDITIONS = ("github.event_name == 'pull_request'", "${{ github.event_name == 'pull_request' }}")
 _ACTION_REF = r"(?:v\d+(?:\.\d+){0,2}|[a-f0-9]{40})"
 _WORKSPACE_NAME = re.compile(r"(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+")
 _MAX_METADATA_BYTES = 64 * 1024
@@ -95,11 +95,8 @@ class NodeValidationRecovery:
     def instruction(self) -> str:
         if self.workflow is not None:
             detail = (
-                f"The approved specification names the focused command as a separate candidate check. "
-                f"In the authorized workflow {self.workflow}, use a dedicated job that runs on pull_request. "
-                "Check out ref ${{ github.event.pull_request.head.sha }} at the root with actions/checkout, "
-                "set up Node 24, and run the focused command directly as the next step. "
-                "Keep the existing aggregate gate, merge-preview evidence, required discovery and independent hosted verification. "
+                f"The approved specification names the focused command as a separate candidate check.\n"
+                f"{self.workflow_repair()}\n"
                 "Passing the local command does not supply the hosted result."
             )
         else:
@@ -110,6 +107,26 @@ class NodeValidationRecovery:
                 "and import the compiled JavaScript. Keep the existing check and all required test evidence."
             )
         return f"Verified additive validation: node --test {self.target}. {detail}\n\n"
+
+    def workflow_repair(self) -> str:
+        """Describe the same exact workflow shape that candidate validation accepts."""
+        return (
+            f"Use one dedicated job under jobs in {self.workflow}. Its first three steps must be exact PR-head checkout, "
+            "Node 24 setup, and the direct test command in that order. Put any setup scripts or wrapped evidence commands "
+            "after the direct check or keep them in separate jobs. Preserve the existing aggregate gate, merge-preview "
+            "evidence, required discovery, and independent hosted verification. Example:\n"
+            "  stagemesh-focused-test:\n"
+            "    if: github.event_name == 'pull_request'\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: ${{ github.event.pull_request.head.sha }}\n"
+            "      - uses: actions/setup-node@v4\n"
+            "        with:\n"
+            "          node-version: 24\n"
+            f"      - run: node --test {self.target}"
+        )
 
     def answers(self, question: str) -> bool:
         if self.workflow is not None:
@@ -224,7 +241,7 @@ def _job_runs(lines: list[str], command: str, *, exact_pr_head: bool) -> bool:
     if fields is None or not {"steps", "runs-on"} <= fields.keys():
         return False
     condition = fields.get("if")
-    if exact_pr_head and condition == (_PR_JOB_CONDITION, []):
+    if exact_pr_head and condition is not None and condition[0] in _PR_JOB_CONDITIONS and not condition[1]:
         fields = {key: value for key, value in fields.items() if key != "if"}
     if _WORKFLOW_OVERRIDES & fields.keys():
         return False

@@ -116,6 +116,13 @@ _REVISION_QUESTION = re.compile(
     r"(?:, and record that binding before implementation proceeds)?[?.]?",
     re.IGNORECASE,
 )
+_CORRECTION_PROOF_QUESTION = re.compile(
+    r"confirm via (?:the )?decision register \(or an equivalent recorded, reviewed governance entry\) "
+    r"whether PR #(?P<pr>[1-9]\d*) at (?P<current>[a-f0-9]{40}) is a genuine, owner-approved correction to the "
+    r"#(?P<issue>[1-9]\d*) specification pin, since no local evidence currently corroborates it while the "
+    r"original (?P<original>[a-f0-9]{7,40})(?:\.\.\.)? pin is independently corroborated elsewhere in the repo[?.]?",
+    re.IGNORECASE,
+)
 _OUTPUT_LIMIT = 12_000
 _PLANNER_PATH_PROTOCOL = (
     "affected_paths entries must be project-relative paths using forward slashes. "
@@ -522,14 +529,15 @@ def _unreviewed_revision_questions(
     store: Store, project: Path, task_id: str, spec: ApprovedProjectSpec | None,
     frozen: FrozenPlanningChallenge, receipt: dict[str, Any],
 ) -> tuple[str, ...]:
-    """Identify only legacy questions that name both revisions in a verified correction."""
-    if spec is None or not spec.handoff or not spec.original_commit or receipt.get("spec_handoff_digest"):
+    """Recheck a saved provenance question when StageMesh can verify its exact inputs."""
+    if spec is None or not spec.handoff or not spec.original_commit or receipt.get("rechecked_challenge_digest"):
         return ()
     if frozen.challenge.verdict != "needs-human-decision" or receipt.get("project_spec_digest") != spec.digest:
         return ()
     questions = tuple(
         question for question in frozen.challenge.required_decisions
-        if _cites_verified_revision_pair(question, spec.original_commit, spec.commit)
+        if _verified_correction_answers(question, spec)
+        or (not receipt.get("spec_handoff_digest") and _cites_verified_revision_pair(question, spec.original_commit, spec.commit))
     )
     return questions if questions and _plan_may_recover(store, project, task_id, frozen) else ()
 
@@ -551,6 +559,16 @@ def _cites_verified_revision_pair(question: str, original: str, current: str) ->
     original_refs = {ref for ref in (first, second) if original.startswith(ref)}
     current_refs = {ref for ref in (first, second) if current.startswith(ref)}
     return len(original_refs) == len(current_refs) == 1 and original_refs.isdisjoint(current_refs)
+
+
+def _verified_correction_answers(question: str, spec: ApprovedProjectSpec) -> bool:
+    if not spec.handoff or not spec.original_commit or spec.commit == spec.original_commit or spec.correction_pr is None:
+        return False
+    match = _CORRECTION_PROOF_QUESTION.fullmatch(question)
+    return bool(
+        match and match["pr"] == str(spec.correction_pr) and match["issue"] == spec.governing_issue
+        and match["current"].casefold() == spec.commit and spec.original_commit.startswith(match["original"].casefold())
+    )
 
 
 def _rechecked_challenge_path(path: Path, previous_digest: str, handoff_digest: str) -> Path:
@@ -830,6 +848,7 @@ def _ensure_executed_planning_owned(
         lambda adapter, payload: _freeze_challenge(
             payload, frozen_spec.digest, str(planner["provider"]), adapter.name, protected_decisions=protected_decisions,
             validation_recovery=project_spec.validation_recovery if project_spec is not None else None,
+            project_spec=project_spec,
         ),
         protocol_role="challenger", pool=pool,
     )
@@ -1430,6 +1449,7 @@ def _freeze_challenge(
     *,
     protected_decisions: tuple[str, ...] = (),
     validation_recovery: NodeValidationRecovery | None = None,
+    project_spec: ApprovedProjectSpec | None = None,
 ) -> Any:
     allowed = {"verdict", "findings", "required_decisions"}
     unknown = set(payload) - allowed
@@ -1450,16 +1470,24 @@ def _freeze_challenge(
     }
     try:
         frozen = fit_provider_planning_challenge(challenge_payload)
-        if validation_recovery is not None and frozen.challenge.required_decisions:
-            unresolved = [question for question in frozen.challenge.required_decisions if not validation_recovery.answers(question)]
+        if frozen.challenge.required_decisions:
+            provenance_questions = tuple(
+                question for question in frozen.challenge.required_decisions
+                if project_spec is not None and _verified_correction_answers(question, project_spec)
+            )
+            unresolved = [
+                question for question in frozen.challenge.required_decisions
+                if question not in provenance_questions and (validation_recovery is None or not validation_recovery.answers(question))
+            ]
             if len(unresolved) < len(frozen.challenge.required_decisions):
                 challenge_payload["required_decisions"] = unresolved
                 challenge_payload["verdict"] = "needs-human-decision" if unresolved else "revise"
                 if not unresolved and not frozen.challenge.findings:
-                    challenge_payload["findings"] = [{
-                        "kind": "missing-test",
-                        "summary": "Revise the plan to record the verified additive test route and preserve all existing checks.",
-                    }]
+                    challenge_payload["findings"] = (
+                        [{"kind": "unsupported-assumption", "summary": "Revise the plan to cite StageMesh's verified owner-approved spec correction."}]
+                        if provenance_questions else
+                        [{"kind": "missing-test", "summary": "Revise the plan to record the verified additive test route and preserve all existing checks."}]
+                    )
                 frozen = fit_provider_planning_challenge(challenge_payload)
         if not protected_decisions:
             return frozen

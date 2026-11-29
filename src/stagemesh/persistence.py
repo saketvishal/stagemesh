@@ -1635,7 +1635,7 @@ class Store:
         self.conn.commit()
         return attempt_id
 
-    def add_task_remediation(self, task_id: str, stage: str, candidate_sha: str) -> str:
+    def add_task_remediation(self, task_id: str, stage: str, candidate_sha: str, *, workflow_repair_key: str | None = None) -> str:
         """Count one remediation against the task/stage budget, independent of candidate SHA."""
         task_id = _validate_text(task_id, "task id")
         stage = _validate_text(stage, "remediation stage")
@@ -1657,6 +1657,15 @@ class Store:
                 ") VALUES (?, ?, ?, ?, ?, ?)",
                 (remediation_id, task_id, stage, candidate_sha, budget_epoch, time.time()),
             )
+            if workflow_repair_key is not None:
+                payload = {
+                    "task_id": task_id, "candidate_sha": candidate_sha, "remediation_id": remediation_id,
+                    "workflow_repair_key": _validate_text(workflow_repair_key, "workflow repair key"),
+                }
+                self.conn.execute(
+                    "INSERT INTO audit_events VALUES (?, ?, ?, ?)",
+                    (str(uuid.uuid4()), "task.focused_workflow_repair_reserved", json.dumps(payload, sort_keys=True), time.time()),
+                )
         return remediation_id
 
     def task_remediation(self, remediation_id: str) -> sqlite3.Row | None:

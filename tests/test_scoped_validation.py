@@ -3,9 +3,11 @@ from __future__ import annotations
 import shutil
 import subprocess
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 
+from stagemesh.approved_project_spec import ApprovedProjectSpec
 from stagemesh.contracts import GateCommand, GateResult, _run_planned_gates, parse_contract, run_gate
 from stagemesh.git import GitWorkspace
 from stagemesh.planning_execution import _freeze_challenge
@@ -119,6 +121,40 @@ def test_workflow_proof_requires_executable_steps_in_same_job() -> None:
         node + "  different:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run check\n",
         "npm run check", exact_pr_head=False,
     )
+
+
+def test_workflow_repair_instruction_produces_an_accepted_job() -> None:
+    target = "checks/fixture.test.mjs"
+    proof = NodeValidationRecovery(target, workflow=".github/workflows/ci.yml")
+    job = proof.workflow_repair().split("Example:\n", 1)[1]
+    original = job.replace("      - uses: actions/setup-node@v4", "      - run: git rev-parse HEAD\n      - uses: actions/setup-node@v4")
+    original = original.replace(f"      - run: node --test {target}", f"      - run: npm ci\n      - run: |\n          node --test {target}")
+    prefix = "on:\n  pull_request:\n  push:\njobs:\n"
+    assert not _workflow_runs(prefix + original, f"node --test {target}", exact_pr_head=True)
+    assert _workflow_runs(prefix + job, f"node --test {target}", exact_pr_head=True)
+
+
+def test_verified_spec_provenance_is_a_revision_even_when_reviewer_requests_human_confirmation() -> None:
+    old, current = "1" * 40, "2" * 40
+    spec = ApprovedProjectSpec(
+        current, ("spec.md",), "digest", "approved documents", handoff="verified correction",
+        original_commit=old, governing_issue="12", correction_pr=34,
+    )
+    question = (
+        f"Confirm via the decision register (or an equivalent recorded, reviewed governance entry) whether PR #34 at {current} "
+        f"is a genuine, owner-approved correction to the #12 specification pin, since no local evidence currently corroborates it "
+        f"while the original {old[:8]}... pin is independently corroborated elsewhere in the repo."
+    )
+    payload = {"verdict": "needs-human-decision", "findings": [], "required_decisions": [question]}
+    revised = _freeze_challenge(payload, "3" * 64, "planner", "challenger", project_spec=spec)
+    assert revised.challenge.verdict == "revise"
+    assert not revised.challenge.required_decisions
+    wrong_pr = _freeze_challenge(payload, "3" * 64, "planner", "challenger", project_spec=replace(spec, correction_pr=35))
+    assert wrong_pr.challenge.required_decisions == (question,)
+    owner_question = "Should the original data retention period change?"
+    payload["required_decisions"].append(owner_question)
+    mixed = _freeze_challenge(payload, "3" * 64, "planner", "challenger", project_spec=spec)
+    assert mixed.challenge.required_decisions == (owner_question,)
 
 
 def test_known_technical_question_routes_to_revision_and_keeps_unresolved_owner_decisions() -> None:
