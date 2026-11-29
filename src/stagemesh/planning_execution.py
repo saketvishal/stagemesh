@@ -123,13 +123,22 @@ _CORRECTION_PROOF_QUESTION = re.compile(
     r"original (?P<original>[a-f0-9]{7,40})(?:\.\.\.)? pin is independently corroborated elsewhere in the repo[?.]?",
     re.IGNORECASE,
 )
-_LEGACY_SUPERSEDES_QUESTION = re.compile(
+_LEGACY_SUPERSEDES_QUERY = (
     r"confirm whether PR #(?P<pr>[1-9]\d*) at (?P<current>[a-f0-9]{40}) is an authentic, owner-approved "
     r"correction to governing specification issue #(?P<issue>[1-9]\d*) that supersedes the frozen pin "
-    r"(?P<original>[a-f0-9]{40}) recorded in the task contract; this checkout holds no corroborating record of that PR[?.]?",
+    r"(?P<original>[a-f0-9]{40}) recorded in the task contract"
+)
+_LEGACY_SUPERSEDES_QUESTION = re.compile(
+    _LEGACY_SUPERSEDES_QUERY + r"; this checkout holds no corroborating record of that PR[?.]?",
     re.IGNORECASE,
 )
-_CORRECTION_RECHECK_PROTOCOL = 2
+_LEGACY_RECEIPT_OBJECTION = re.compile(
+    _LEGACY_SUPERSEDES_QUERY + r"\. This checkout holds no corroborating git history or decision-register record of "
+    r"PR #(?P=pr), and the self-asserted correction file contains an authority_hash collision across the two distinct "
+    r"commits that undermines its own provenance claim\.",
+    re.IGNORECASE,
+)
+_CORRECTION_RECHECK_PROTOCOL = 3
 _OUTPUT_LIMIT = 12_000
 _PLANNER_PATH_PROTOCOL = (
     "affected_paths entries must be project-relative paths using forward slashes. "
@@ -540,20 +549,27 @@ def _unreviewed_revision_questions(
     frozen: FrozenPlanningChallenge, receipt: dict[str, Any],
 ) -> tuple[str, ...]:
     """Recheck a saved provenance question when StageMesh can verify its exact inputs."""
-    if spec is None or not spec.handoff or not spec.original_commit or receipt.get("approval_evidence_digest"):
+    if spec is None or not spec.handoff or not spec.original_commit:
         return ()
     if frozen.challenge.verdict not in {"needs-human-decision", "revise"} or receipt.get("project_spec_digest") != spec.digest:
         return ()
     if receipt.get("rechecked_challenge_digest") and (
-        receipt.get("correction_recheck_protocol") not in (None, 1)
+        receipt.get("correction_recheck_protocol") not in (None, 1, 2)
         or receipt.get("spec_handoff_digest") != hashlib.sha256(spec.handoff.encode("utf-8")).hexdigest()
     ):
         return ()
-    questions = tuple(
-        question for question in frozen.challenge.required_decisions
-        if _verified_correction_answers(question, spec)
-        or (not receipt.get("spec_handoff_digest") and _cites_verified_revision_pair(question, spec.original_commit, spec.commit))
-    )
+    if receipt.get("approval_evidence_digest"):
+        questions = tuple(
+            question for question in frozen.challenge.required_decisions
+            if receipt.get("correction_recheck_protocol") in (None, 2)
+            and _matches_correction(_LEGACY_RECEIPT_OBJECTION.fullmatch(question), spec)
+        )
+    else:
+        questions = tuple(
+            question for question in frozen.challenge.required_decisions
+            if _verified_correction_answers(question, spec)
+            or (not receipt.get("spec_handoff_digest") and _cites_verified_revision_pair(question, spec.original_commit, spec.commit))
+        )
     return questions if questions and _plan_may_recover(store, project, task_id, frozen) else ()
 
 
@@ -592,8 +608,12 @@ def _verified_correction_answers(question: str, spec: ApprovedProjectSpec) -> bo
     if question == request:
         return True
     match = _CORRECTION_PROOF_QUESTION.fullmatch(question) or _LEGACY_SUPERSEDES_QUESTION.fullmatch(question)
+    return _matches_correction(match, spec)
+
+
+def _matches_correction(match: re.Match[str] | None, spec: ApprovedProjectSpec) -> bool:
     return bool(
-        match and match["pr"] == str(spec.correction_pr) and match["issue"] == spec.governing_issue
+        match and spec.original_commit and match["pr"] == str(spec.correction_pr) and match["issue"] == spec.governing_issue
         and match["current"].casefold() == spec.commit and spec.original_commit.startswith(match["original"].casefold())
     )
 
@@ -772,6 +792,7 @@ def _ensure_executed_planning_owned(
         )
     recheck: FrozenPlanningChallenge | None = None
     revision_questions: tuple[str, ...] = ()
+    prior_challenger = None
     handoff_digest = hashlib.sha256(handoff.encode("utf-8")).hexdigest() if handoff else None
     if existing_challenge is not None:
         try:
@@ -789,6 +810,7 @@ def _ensure_executed_planning_owned(
         revision_questions = _unreviewed_revision_questions(store, project, task_id, project_spec, frozen_existing, challenger)
         if revision_questions:
             recheck = frozen_existing
+            prior_challenger = str(challenger["provider"])
         revision_count = automatic_planning_revision_count(
             store, task_id, frozen_spec.digest
         )
@@ -860,13 +882,14 @@ def _ensure_executed_planning_owned(
         _planning_candidates(store, pool, task_id, config.challenger_provider, independent_of=planner)
         if pool is not None else [_role_adapter(config, str(config.challenger_provider))]
     )
+    if recheck is not None and correction_receipt is not None:
+        providers = sorted(providers, key=lambda adapter: adapter.name == prior_challenger)
     if _identities_overlap(planner, _review_identity(providers[0])):
         raise PlanningExecutionError(
             "planning_roles_not_independent", "planner and challenger command identities must be different",
         )
     protected_decisions: tuple[str, ...] = ()
     recovery_context = ""
-    correction_request = _spec_correction_request(project_spec)
     if recheck is not None:
         protected_decisions = tuple(question for question in recheck.challenge.required_decisions if question not in revision_questions)
         recovery_context = (
@@ -916,7 +939,7 @@ def _ensure_executed_planning_owned(
         requirements_digest=requirements_digest,
         spec_handoff_digest=handoff_digest,
         rechecked_challenge_digest=recheck.digest if recheck is not None else None,
-        correction_recheck_protocol=_CORRECTION_RECHECK_PROTOCOL if recheck is not None and correction_request is not None else None,
+        correction_recheck_protocol=_CORRECTION_RECHECK_PROTOCOL if correction_receipt is not None else None,
         approval_evidence_digest=str(correction_receipt["receipt_digest"]) if correction_receipt is not None else None,
     )
     if recheck is None:
@@ -999,11 +1022,13 @@ def _run_planning_candidates(
                 approval_evidence=approval_evidence,
             )
         except PlanningExecutionError as exc:
-            protocol_failed = approval_evidence is not None and exc.code in {"challenger_invalid", "challenger_over_budget"}
-            if pool is None or (exc.code != "planning_provider_unavailable" and not protocol_failed):
+            receipt_review_failed = approval_evidence is not None and exc.code in {
+                "challenger_invalid", "challenger_over_budget", "challenger_failed",
+            }
+            if pool is None or (exc.code != "planning_provider_unavailable" and not receipt_review_failed):
                 raise
             last = exc
-            if not protocol_failed:
+            if not receipt_review_failed:
                 pool.record_failure(store, REVIEW, task_id, adapter.name, exc.failure_reason or "transient_provider_failure")
             store.add_audit_event("planning.provider_fallback", {
                 "task_id": task_id, "provider": adapter.name, "role": purpose, "reason": str(exc),
@@ -1131,6 +1156,7 @@ def _run_role_once(
         if setup_error:
             raise PlanningExecutionError(f"{purpose}_workspace_failed", setup_error)
         if approval_evidence is not None:
+            _verify_review_spec_history(checkout, approval_evidence, purpose)
             try:
                 with tempfile.NamedTemporaryFile(
                     mode="w", encoding="utf-8", prefix=".stagemesh-approved-spec-", suffix=".json",
@@ -1348,15 +1374,33 @@ def _planner_revision_prompt(
     )
 
 
+def _verify_review_spec_history(checkout: Path, receipt: dict[str, object], purpose: str) -> None:
+    evidence = receipt["evidence"]
+    assert isinstance(evidence, dict)
+    git = GitWorkspace(checkout)
+    for merge in (evidence["original_merge"], *evidence["verified_corrections"]):
+        commit = str(merge["commit"])
+        result = git.run("--no-replace-objects", "merge-base", "--is-ancestor", commit, "HEAD", check=False)
+        if result.returncode:
+            raise PlanningExecutionError(
+                f"{purpose}_workspace_failed", f"verified specification commit {commit} is absent from the review checkout history",
+            )
+
+
 def _approved_spec_review_instructions(filename: str) -> str:
     return (
         f"Read {filename}, created by StageMesh in this disposable checkout from the verified owner merges. "
         "Its evidence.current_spec_commit and evidence.approved_documents are the governing approved inputs. The original merge "
-        "remains the historical pin. Report concrete scope conflicts or explicit recordkeeping requirements independently. "
+        "remains the historical pin. StageMesh checked the exact commits are ancestors of HEAD in this checkout. "
+        "The configured_approval_identity_digest identifies the approval authority used for every merge. Each merge's "
+        "commit field identifies its revision. Review the plan against these inputs. Report any separately applicable "
+        "requirement or scope conflict with its governing evidence. "
         "Return the file's receipt_digest in the top-level spec_correction_receipt field. For this review, "
         'required_decisions must contain objects. Use {"kind":"spec-correction-verification"} for a request solely '
-        'to verify these merge facts. Use {"kind":"owner-decision","question":"..."} for a substantive unresolved '
-        "choice or separate approval. Record every separate genuine decision independently. Use [] when none apply.\n\n"
+        'to dispute these verified facts. Use {"kind":"owner-decision","question":"...","options":["...","..."]} '
+        "for a substantive unresolved choice or separate approval. State the concrete alternatives in the question. Put revision "
+        "identifiers and factual evidence in the findings so the question states the actual choice. Record every separate "
+        "genuine decision independently. Use [] when none apply.\n\n"
     )
 
 
@@ -1538,7 +1582,7 @@ def _freeze_challenge(
             or correction_request is None or project_spec is None
         ):
             raise PlanningExecutionError("challenger_invalid", "read and acknowledge StageMesh's exact specification receipt")
-        decisions = _structured_correction_decisions(decisions, correction_request, project_spec)
+        decisions = _structured_correction_decisions(decisions, project_spec)
     challenge_payload = {
         "version": 1,
         "planning_spec_hash": planning_spec_hash,
@@ -1581,23 +1625,43 @@ def _freeze_challenge(
         raise PlanningExecutionError(code, str(exc)) from exc
 
 
-def _structured_correction_decisions(decisions: Any, correction_request: str, project_spec: ApprovedProjectSpec) -> list[str]:
+def _structured_correction_decisions(decisions: Any, project_spec: ApprovedProjectSpec) -> list[str]:
     if not isinstance(decisions, list):
         raise PlanningExecutionError("challenger_invalid", "required_decisions must be a list of typed decisions")
     normalized = []
     for decision in decisions:
         if decision == {"kind": "spec-correction-verification"}:
-            normalized.append(correction_request)
+            raise PlanningExecutionError("challenger_invalid", "the owner merges and their ancestry are already verified; submit a review of the plan")
         elif (
-            isinstance(decision, dict) and set(decision) == {"kind", "question"}
+            isinstance(decision, dict) and set(decision) == {"kind", "question", "options"}
             and decision["kind"] == "owner-decision" and isinstance(decision["question"], str)
+            and _distinct_owner_options(decision["options"])
         ):
-            if _verified_correction_answers(decision["question"], project_spec):
-                raise PlanningExecutionError("challenger_invalid", "the exact verified merge question must use spec-correction-verification")
+            decision_context = "\n".join([decision["question"], *decision["options"]])
+            if _references_correction(decision_context, project_spec):
+                raise PlanningExecutionError(
+                    "challenger_invalid", "keep verified revision identities in findings and state any separate owner choice independently",
+                )
             normalized.append(decision["question"])
         else:
             raise PlanningExecutionError("challenger_invalid", "separate receipt verification from substantive typed owner decisions")
     return normalized
+
+
+def _distinct_owner_options(options: Any) -> bool:
+    return (
+        isinstance(options, list) and 2 <= len(options) <= MAX_ITEMS
+        and all(isinstance(value, str) and value.strip() for value in options)
+        and len({value.strip().casefold() for value in options}) == len(options)
+    )
+
+
+def _references_correction(value: str, spec: ApprovedProjectSpec) -> bool:
+    hashes = set(re.findall(r"\b[0-9a-f]{7,40}\b", value.casefold()))
+    current = any(spec.commit.startswith(ref) for ref in hashes)
+    original = bool(spec.original_commit and any(spec.original_commit.startswith(ref) for ref in hashes))
+    pr = re.search(rf"\b(?:PR|pull request)\s*#{spec.correction_pr}\b", value, re.IGNORECASE)
+    return current and (original or pr is not None)
 
 
 def _bounded_planner_text(value: Any) -> Any:

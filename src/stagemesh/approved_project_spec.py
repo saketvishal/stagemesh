@@ -132,8 +132,12 @@ def approved_project_spec(
     correction_receipt = None
     if revisions:
         evidence = {
-            "version": 1, "project_spec_digest": digest,
-            "verified_approver": approver, "original_merge": proof, "verified_corrections": revisions,
+            "version": 2, "project_spec_digest": digest,
+            "verified_approver": approver, "configured_approval_identity_digest": authority.digest,
+            "original_merge": {key: value for key, value in proof.items() if key != "authority_hash"},
+            "verified_corrections": [
+                {key: value for key, value in revision.items() if key != "authority_hash"} for revision in revisions
+            ],
             "current_spec_commit": effective_commit, "approved_documents": paths,
         }
         receipt_digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
