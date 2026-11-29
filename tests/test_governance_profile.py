@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 from test_run_ready import _project
 
-from stagemesh.cli import _configure_governance_profile, main
+from stagemesh.cli import _configure_governance_profile, build_parser, main
 from stagemesh.config import ConfigValidationError, load_config
+from stagemesh.run_window import resolve_merge_defaults
 
 AUTHORITY = {
     "version": 1,
@@ -96,6 +97,33 @@ def test_governed_github_config_with_no_mode_keeps_operator_approval(tmp_path: P
         "approval_authority": {**AUTHORITY, "approver_id": "github:owner"},
     })
     assert load_config(tmp_path).plan_approval == "operator"
+
+
+def test_governed_approved_spec_merging_requires_hosted_project_opt_in(tmp_path: Path) -> None:
+    _write(tmp_path, github={"owner": "owner", "repo": "fixture"}, planning_gate={
+        "planner_provider": "planner",
+        "challenger_provider": "challenger",
+        "approval_authority": {**AUTHORITY, "approver_id": "github:owner"},
+        "plan_approval": "approved-spec",
+    })
+    config_path = tmp_path / ".stagemesh" / "config.json"
+    settings = json.loads(config_path.read_text(encoding="utf-8"))
+    parser = build_parser()
+    default = parser.parse_args(["run-window"])
+    assert not resolve_merge_defaults(load_config(tmp_path), default)["auto_merge_ff"]
+    with pytest.raises(ValueError, match="project opt-in"):
+        resolve_merge_defaults(load_config(tmp_path), parser.parse_args(["run-window", "--auto-merge-ff"]))
+
+    settings["merging"] = {"mode": "hosted", "required_checks": ["quality"]}
+    config_path.write_text(json.dumps(settings), encoding="utf-8")
+    config = load_config(tmp_path)
+    assert config.merging.mode == "hosted"
+    assert resolve_merge_defaults(config, default)["auto_merge_ff"]
+    assert not resolve_merge_defaults(config, parser.parse_args(["run-window", "--pr-only"]))["auto_merge_ff"]
+    with pytest.raises(ValueError, match="requires --ci-mode immediate"):
+        resolve_merge_defaults(config, parser.parse_args(["run-window", "--ci-mode", "batch"]))
+    with pytest.raises(ValueError, match="merging.mode=hosted"):
+        resolve_merge_defaults(config, parser.parse_args(["run-window", "--merge-policy", "stagemesh"]))
 
 
 @pytest.mark.parametrize(

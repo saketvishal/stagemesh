@@ -2111,7 +2111,7 @@ def command_run_window(args: argparse.Namespace) -> int:
         resolve_merge_defaults,
         run_window,
     )
-    from .survivor_wave import INTEGRATION_LOCAL, STAGING_REF, parse_task_ids, prepare_staging_ref
+    from .survivor_wave import INTEGRATION_LOCAL, STAGING_REF, TaskRecord, parse_task_ids, prepare_staging_ref
 
     try:
         duration = parse_duration(args.duration)
@@ -2228,10 +2228,26 @@ def command_run_window(args: argparse.Namespace) -> int:
         if options.auto_merge_ff:
             from .fast_forward import make_merger
 
+            def verify_promotion(task_id: str, sha: str) -> None:
+                if config.plan_approval == "approved-spec":
+                    if hooks.verify_publication is None:
+                        raise RuntimeError("approved-spec source verification is unavailable")
+                    hooks.verify_publication([TaskRecord(task_id, integrated_candidate=sha)])
+                current = load_config(project)
+                if current.plan_approval != config.plan_approval:
+                    raise RuntimeError("planning approval mode changed; rerun the window to verify merge authorization")
+                if config.plan_approval == "approved-spec" and (
+                    current.merging != config.merging
+                    or (current.github.owner, current.github.repo) != (config.github.owner, config.github.repo)
+                ):
+                    raise RuntimeError("project merge authorization, repository or required checks changed; rerun the window")
+
             try:
-                merger = (make_merger(store, project, base_ref, options.required_checks,
-                                      policy="stagemesh", check_app_id=options.check_app_id)
-                          if options.merge_policy == "stagemesh" else make_merger(store, project, base_ref, options.required_checks))
+                merger = make_merger(
+                    store, project, base_ref, options.required_checks,
+                    policy=options.merge_policy, check_app_id=options.check_app_id, verify_promotion=verify_promotion,
+                    approved_repository=(config.github.owner, config.github.repo) if config.plan_approval == "approved-spec" else None,
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 merger_error = f"fast-forward adapter unavailable: {exc}"
         if args.plan:  # read-only: the same preflight (without recovering anything) and the same selection, nothing started

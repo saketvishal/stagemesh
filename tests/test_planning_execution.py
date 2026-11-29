@@ -1545,6 +1545,107 @@ def _project_spec_case(
     return project, source
 
 
+@pytest.mark.parametrize("withdraw_after_checks", [False, True])
+def test_governed_approved_spec_hosted_merge_rechecks_source_at_landing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, withdraw_after_checks: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from stagemesh import fast_forward, github
+    from stagemesh.autonomy import cli as autonomy_cli
+    from stagemesh.autonomy.ci_diagnosis import Conclusion, GateOutcome, HostedCIRun
+    from stagemesh.autonomy.dependencies import PullRequest
+
+    project, source = _project_spec_case(tmp_path, monkeypatch)
+    path = project / ".stagemesh" / "config.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["integration_ref"] = "refs/heads/main"
+    settings["merging"] = {"mode": "hosted", "required_checks": ["quality"]}
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    git = GitWorkspace(project)
+    base = git.head()
+    origin = tmp_path / "origin.git"
+    git.run("init", "--bare", str(origin))
+    git.run("remote", "add", "origin", str(origin))
+    # Use Git refs for both repositories and substitute only the remote transport.
+    objects = (project / ".git" / "objects").as_posix()
+    (origin / "objects" / "info" / "alternates").write_bytes(f"{objects}\n".encode())
+    remote = GitWorkspace(origin)
+    remote.run("update-ref", "refs/heads/main", base)
+    git.run("update-ref", "refs/remotes/origin/main", base)
+    candidate = None
+    pr = None
+    changed = False
+    pushes = []
+
+    def publish(record):
+        nonlocal candidate, pr
+        candidate = record.integrated_candidate
+        remote.run("update-ref", "refs/heads/wave/task-4", candidate)
+        pr = PullRequest(24, candidate, "wave/task-4", "main", mergeable=True)
+        return "https://github.com/test/project/pull/24"
+
+    def observed_ci(sha):
+        nonlocal changed
+        if sha == candidate and withdraw_after_checks and not changed:
+            changed = True
+            source.tasks[0] = replace(source.tasks[0], eligible=False, state="CLOSED")
+        return HostedCIRun(sha, {"quality": GateOutcome("quality", Conclusion.SUCCESS)})
+
+    def run_child(task_id, max_steps):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli_module.main([
+                "--project", str(project), "continue", "--integration-ref", STAGING_REF,
+                "--task", task_id, "--max-steps", str(max_steps), "--json",
+            ])
+        result = json.loads(out.getvalue())
+        return RunResult(result["stop_reason"], result["message"], code)
+
+    native_git = fast_forward.FastForwardPullRequests.bounded_git
+
+    def bounded_git(adapter, *args, **kwargs):
+        if args[0] == "ls-remote":
+            sha = remote.run("rev-parse", args[2]).stdout.strip()
+            return subprocess.CompletedProcess(args, 0, f"{sha}\t{args[2]}\n", "")
+        if args[0] == "fetch":
+            sha = remote.run("rev-parse", "refs/heads/main").stdout.strip()
+            return git.run("update-ref", "refs/remotes/origin/main", sha)
+        if args[0] == "push":
+            assert args == ("push", "--atomic", f"--force-with-lease=refs/heads/main:{base}", "origin", f"{candidate}:refs/heads/main")
+            pushes.append(candidate)
+            return remote.run("update-ref", "refs/heads/main", candidate, base)
+        return native_git(adapter, *args, **kwargs)
+
+    monkeypatch.setattr(github, "detect_github_repository", lambda *_args: SimpleNamespace(owner="test", repo="project"))
+    monkeypatch.setattr(autonomy_cli, "_github_token", lambda: None)
+    monkeypatch.setattr(fast_forward, "GitHubHostedCI", lambda *_args: SimpleNamespace(run_for=observed_ci))
+    monkeypatch.setattr(fast_forward.FastForwardPullRequests, "bind_remote", lambda _adapter: None)
+    monkeypatch.setattr(fast_forward.FastForwardPullRequests, "host_policy", lambda *_args: None)
+    monkeypatch.setattr(fast_forward.FastForwardPullRequests, "get", lambda *_args: pr)
+    monkeypatch.setattr(fast_forward.FastForwardPullRequests, "bounded_git", bounded_git)
+    monkeypatch.setattr("stagemesh.survivor_wave.subprocess_task_runner", lambda *_args, **_kwargs: run_child)
+    monkeypatch.setattr("stagemesh.survivor_wave.git_gh_pr_opener", lambda *_args, **_kwargs: publish)
+    monkeypatch.setattr("stagemesh.survivor_wave.gh_pr_state", lambda _project: lambda _url: "OPEN")
+    monkeypatch.setattr(
+        "stagemesh.run_window.run_window",
+        lambda *args, **kwargs: run_window(*args, **kwargs, list_prs=lambda _project: [], runtime=RuntimeFreshness(running_from="source")),
+    )
+    code = cli_module.main(["--project", str(project), "run-window", "--max-tasks", "1", "--json", "--no-progress"])
+    report = json.loads(capsys.readouterr().out)
+    assert candidate and pr, report
+    remote_sha = remote.run("rev-parse", "refs/heads/main").stdout.strip()
+    if withdraw_after_checks:
+        assert code != 0 and changed and not report["merged_prs"], report
+        assert "implementation issue approval evidence is unavailable" in report["stop_reason"]
+        assert remote_sha == git.head() == base and not pushes
+    else:
+        assert code == 0 and len(report["merged_prs"]) == 1, report
+        assert remote_sha == git.head() == candidate and pushes == [candidate]
+    with contextlib.closing(Store(project / ".stagemesh" / "stagemesh.sqlite3")) as store:
+        assert not store.planning_approval_receipts("4")
+
+
 def _refresh_project_spec(
     project: Path, monkeypatch: pytest.MonkeyPatch, *, bulk: bool = False, extra_spec: str = "",
 ):

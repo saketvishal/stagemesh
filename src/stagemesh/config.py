@@ -663,9 +663,10 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
                 f"{', '.join(unauthorized_roles)}"
             )
     merge_config = _merging(_optional_mapping(data, "merging"), require_review)
-    if governance_profile == "governed-sdd" and merge_config.mode != "pr_only":
+    if (governance_profile == "governed-sdd" and merge_config.mode != "pr_only"
+            and (plan_approval != "approved-spec" or merge_config.mode != "hosted")):
         raise ConfigValidationError(
-            "governance_profile governed-sdd requires merging.mode=pr_only"
+            "governance_profile governed-sdd requires merging.mode=pr_only or approved-spec with merging.mode=hosted"
         )
     task_sources = _task_sources(project, task_sources_data)
     if plan_approval == "approved-spec" and any(

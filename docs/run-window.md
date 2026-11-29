@@ -195,6 +195,15 @@ duplicate candidate heads fail closed before any batch member is merged.
 PR publication also follows this ancestor-first order. A failed or expired
 publication defers its descendants rather than exposing an incomplete stack.
 
+Projects using `planning_gate.plan_approval: approved-spec` can opt in by setting
+`merging.mode` to `hosted` and listing `merging.required_checks` in their
+project-root `.stagemesh/config.json`. A normal `stagemesh run-window` then lands
+each eligible PR after independent review and green checks on the exact candidate.
+StageMesh rechecks the current governing issues, spec approval and merge policy
+before landing. Use `--plan` to check compatibility and `--pr-only` for a
+publication-only window. This combination uses `--ci-mode immediate`. GitHub
+rules that require a native PR merge or merge queue still require PR-only delivery.
+
 Multiple pending same-repository wave PRs can resume before new work when every
 canonical task is DONE with durable candidate, validation, review and staging
 evidence, and their exact candidates form one ancestry chain. Each must be among

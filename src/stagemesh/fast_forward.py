@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -98,6 +99,7 @@ class FastForwardPullRequests(GitHubPullRequests):
         *,
         policy="hosted",
         check_app_id=None,
+        verify_promotion: Callable[[str, str], None] | None = None,
         clock=time.time,
     ):
         if policy not in {"hosted", "stagemesh"}:
@@ -105,6 +107,7 @@ class FastForwardPullRequests(GitHubPullRequests):
         if policy == "stagemesh" and (not required_checks or type(check_app_id) is not int or check_app_id <= 0):
             raise ValueError("StageMesh-controlled landing requires named checks and a trusted check app")
         self.landing_policy, self.check_app_id = policy, check_app_id
+        self.verify_promotion = verify_promotion
         self.project, self.store = Path(project), store
         self.branch, self.required_checks, self.ci = branch, required_checks, ci
         self.expected_base = None
@@ -381,6 +384,10 @@ class FastForwardPullRequests(GitHubPullRequests):
             policy_error = self.host_policy(pr.head_ref)
             if policy_error or self.policy_snapshot != policy_snapshot:
                 return MergeOutcome(False, reason=policy_error or "hosted_branch_policy_changed")
+            if self.verify_promotion is not None:
+                if self.task_id is None:
+                    return MergeOutcome(False, reason="no_task_for_approved_spec_promotion")
+                self.verify_promotion(self.task_id, expected_head_sha)
             # Recheck after hosted calls: the operator or another writer may have moved
             # the queue, checkout, PR head or base while CI was being observed.
             if self.clock() >= self.deadline:
@@ -447,6 +454,8 @@ def make_merger(
     *,
     policy="hosted",
     check_app_id=None,
+    verify_promotion: Callable[[str, str], None] | None = None,
+    approved_repository: tuple[str, str] | None = None,
     clock=time.time,
     sleeper=time.sleep,
 ):
@@ -456,6 +465,10 @@ def make_merger(
     repository = detect_github_repository(project, "origin")
     if repository is None:
         raise ValueError("fast-forward auto-merge requires an origin GitHub repository")
+    if approved_repository is not None and (
+        repository.owner.casefold(), repository.repo.casefold(),
+    ) != tuple(part.casefold() for part in approved_repository):
+        raise ValueError("origin differs from the GitHub repository that governs approved specifications")
     transport = UrlLibGitHubTransport(_github_token())
     ci = GitHubHostedCI(repository.owner, repository.repo, transport)
     pulls = FastForwardPullRequests(repository.owner, repository.repo, transport, ci)
@@ -468,6 +481,7 @@ def make_merger(
         ci,
         policy=policy,
         check_app_id=check_app_id,
+        verify_promotion=verify_promotion,
         clock=clock,
     )
     pulls.bind_remote()
@@ -522,6 +536,8 @@ def make_merger(
                 return "pending PR observed head, base or ownership changed"
             if pr.state is PRState.MERGED and pr.merge_commit_sha != record.integrated_candidate and not supervisor.facts.is_ancestor(record.integrated_candidate, pr.merge_commit_sha):
                 return "pending PR was not landed as the exact candidate"
+            if verify_promotion is not None:
+                verify_promotion(record.task_id, record.integrated_candidate)
             problem = landing_evidence_problem(store, record.task_id, record.integrated_candidate, project)
             if problem:
                 return problem

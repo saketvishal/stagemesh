@@ -167,7 +167,8 @@ A governed GitHub project can set `planning_gate.plan_approval` to `approved-spe
 current implementation and governing issues, the exact specification commit in the task baseline, and
 the merge by the configured `github:<owner-login>` approver. The planner and independent challenger
 must both produce successful receipts for those inputs. StageMesh rechecks the binding before review,
-integration, and PR publication. Use `operator` for per-plan approval receipts. This is the default.
+integration, and PR publication. Projects that opt into [hosted fast-forward merging](run-window.md#opt-in-fast-forward-merge-and-continue)
+also get a fresh source and approval check at landing. Use `operator` for per-plan approval receipts. This is the default.
 
 The original pin establishes the task's exact specification paths. When those paths change on the
 baseline, StageMesh checks each intervening first-parent change against the exact same-repository PR

@@ -356,7 +356,7 @@ class LandingRecovery:
                 continue
             verify(record, {(Stage.INTEGRATE, "OPEN"), (Stage.DONE, "DONE")})
             self._emit(record.task_id, "resuming verified deferred PR publication before refreshing the complete suffix")
-            def publish(candidate):
+            def publish(candidate, record=record):
                 if candidate.task_id != record.task_id or candidate.integrated_candidate != record.integrated_candidate:
                     raise RuntimeError("deferred publication candidate changed; work retained")
                 verify(record, {(Stage.DONE, "DONE")})
@@ -370,13 +370,15 @@ class LandingRecovery:
                 wave = WaveReport(tasks=[record], staging_ref=STAGING_REF)
                 waves.append(wave)
                 try:
+                    if hooks.verify_publication is not None:
+                        hooks.verify_publication([record])
                     record.pr_url = publish(record)
                 except Exception:
                     _defer_pr_delivery(self.store, record, "interrupted deferred PR publication")
                     raise
                 record.ready_for_merge, record.pr_state, record.landing = True, "OPEN", "pr_opened"
             else:
-                def run(task_id, steps):
+                def run(task_id, steps, record=record):
                     if task_id != record.task_id or steps != 1:
                         raise RuntimeError("deferred publication dispatch changed")
                     from .persistence import Store
@@ -608,7 +610,7 @@ class LandingRecovery:
                     runner = hooks.retarget(state["ref"])
                     original_publish = runner.open_pr
 
-                    def publish(record):
+                    def publish(record, item=item, original_publish=original_publish):
                         self._verify_generation(state, item)
                         state["expected_tip"] = record.integrated_candidate
                         item["replacement_sha"], item["phase"] = record.integrated_candidate, "publishing"
@@ -650,6 +652,8 @@ class LandingRecovery:
                         from .fast_forward import landing_evidence_problem
                         if landing_evidence_problem(self.store, task_id, record.integrated_candidate):
                             raise RuntimeError("replacement lacks fresh exact-candidate evidence")
+                        if not item.get("replacement_url") and runner.verify_publication is not None:
+                            runner.verify_publication([record])
                         record.pr_url = item.get("replacement_url") or publish(record)
                     if record.integrated_candidate != item.get("replacement_sha") or not record.pr_url:
                         raise RuntimeError("replacement publication differs from its recovery journal")

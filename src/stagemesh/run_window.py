@@ -159,6 +159,16 @@ class WindowOptions:
             self.ci_mode = "batch"
 
 
+def _approved_spec_merge_problem(config: StageMeshConfig, mode: str, *, batch_ci: bool) -> str | None:
+    if config.plan_approval != "approved-spec" or mode == "pr_only":
+        return None
+    if mode != "hosted" or config.merging.mode != "hosted":
+        return "approved-spec automatic merging requires project opt-in with merging.mode=hosted"
+    if batch_ci:
+        return "approved-spec automatic merging requires --ci-mode immediate to check each PR separately"
+    return None
+
+
 def resolve_merge_defaults(config: StageMeshConfig, args: Any) -> dict[str, Any]:
     """Explicit command options override reviewed project defaults; required checks accumulate."""
     policy = getattr(args, "merge_policy", None)
@@ -168,8 +178,11 @@ def resolve_merge_defaults(config: StageMeshConfig, args: Any) -> dict[str, Any]
     mode = ("pr_only" if manual else policy or
             ("hosted" if getattr(args, "auto_merge_ff", False) else config.merging.mode))
     automatic = mode != "pr_only"
-    if config.plan_approval == "approved-spec" and automatic:
-        raise ValueError("approved-spec requires PR-only delivery")
+    problem = _approved_spec_merge_problem(
+        config, mode, batch_ci=getattr(args, "ci_mode", None) == "batch" or bool(getattr(args, "batch_ci", False)),
+    )
+    if problem:
+        raise ValueError(problem)
     checks = tuple(dict.fromkeys((*config.merging.required_checks,
         *(c.strip() for c in (getattr(args, "required_checks", "") or "").split(",") if c.strip()))))
     concurrency = args.concurrency if args.concurrency is not None else (1 if automatic else 2)
@@ -935,8 +948,13 @@ def preflight(
     startup_recoveries: list[dict[str, Any]] | None = None,
 ) -> tuple[list[Check], list[dict[str, Any]]]:
     """Everything that must be true before unattended work starts. Returns (checks, executions auto-recovered)."""
-    if config.plan_approval == "approved-spec" and (options.auto_merge_ff or options.integration_mode != INTEGRATION_PR):
-        return [Check("governance", False, "approved-spec requires PR-only delivery", fix="use stagemesh run-window --pr-only")], []
+    if config.plan_approval == "approved-spec" and options.integration_mode != INTEGRATION_PR:
+        return [Check("governance", False, "approved-spec requires PR delivery", fix="use stagemesh run-window --pr-only")], []
+    problem = _approved_spec_merge_problem(
+        config, options.merge_policy if options.auto_merge_ff else "pr_only", batch_ci=options.batch_ci,
+    )
+    if problem:
+        return [Check("governance", False, problem, fix="use stagemesh run-window --pr-only")], []
     checks: list[Check] = []
     if options.auto_merge_ff:
         valid = (options.integration_mode == INTEGRATION_PR and options.open_prs and options.concurrency >= 1
