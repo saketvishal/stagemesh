@@ -2297,10 +2297,10 @@ def test_governed_approved_spec_tests_do_not_reopen_an_unchanged_owner_decision(
 
 @pytest.mark.parametrize("case", [
     "resolved", "mixed", "mixed-advanced", "persisted-advance", "interrupted", "already-reviewed", "compound",
-    "verified-proof-held",
+    "verified-proof-held", "verified-proof-revise", "verified-proof-revise-mixed",
 ])
 def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, case: str,
 ) -> None:
     import stagemesh.planning_execution as execution
 
@@ -2315,15 +2315,21 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     )
     if case == "compound":
         revision_question = f"Confirm which specification revision ({original[:7]} or {effective[:7]}) governs acceptance and choose the retention period."
-    if case == "verified-proof-held":
+    verified_proof = case.startswith("verified-proof-")
+    prior_verdict = "revise" if case.startswith("verified-proof-revise") else "needs-human-decision"
+    if verified_proof:
         revision_question = (
             f"Confirm via the decision register (or an equivalent recorded, reviewed governance entry) whether PR #25 at {effective} "
             f"is a genuine, owner-approved correction to the #46 specification pin, since no local evidence currently corroborates it "
             f"while the original {original[:8]}... pin is independently corroborated elsewhere in the repo."
         )
     owner_question = "Choose the retention period."
-    has_owner_decision = case in {"mixed", "mixed-advanced", "persisted-advance"}
+    has_owner_decision = case in {"mixed", "mixed-advanced", "persisted-advance", "verified-proof-revise-mixed"}
     questions = [revision_question] + ([owner_question] if has_owner_decision else [])
+    prior_findings = (
+        [{"kind": "unsupported-assumption", "summary": "Independently verify the exact Node runtime."}]
+        if prior_verdict == "revise" else []
+    )
     reviewer = tmp_path / "revision-reviewer.py"
     reviewer.write_text(
         "import json, sys\n"
@@ -2332,9 +2338,10 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         "if verified:\n"
         "    assert 'Verified correction: PR #25' in prompt\n"
         f"    assert {effective!r} in prompt and {original!r} in prompt\n"
+        f"    assert all(finding['summary'] in prompt for finding in {prior_findings!r})\n"
         "    payload = {'verdict':'accept','findings':[],'required_decisions':[]}\n"
         "else:\n"
-        f"    payload = {{'verdict':'needs-human-decision','findings':[],'required_decisions':{questions!r}}}\n"
+        f"    payload = {{'verdict':{prior_verdict!r},'findings':{prior_findings!r},'required_decisions':{questions!r}}}\n"
         "print(json.dumps(payload))\n",
         encoding="utf-8",
     )
@@ -2342,6 +2349,8 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     config = json.loads(config_path.read_bytes())
     config["providers"]["planner"]["command"] = shlex.join([sys.executable, str(_script(tmp_path)), "planner"])
     config["providers"]["challenger"]["command"] = shlex.join([sys.executable, str(reviewer)])
+    if prior_verdict == "revise":
+        config["integration_ref"] = "refs/heads/main"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     verify = execution.approved_project_spec
 
@@ -2349,13 +2358,14 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         return replace(verify(*args, **kwargs), handoff="")
 
     with monkeypatch.context() as old:
-        if case == "verified-proof-held":
+        if verified_proof:
             old.setattr(execution, "_verified_correction_answers", lambda *_args: False)
         elif case != "already-reviewed":
             old.setattr(execution, "approved_project_spec", legacy_handoff)
         _, prior = _run(project, "--task", "4", "--max-steps", "1")
     assert prior["stop_reason"] == "REFUSED:planning_gate", prior
     previous = load_planning_challenge(project, "4")
+    assert previous["verdict"] == prior_verdict
     assert previous["required_decisions"] == questions
     staging = effective
     if case in {"mixed-advanced", "persisted-advance"}:
@@ -2370,7 +2380,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
     db = project / ".stagemesh" / "stagemesh.sqlite3"
     with contextlib.closing(Store(db)) as store:
         cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
-        if case == "verified-proof-held":
+        if verified_proof:
             assert planning_execution_receipts(store, "4")["challenger"]["spec_handoff_digest"]
         if case == "persisted-advance":
             store.advance_task_baseline("4", staging, {"task_id": "4", "new_baseline": staging})
@@ -2384,6 +2394,11 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
                 assert load_planning_challenge(project, "4") == previous
             return
         assert selected == ["4"], skipped
+        if prior_verdict == "revise":
+            capsys.readouterr()
+            cli_module.main(["--project", str(project), "run-window", "--plan", "--pr-only", "--no-progress", "--json"])
+            preview = json.loads(capsys.readouterr().out)
+            assert preview["would_run"] == ["4"], json.dumps(preview, indent=2)
         if case == "interrupted":
             def interrupted_publish(*args):
                 raise PlanningExecutionError("planning_artifact_publish_failed", "interrupted after recording the recheck")
@@ -2394,7 +2409,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
             assert "interrupted after recording the recheck" in result["message"], result
             assert load_planning_challenge(project, "4") == previous
 
-        if case == "mixed-advanced":
+        if case == "mixed-advanced" or prior_verdict == "revise":
             advances: list[str] = []
 
             def run_child(task_id, max_steps):
@@ -2433,7 +2448,7 @@ def test_governed_approved_spec_rechecks_a_legacy_revision_hold_once(
         assert len(list(store.task_audit_events(CHALLENGER_RECEIPT, "4"))) == 2
         history = project / ".stagemesh" / "planning" / "history"
         assert previous in [json.loads(file.read_bytes()) for file in history.glob("*.previous.json")]
-        if case == "mixed":
+        if case in {"mixed", "verified-proof-revise-mixed"}:
             _, result = _run(project, "--task", "4", "--max-steps", "1")
             assert result["stop_reason"] == "REFUSED:planning_gate", result
             assert owner_question in result["message"] and revision_question not in result["message"]
