@@ -386,7 +386,11 @@ def test_cli_human_plan_compacts_left_alone_tasks(
     assert report.read_text(encoding="utf-8") == '{"status":"complete"}'
 
 
-def test_unscoped_cli_window_holds_unavailable_github_source_only(tmp_path: Path, capsys, monkeypatch) -> None:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_unscoped_cli_window_holds_unavailable_github_source_only(tmp_path: Path, capsys, monkeypatch, interrupted: bool) -> None:
+    from contextlib import contextmanager
+    from http.client import IncompleteRead
+
     from test_run_ready import FAKE_CONTRACT, _project
 
     from stagemesh.persistence import Store
@@ -398,19 +402,51 @@ def test_unscoped_cli_window_holds_unavailable_github_source_only(tmp_path: Path
     })
     (project / ".stagemesh" / "contracts" / "101.json").write_text(json.dumps(FAKE_CONTRACT), encoding="utf-8")
     github_tasks = [DiscoveredTask("github", "101", "Update tracked inventory")]
-    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda self: (github_tasks, "OK", None))
     store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
     store.migrate()
     try:
-        cli_module._sync_all_sources(store, project, cli_module.load_config(project), None)
+        with monkeypatch.context() as initial:
+            initial.setattr(GitHubApiIssueSource, "discover", lambda self: (github_tasks, "OK", None))
+            cli_module._sync_all_sources(store, project, cli_module.load_config(project), None)
     finally:
         store.close()
     argv = ["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--plan", "--json"]
-    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda self: ([], "UNKNOWN", None))
-    cli_module.main(argv)
-    held = json.loads(capsys.readouterr().out)
+    with monkeypatch.context() as unavailable:
+        if interrupted:
+            class IncompleteIssuePage:
+                def read(self):
+                    raise IncompleteRead(b"[{", 20)
+
+            @contextmanager
+            def broken_page(*_args, **_kwargs):
+                yield IncompleteIssuePage()
+
+            unavailable.setattr("urllib.request.urlopen", broken_page)
+        else:
+            unavailable.setattr(GitHubApiIssueSource, "discover", lambda self: ([], "UNKNOWN", None))
+        cli_module.main(argv)
+        held = json.loads(capsys.readouterr().out)
+        if interrupted:
+            rig = Rig(project)
+            run = rw.run_window
+
+            def offline_window(*args, **kwargs):
+                return run(*args, **kwargs, runtime=FRESH, list_prs=None, provider_check=OK_PROVIDERS)
+
+            unavailable.setattr(cli_module, "_wave_hooks", lambda *_args, **_kwargs: rig.hooks())
+            unavailable.setattr(rw, "run_window", offline_window)
+            unavailable.setattr("stagemesh.task_sources.time.sleep", lambda _seconds: None)
+            report_path = tmp_path / "outage.json"
+            cli_module.main([*(arg for arg in argv if arg != "--plan"), "--no-progress", "--report", str(report_path)])
+            live = json.loads(capsys.readouterr().out)
+            assert rig.runs == ["local-task"]
+            assert "after 3 attempts" in live["not_selected"]["101"]
+            assert json.loads(report_path.read_text(encoding="utf-8"))["not_selected"] == live["not_selected"]
     assert held["would_run"] == ["local-task"]
-    assert "unavailable (UNKNOWN)" in held["left_alone"]["101"]
+    reason = held["left_alone"]["101"]
+    assert "unavailable (UNKNOWN)" in reason
+    if interrupted:
+        assert "page 1" in reason and "after 3 attempts" in reason
     assert "rerun stagemesh run-window" in held["left_alone"]["101"]
 
     monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda self: (github_tasks, "OK", None))

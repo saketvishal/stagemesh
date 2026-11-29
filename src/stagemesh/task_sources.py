@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from http.client import IncompleteRead
 from pathlib import Path
 
 from .audit import record_audit
@@ -28,6 +29,8 @@ from .retry import RetryRegistry
 
 _VISIBLE_CODE_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 _COMPLETED_SPEC_LINK = r"\(\[merged PR #(?P<pr>[1-9][0-9]*)\]\(https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/pull/(?P=pr)\)\)"
+_ISSUE_PAGE_ATTEMPTS = 3
+_INTERRUPTED_ISSUE_READ = (IncompleteRead, ConnectionError, TimeoutError)
 
 
 class TaskSourceValidationError(ValueError):
@@ -173,8 +176,10 @@ class GitHubApiIssueSource:
         self.repo = repo
         self.token = token
         self.now = time.time() if now is None else now
+        self.last_error: str | None = None
 
     def discover(self) -> tuple[list[DiscoveredTask], str, float | None]:
+        self.last_error = None
         discovered = []
         page = 1
         while True:
@@ -186,8 +191,7 @@ class GitHubApiIssueSource:
                 },
             )
             try:
-                with urllib.request.urlopen(request, timeout=20) as response:
-                    issues = json.loads(response.read().decode("utf-8"))
+                issues = json.loads(_read_github_issue_page(request).decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 if exc.code in {403, 429}:
                     retry_after = exc.headers.get("Retry-After")
@@ -195,6 +199,12 @@ class GitHubApiIssueSource:
                 if exc.code in {401, 404}:
                     return [], "STALE", None
                 raise
+            except _INTERRUPTED_ISSUE_READ as exc:
+                self.last_error = (
+                    f"issue list page {page} transfer interrupted after {_ISSUE_PAGE_ATTEMPTS} attempts "
+                    f"({type(exc).__name__})"
+                )
+                return [], "UNKNOWN", None
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return [], "UNKNOWN", None
             if not isinstance(issues, list):
@@ -208,6 +218,17 @@ class GitHubApiIssueSource:
                 break
             page += 1
         return ([task for task in discovered if task is not None], "OK", None)
+
+
+def _read_github_issue_page(request: urllib.request.Request) -> bytes:
+    for attempt in range(1, _ISSUE_PAGE_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.read()
+        except _INTERRUPTED_ISSUE_READ:
+            time.sleep(0.25 * attempt)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return response.read()
 
 
 class ConfiguredGitHubTaskSource:
@@ -240,11 +261,12 @@ class ConfiguredGitHubTaskSource:
         self.last_status = status
         if status != "OK":
             self.last_error = f"github task source {self.name} unavailable ({status})"
-            print(
-                f"warning: github task source {self.name} unavailable ({status}); "
-                "set STAGEMESH_GITHUB_TOKEN for private repositories",
-                file=sys.stderr,
-            )
+            if self.source.last_error is not None:
+                self.last_error += f": {self.source.last_error}"
+            fix = "check GitHub access and rerun stagemesh run-window"
+            if status == "STALE":
+                fix = "set STAGEMESH_GITHUB_TOKEN for private repositories"
+            print(f"warning: {self.last_error}; {fix}", file=sys.stderr)
             return []
         self.last_error = None
         if not self.labels and not self.excluded_labels:

@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from http.client import IncompleteRead
 
 import pytest
 from autonomy_support import commit, git, init_repo
@@ -424,7 +425,8 @@ def test_unavailable_github_source_warns_instead_of_looking_empty(capsys):
     assert "unavailable (STALE)" in capsys.readouterr().err
 
 
-def test_github_api_issue_source_paginates_all_issue_states(monkeypatch):
+@pytest.mark.parametrize("interruptions", [0, 1, 3])
+def test_github_api_issue_source_paginates_all_issue_states(monkeypatch, interruptions):
     calls = []
     page_one = [
         {"number": i, "title": f"closed {i}", "state": "closed", "labels": []}
@@ -441,18 +443,27 @@ def test_github_api_issue_source_paginates_all_issue_states(monkeypatch):
 
     def fake_urlopen(request, timeout):
         assert timeout == 20
-        calls.append(request.full_url)
-        page = page_one if request.full_url.endswith("page=1") else page_two
-        return _JsonResponse(page)
+        page = 1 if request.full_url.endswith("page=1") else 2
+        calls.append(page)
+        if page == 1:
+            return _JsonResponse(page_one)
+        return _JsonResponse(page_two, interrupted=calls.count(2) <= interruptions)
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("stagemesh.task_sources.time.sleep", lambda _seconds: None)
 
-    tasks, status, retry_after = GitHubApiIssueSource("example", "repo").discover()
+    source = GitHubApiIssueSource("example", "repo")
+    tasks, status, retry_after = source.discover()
 
-    assert status == "OK"
     assert retry_after is None
-    assert [task.source_id for task in tasks][-1] == "148"
-    assert len(calls) == 2
+    if interruptions == 3:
+        assert calls == [1, 2, 2, 2]
+        assert tasks == [] and status == "UNKNOWN"
+        assert "page 2" in source.last_error and "after 3 attempts" in source.last_error
+    else:
+        assert calls == [1] + [2] * (interruptions + 1)
+        assert status == "OK" and source.last_error is None
+        assert [task.source_id for task in tasks] == [str(i) for i in range(1, 101)] + ["148"]
 
 
 def test_syncing_closed_github_issue_retires_local_task_from_auto_selection(tmp_path):
@@ -897,8 +908,9 @@ def _store(tmp_path) -> Store:
 
 
 class _JsonResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, *, interrupted=False):
         self.payload = payload
+        self.interrupted = interrupted
 
     def __enter__(self):
         return self
@@ -907,6 +919,8 @@ class _JsonResponse:
         return False
 
     def read(self):
+        if self.interrupted:
+            raise IncompleteRead(b"[{", 20)
         return json.dumps(self.payload).encode("utf-8")
 
 
