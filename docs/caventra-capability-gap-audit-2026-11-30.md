@@ -4,7 +4,7 @@ Status: **COMPLETE READ-ONLY AUDIT**
 
 This audit freezes the current Caventra implementation/spec workload and compares it with StageMesh main at c814b3835e7c52d4d08f7216e9844fff6a859884 (merge of [PR #873](https://github.com/saketvishal/stagemesh/pull/873)). It is the prerequisite analysis requested before more StageMesh remediation or Caventra implementation. It does not dispatch a Caventra task, call a paid provider, run the ten-task qualification, or modify Caventra product code.
 
-The result is not “StageMesh is missing everything.” Major lifecycle components exist. The blocking problem is that the whole Caventra queue is not yet admitted and qualified as one computed system. Two verified product gaps remain on StageMesh main: delegated-parent/child admission is not modeled, and objective verdicts are not connected to delivery. Several other controls are implemented but incomplete for this workload or exist only in stale draft PRs.
+The result is not “StageMesh is missing everything.” Major lifecycle components exist. The blocking problem is that the whole Caventra queue is not yet admitted and qualified as one computed system. Three verified product gaps remain on StageMesh main: there is no queue-wide pre-dispatch workload scanner, delegated-parent/child admission is not modeled, and objective verdicts are not connected to delivery. Several other controls are implemented but incomplete for this workload or exist only in stale draft PRs.
 
 ## Inspection identity and source order
 
