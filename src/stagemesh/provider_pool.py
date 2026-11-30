@@ -288,7 +288,7 @@ class ProviderPool:
                     verdicts.append(Verdict(name, False, recent))
                 elif (
                     self.require_live_acceptance
-                    and (live := live_provider_readiness(store, name, capability, ttl_seconds=self.live_acceptance_ttl_seconds))[0] is False
+                    and (live := live_provider_readiness(store, name, capability, ttl_seconds=self.live_acceptance_ttl_seconds, adapter=adapter))[0] is False
                     and (self.block_unproven or not _optional_live_acceptance_reason(live[1]))
                 ):
                     verdicts.append(Verdict(name, False, live[1]))

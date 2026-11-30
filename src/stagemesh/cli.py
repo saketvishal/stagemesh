@@ -4900,11 +4900,11 @@ def command_capacity(args: argparse.Namespace) -> int:
                 "max_concurrency": _provider_max_concurrency(config, adapter.name),
                 "live_acceptance": "not_run" if _latest_live_acceptance_payload(store, adapter.name) is None else "recorded",
                 "live_status": live_acceptance_status(
-                    store, adapter.name, "code" if "code" in adapter.capabilities else "review", ttl_seconds=config.live_acceptance_ttl_seconds
+                    store, adapter.name, "code" if "code" in adapter.capabilities else "review", ttl_seconds=config.live_acceptance_ttl_seconds, adapter=adapter
                 ),
                 "live_readiness": {
-                    IMPLEMENT: _live_readiness(store, adapter.name, "code", config.live_acceptance_ttl_seconds) if "code" in adapter.capabilities else "not_applicable",
-                    REVIEW: _live_readiness(store, adapter.name, "review", config.live_acceptance_ttl_seconds) if "review" in adapter.capabilities else "not_applicable",
+                    IMPLEMENT: _live_readiness(store, adapter.name, "code", config.live_acceptance_ttl_seconds, adapter=adapter) if "code" in adapter.capabilities else "not_applicable",
+                    REVIEW: _live_readiness(store, adapter.name, "review", config.live_acceptance_ttl_seconds, adapter=adapter) if "review" in adapter.capabilities else "not_applicable",
                 },
                 "operator_pause": {"paused": is_provider_paused(store, adapter.name)},
                 "recent_use": {
@@ -5346,8 +5346,10 @@ def _provider_max_concurrency(config, provider: str) -> int:
     return config.parallel.provider_max_concurrency
 
 
-def _live_readiness(store: Store, provider: str, capability: str, ttl_seconds: float | None = None) -> dict[str, object]:
-    ready, reason = live_provider_readiness(store, provider, capability, ttl_seconds=ttl_seconds)
+def _live_readiness(
+    store: Store, provider: str, capability: str, ttl_seconds: float | None = None, *, adapter: object | None = None,
+) -> dict[str, object]:
+    ready, reason = live_provider_readiness(store, provider, capability, ttl_seconds=ttl_seconds, adapter=adapter)
     return {"ready": ready, "reason": reason}
 
 

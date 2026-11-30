@@ -28,10 +28,10 @@ of these states for each provider:
 
 | State | Meaning |
 | --- | --- |
-| `missing` | No live acceptance result has been recorded for the provider. |
+| `missing` | No live acceptance result has been recorded, or the historical receipt does not identify the stage command. |
 | `failed` | The latest recorded live acceptance result did not pass. StageMesh treats this as a real provider readiness problem. |
-| `stale` | The latest passing result is older than the configured freshness window. The provider has proven live behavior before, but the proof is no longer fresh. |
-| `passing` | The provider has a passing live acceptance result inside the freshness window. |
+| `stale` | The latest passing result is older than the configured freshness window, or its stage command or resolved executable location changed. The reason distinguishes these cases. |
+| `passing` | The provider has a passing live acceptance result inside the freshness window bound to the current stage command. |
 | `retry_due` | A temporary provider failure is older than its retry interval. A real window rechecks it before routing work; expiry alone is not a pass. |
 
 The freshness window is controlled by `routing.live_acceptance_ttl_seconds`. The default is 7 days.
@@ -48,6 +48,12 @@ do not duplicate the same provider check.
 Live acceptance is optional during normal operation. By default, `missing` and `stale` states are informational: they tell operators what
 evidence is absent or old without blocking release-unrelated work. A recorded `failed` live check is different; StageMesh skips that
 provider until a later live acceptance run passes.
+
+A known command mismatch is also refused by normal queue routing: it cannot reuse a different command's passing result.
+Legacy receipts without command identity remain informational in normal mode and unproven in strict mode. Run a fresh live
+acceptance check to establish current evidence. Command fingerprints contain only a SHA-256 digest, not raw command arguments.
+They bind exact arguments and the resolved executable location; they do not attest binary contents, settings changed in place,
+authentication, or host security policy. An unchanged command can still fail later, and those failures remain independently enforced.
 
 Release-mode commands can make live acceptance required:
 
@@ -67,3 +73,7 @@ StageMesh still judges independence by the provider name, so a provider that imp
 under a different stage command. `stagemesh capacity`, `stagemesh config` and `stagemesh doctor` show which command applies to each stage
 and whether it is the default command or a stage override. See the provider configuration section in the README for the full command
 syntax.
+
+Receipts are bound separately to implementation and review commands. Changing only the review command leaves valid implementation
+evidence intact. Strict doctor readiness checks both served stages, so a passing implementation check cannot hide stale review evidence.
+If the effective command changes during the smoke check, that stage receives no command-bound proof.

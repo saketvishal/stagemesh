@@ -17,7 +17,11 @@ from stagemesh.execution import ExecutionResult
 from stagemesh.git import GitWorkspace
 from stagemesh.integration import Integrator
 from stagemesh.persistence import Store
-from stagemesh.provider_acceptance import LiveProviderSmokeResult, record_live_provider_acceptance
+from stagemesh.provider_acceptance import (
+    LiveProviderSmokeResult,
+    provider_command_fingerprint,
+    record_live_provider_acceptance,
+)
 from stagemesh.provider_pool import (
     IMPLEMENT,
     REVIEW,
@@ -667,6 +671,7 @@ def test_live_acceptance_failure_makes_configured_provider_ineligible(tmp_path: 
             True,
             True,
             None,
+            command_fingerprints={stage: provider_command_fingerprint(rig.pool.adapters["provider-b"], stage) for stage in ("code", "review")},
         ),
     )
 
@@ -677,7 +682,7 @@ def test_live_acceptance_failure_makes_configured_provider_ineligible(tmp_path: 
     assert verdicts["provider-b"].eligible is True
 
 
-def _live_result(provider: str, passed: bool) -> LiveProviderSmokeResult:
+def _live_result(provider: str, passed: bool, adapter=None) -> LiveProviderSmokeResult:
     return LiveProviderSmokeResult(
         status="PASS" if passed else "FAIL",
         provider=provider,
@@ -690,6 +695,9 @@ def _live_result(provider: str, passed: bool) -> LiveProviderSmokeResult:
         review_ready=passed,
         review_json_ok=passed,
         failure_reason=None if passed else "provider_timeout",
+        command_fingerprints={} if adapter is None else {
+            stage: provider_command_fingerprint(adapter, stage) for stage in ("code", "review")
+        },
     )
 
 
@@ -709,7 +717,7 @@ def test_live_acceptance_is_ignored_unless_the_pool_is_asked_to_check_it(tmp_pat
 def test_default_queue_mode_skips_only_a_recorded_live_failure_and_keeps_never_checked_providers(tmp_path: Path) -> None:
     rig = Rig(tmp_path, {"failed": "ok", "unproven": "ok", "proven": "ok"}, require_live_acceptance=True, block_unproven=False)
     record_live_provider_acceptance(rig.store, _live_result("failed", False))
-    record_live_provider_acceptance(rig.store, _live_result("proven", True))
+    record_live_provider_acceptance(rig.store, _live_result("proven", True, rig.pool.adapters["proven"]))
 
     verdicts = _verdicts(rig)
 
@@ -763,7 +771,7 @@ def test_implementation_only_failure_does_not_poison_review_routing(
 def test_required_mode_refuses_a_provider_with_no_passing_live_check_and_says_what_to_run(tmp_path: Path) -> None:
     rig = Rig(tmp_path, {"failed": "ok", "unproven": "ok", "proven": "ok"}, require_live_acceptance=True, block_unproven=True)
     record_live_provider_acceptance(rig.store, _live_result("failed", False))
-    record_live_provider_acceptance(rig.store, _live_result("proven", True))
+    record_live_provider_acceptance(rig.store, _live_result("proven", True, rig.pool.adapters["proven"]))
 
     verdicts = _verdicts(rig)
 
@@ -792,7 +800,7 @@ def test_cooldown_and_missing_cli_still_apply_and_are_named_differently_from_liv
         block_unproven=block_unproven,
     )
     for name in ("cooling", "fine"):
-        record_live_provider_acceptance(rig.store, _live_result(name, True))
+        record_live_provider_acceptance(rig.store, _live_result(name, True, rig.pool.adapters[name]))
     rig.pool.record_failure(rig.store, IMPLEMENT, TASK, "cooling", "quota_rate_limit")
 
     verdicts = _verdicts(rig)
