@@ -223,7 +223,16 @@ def build_readiness(
         adapter = adapters.get(name)
         capability = "code" if adapter is None or "code" in adapter.capabilities else "review"
         stage_capacity = None if adapter is None else adapter.check_stage_capacity(capability)
-        live = live_acceptance_status(store, name, capability, ttl_seconds=config.live_acceptance_ttl_seconds)
+        live = live_acceptance_status(store, name, capability, ttl_seconds=config.live_acceptance_ttl_seconds, adapter=adapter)
+        live_stages = {
+            stage: live_acceptance_status(
+                store, name, stage, ttl_seconds=config.live_acceptance_ttl_seconds, adapter=adapter,
+            )
+            for stage in ("code", "review")
+            if adapter is not None and stage in adapter.capabilities
+        }
+        # A passing implementation check cannot hide a changed review command.
+        live = next((item for item in live_stages.values() if item["state"] != LIVE_PASSING), live)
         cooldown = cooldowns.get(name)
         operator_paused = is_provider_paused(store, name)
         # Strict mode (release gating) requires a fresh passing live check; otherwise a missing one is only information.
@@ -237,6 +246,7 @@ def build_readiness(
                 "command_available": None if adapter is None else adapter.check_capacity() == CapacityKind.AVAILABLE,
                 "stage_capacity": stage_capacity,
                 "live_acceptance": live,
+                "live_acceptance_stages": live_stages,
                 "operator_pause": {"paused": operator_paused},
                 "cooldown": None
                 if cooldown is None

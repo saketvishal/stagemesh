@@ -23,6 +23,7 @@ from stagemesh.provider_acceptance import (
     DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS,
     LiveProviderSmokeResult,
     live_provider_readiness,
+    provider_command_fingerprint,
     record_live_provider_acceptance,
     run_live_provider_smoke,
     run_provider_acceptance,
@@ -701,6 +702,8 @@ def test_capacity_strict_mode_fails_closed_on_stale_live_acceptance(tmp_path: Pa
             True,
             None,
         ).to_payload()
+        adapter = RuntimeCommandAdapter("smoke", (sys.executable, str(tmp_path / "provider.py")), frozenset({"review"}))
+        payload["command_fingerprints"] = {"review": provider_command_fingerprint(adapter, "review")}
         payload["checked_at"] = time.time() - DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS - 1
         store.add_audit_event("provider.live_acceptance", payload)
     finally:
@@ -734,3 +737,97 @@ def test_live_acceptance_keyword_is_only_passed_to_the_coordinator_builder_when_
     assert strict == {"live_acceptance": cli_module.LIVE_ACCEPTANCE_REQUIRED}
     with pytest.raises(TypeError):
         old_signature_builder(None, None, None, None, None, None, parallel="wiring", **queue_default)  # only queue runs pass it
+
+
+def test_capacity_rejects_changed_review_command_after_passing_smoke(tmp_path: Path) -> None:
+    """A working old reviewer must not qualify its callable but broken replacement."""
+    project = _smoke_project(tmp_path)
+    adapter = RuntimeCommandAdapter("smoke", (sys.executable, str(tmp_path / "provider.py")), frozenset({"review"}))
+    result = run_live_provider_smoke(adapter, timeout_seconds=10)
+    assert result.status == "PASS"
+    database = project / ".stagemesh" / "stagemesh.sqlite3"
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        record_live_provider_acceptance(store, result)
+    assert _review_verdict(_capacity_json(project, "--require-live-acceptance"))["eligible"]
+
+    broken = tmp_path / "replacement.py"
+    broken.write_text("raise SystemExit(19)\n", encoding="utf-8")
+    assert subprocess.run([sys.executable, str(broken)], check=False).returncode == 19
+    config_path = project / ".stagemesh" / "config.json"
+    config = json.loads(config_path.read_text())
+    config["providers"]["smoke"]["review_command"] = shlex.join([sys.executable, str(broken)])
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    # Reopened store and rebuilt adapters model process restart, not cached state.
+    for flags in [(), ("--require-live-acceptance",)]:
+        data = _capacity_json(project, *flags)
+        verdict = _review_verdict(data)
+        assert verdict["eligible"] is False
+        assert verdict["reason"].startswith("live_acceptance_command_changed")
+        assert data["providers"][0]["live_status"]["state"] == "stale"
+
+    replacement = RuntimeCommandAdapter("smoke", (sys.executable, str(broken)), frozenset({"review"}))
+    failed = run_live_provider_smoke(replacement, timeout_seconds=10)
+    assert failed.status == "FAIL"
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        record_live_provider_acceptance(store, failed)
+    assert not _review_verdict(_capacity_json(project, "--require-live-acceptance"))["eligible"]
+    broken.write_text("print('{\"decision\":\"PASS\"}')\n", encoding="utf-8")
+    refreshed = run_live_provider_smoke(replacement, timeout_seconds=10)
+    assert refreshed.status == "PASS"
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        record_live_provider_acceptance(store, refreshed)
+    assert _review_verdict(_capacity_json(project, "--require-live-acceptance"))["eligible"]
+
+
+def test_command_receipt_is_stage_specific_and_legacy_receipts_are_unproven(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    original = RuntimeCommandAdapter("stages", (sys.executable, "-c", "pass"))
+    receipt = LiveProviderSmokeResult(
+        "PASS", "stages", ExecutionStatus.SUCCEEDED, "candidate", True, True, True,
+        True, True, True, None,
+        command_fingerprints={stage: provider_command_fingerprint(original, stage) for stage in ("code", "review")},
+    )
+    changed = replace(original, review_command=(sys.executable, "-c", "raise SystemExit(19)"))
+    with contextlib.closing(Store(tmp_path / "state.sqlite3")) as store:
+        store.migrate()
+        record_live_provider_acceptance(store, receipt)
+        assert live_provider_readiness(store, "stages", "code", adapter=changed)[0]
+        assert live_provider_readiness(store, "stages", "review", adapter=changed)[1].startswith("live_acceptance_command_changed")
+        record_live_provider_acceptance(store, replace(receipt, command_fingerprints={}))
+        assert live_provider_readiness(store, "stages", "code", adapter=original)[1].startswith("live_acceptance_unproven")
+
+
+def test_command_fingerprint_preserves_arguments_case_and_executable_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from stagemesh import provider_acceptance
+
+    adapter = RuntimeCommandAdapter("command", (sys.executable, "-c", "print('Value')"))
+    initial = provider_command_fingerprint(adapter, "review")
+    assert initial and len(initial) == 64
+    assert provider_command_fingerprint(replace(adapter, command=(sys.executable, "-c", "print('value')")), "review") != initial
+    # Same configured argv resolving to another binary must invalidate the receipt.
+    monkeypatch.setattr(provider_acceptance.shutil, "which", lambda _name: str(tmp_path / "other-python"))
+    assert provider_command_fingerprint(adapter, "review") != initial
+
+
+def test_smoke_does_not_bind_a_command_that_changes_during_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stagemesh import provider_acceptance
+
+    class ChangingAdapter:
+        name = "changing"
+        command = (sys.executable, "-c", "pass")
+
+    adapter = ChangingAdapter()
+
+    def run(*_args, **_kwargs):
+        adapter.command = (sys.executable, "-c", "raise SystemExit(19)")
+        return LiveProviderSmokeResult("PASS", adapter.name, ExecutionStatus.SUCCEEDED,
+                                       "candidate", True, True, True, True, True, True, None)
+
+    monkeypatch.setattr(provider_acceptance, "_run_live_provider_smoke", run)
+    assert run_live_provider_smoke(adapter).command_fingerprints == {}

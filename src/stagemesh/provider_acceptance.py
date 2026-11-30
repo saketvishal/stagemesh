@@ -4,12 +4,13 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,7 @@ class LiveProviderSmokeResult:
     failure_reason: str | None
     timed_out: bool = False
     timeout_seconds: float | None = None
+    command_fingerprints: dict[str, str] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -97,7 +99,29 @@ class LiveProviderSmokeResult:
             "timed_out": self.timed_out,
             "timeout_seconds": self.timeout_seconds,
             "checked_at": time.time(),
+            "command_fingerprints": dict(self.command_fingerprints),
         }
+
+
+def provider_command_fingerprint(adapter: object, capability: str) -> str | None:
+    """Bind readiness to exact stage argv and executable location without saving either."""
+    command_for = getattr(adapter, "command_for", None)
+    command = command_for(capability) if callable(command_for) else getattr(adapter, "command", None)
+    if not isinstance(command, (tuple, list)) or not command or not command[0] or not all(
+        isinstance(part, str) for part in command
+    ):
+        return None
+    executable = shutil.which(command[0])
+    if executable is None:
+        return None
+    identity = {"version": 1, "capability": capability, "argv": list(command),
+                "executable": str(Path(executable).resolve())}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _smoke_command_fingerprints(adapter: object) -> dict[str, str]:
+    return {capability: fingerprint for capability in ("code", "review")
+            if (fingerprint := provider_command_fingerprint(adapter, capability)) is not None}
 
 
 def run_provider_acceptance(store: Store, project: Path) -> ProviderAcceptanceResult:
@@ -170,10 +194,16 @@ def run_live_provider_smoke(
     """
     from . import provider_authorization
 
+    before = _smoke_command_fingerprints(adapter)
     if getattr(adapter, "denied", None):
-        return _run_live_provider_smoke(adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp, should_stop=should_stop)
-    with provider_authorization.pre_authorized([adapter.name]):
-        return _run_live_provider_smoke(adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp, should_stop=should_stop)
+        result = _run_live_provider_smoke(adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp, should_stop=should_stop)
+    else:
+        with provider_authorization.pre_authorized([adapter.name]):
+            result = _run_live_provider_smoke(adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp, should_stop=should_stop)
+    after = _smoke_command_fingerprints(adapter)
+    stable = {capability: fingerprint for capability, fingerprint in before.items()
+              if after.get(capability) == fingerprint}
+    return replace(result, command_fingerprints=stable)
 
 
 def _run_live_provider_smoke(
@@ -437,7 +467,8 @@ def refresh_expired_quota_checks(
 
 
 def live_provider_readiness(
-    store: Store, provider: str, capability: str, *, ttl_seconds: float | None = None
+    store: Store, provider: str, capability: str, *, ttl_seconds: float | None = None,
+    adapter: object | None = None,
 ) -> tuple[bool, str]:
     payload = _latest_live_acceptance_payload(store, provider)
     if payload is None:
@@ -475,9 +506,25 @@ def live_provider_readiness(
     if capability not in {"code", "review"} and payload.get("status") != "PASS":
         reason = str(payload.get("failure_reason") or "live_acceptance_failed")
         return False, f"live_acceptance_failed: {reason}"
+    if adapter is not None:
+        identity_error = _live_command_error(payload, adapter, provider, capability)
+        if identity_error is not None:
+            return False, identity_error
     if _live_acceptance_is_stale(payload, ttl_seconds=ttl_seconds):
         return False, "live_acceptance_stale: run stagemesh provider-acceptance --live --provider " + provider
     return True, "live_acceptance_passed"
+
+
+def _live_command_error(payload: dict[str, Any], adapter: object, provider: str, capability: str) -> str | None:
+    fingerprints = payload.get("command_fingerprints")
+    saved = fingerprints.get(capability) if isinstance(fingerprints, dict) else None
+    next_action = "run stagemesh provider-acceptance --live --provider " + provider
+    if not isinstance(saved, str) or len(saved) != 64:
+        return "live_acceptance_unproven: the saved check is not bound to the current command; " + next_action
+    current = provider_command_fingerprint(adapter, capability)
+    if current is None or saved != current:
+        return "live_acceptance_command_changed: the stage command or executable changed; " + next_action
+    return None
 
 
 def _live_acceptance_is_stale(payload: dict[str, Any], *, now: float | None = None, ttl_seconds: float | None = None) -> bool:
@@ -493,15 +540,20 @@ LIVE_RETRY_DUE = "retry_due"
 
 
 def live_acceptance_status(
-    store: Store, provider: str, capability: str = "code", *, ttl_seconds: float | None = None, now: float | None = None
+    store: Store, provider: str, capability: str = "code", *, ttl_seconds: float | None = None, now: float | None = None,
+    adapter: object | None = None,
 ) -> dict[str, Any]:
     """The last live check for a provider as one of missing / failed / stale / passing, with its age and the TTL in force."""
     ttl = DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
     payload = _latest_live_acceptance_payload(store, provider)
-    ready, reason = live_provider_readiness(store, provider, capability, ttl_seconds=ttl_seconds)
+    ready, reason = live_provider_readiness(store, provider, capability, ttl_seconds=ttl_seconds, adapter=adapter)
     state = LIVE_PASSING if ready else LIVE_MISSING if payload is None else LIVE_STALE if reason.startswith("live_acceptance_stale") else LIVE_FAILED
     if reason.startswith("live_acceptance_retry_due"):
         state = LIVE_RETRY_DUE
+    elif reason.startswith("live_acceptance_unproven"):
+        state = LIVE_MISSING
+    elif reason.startswith("live_acceptance_command_changed"):
+        state = LIVE_STALE
     checked_at = None if payload is None else payload.get("checked_at")
     current = time.time() if now is None else now
     age = None if not isinstance(checked_at, (int, float)) else max(0.0, current - float(checked_at))

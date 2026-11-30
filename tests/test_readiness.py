@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -332,11 +334,11 @@ def test_doctor_prints_and_exports_the_readiness_section_without_touching_github
 # --- live acceptance readiness -------------------------------------------------------------------------------------------------------
 
 
-def _record_live(store, provider: str, *, passed: bool, age_seconds: float = 0.0) -> None:
+def _record_live(store, provider: str, *, passed: bool, age_seconds: float = 0.0, adapter=None) -> None:
     import time
 
     from stagemesh.domain import ExecutionStatus
-    from stagemesh.provider_acceptance import LiveProviderSmokeResult
+    from stagemesh.provider_acceptance import LiveProviderSmokeResult, provider_command_fingerprint
 
     payload = LiveProviderSmokeResult(
         "PASS" if passed else "FAIL",
@@ -351,6 +353,8 @@ def _record_live(store, provider: str, *, passed: bool, age_seconds: float = 0.0
         passed,  # review_json_ok
         None if passed else "provider_timeout",
     ).to_payload()
+    if adapter is not None:
+        payload["command_fingerprints"] = {stage: provider_command_fingerprint(adapter, stage) for stage in ("code", "review")}
     payload["checked_at"] = time.time() - age_seconds
     store.add_audit_event("provider.live_acceptance", payload)
 
@@ -400,6 +404,7 @@ def test_missing_live_checks_are_informational_by_default_and_fail_closed_in_str
     monkeypatch.setattr(readiness, "active_cooldowns", lambda store, seconds: [])
     store, project = make_store(tmp_path, ["T-1"])
     _with_origin(tmp_path, project)
+    adapters = _configured_test_adapters(project)
     config = cli_module.load_config(project)
 
     relaxed = readiness.build_readiness(store, project, config, list_prs=None, runtime=FRESH)
@@ -412,7 +417,7 @@ def test_missing_live_checks_are_informational_by_default_and_fail_closed_in_str
     assert "informational" in relaxed_text and "REQUIRED (strict)" in strict_text
 
     for name in (item["provider"] for item in strict["providers"]):
-        _record_live(store, name, passed=True)
+        _record_live(store, name, passed=True, adapter=adapters[name])
     passing = readiness.build_readiness(store, project, config, list_prs=None, runtime=FRESH, strict_live=True)
     assert passing["verdict"] == "ready" and all(item["live_acceptance"]["state"] == "passing" for item in passing["providers"])
 
@@ -428,8 +433,9 @@ def test_doctor_strict_live_exits_nonzero_but_the_default_does_not(tmp_path: Pat
 
 def test_a_cooling_provider_does_not_block_the_others_and_capacity_shows_live_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     store, project = make_store(tmp_path, ["T-1"])
+    adapters = _configured_test_adapters(project)
     for name in ("codex", "claude", "agy"):
-        _record_live(store, name, passed=True)
+        _record_live(store, name, passed=True, adapter=adapters[name])
     store.close()
     monkeypatch.setattr(
         cli_module,
@@ -617,3 +623,35 @@ def test_a_short_provider_cooldown_stays_real_work_and_becomes_actionable_when_i
 
     expired = _cooldown_ledger(tmp_path / "expired", monkeypatch, remaining=-10)["ledger"]
     assert expired["parked_cooldown"] == 0 and "T-cool" in {t["task_id"] for t in expired["live_tasks"]}
+
+
+def _configured_test_adapters(project):
+    from stagemesh.providers import adapters_from_config
+
+    path = project / ".stagemesh" / "config.json"
+    config = json.loads(path.read_text()) if path.exists() else {}
+    config["providers"] = {name: {"command": shlex.join([sys.executable, "-c", "pass"])}
+                           for name in ("codex", "claude", "agy", "grok")}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return {adapter.name: adapter for adapter in adapters_from_config(cli_module.load_config(project))}
+
+
+def test_doctor_strict_live_detects_review_change_when_implementation_still_passes(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(readiness, "active_cooldowns", lambda store, seconds: [])
+    store, project = make_store(tmp_path, ["T-1"])
+    _with_origin(tmp_path, project)
+    adapters = _configured_test_adapters(project)
+    for name, adapter in adapters.items():
+        _record_live(store, name, passed=True, adapter=adapter)
+    changed = [replace(a, review_command=(sys.executable, "-c", "raise SystemExit(19)"))
+               if a.name == "codex" else a for a in adapters.values()]
+    monkeypatch.setattr(readiness, "adapters_from_config", lambda _config: changed)
+    data = readiness.build_readiness(store, project, cli_module.load_config(project), list_prs=None,
+                                    runtime=FRESH, strict_live=True)
+    row = next(item for item in data["providers"] if item["provider"] == "codex")
+    assert data["verdict"] == "attention"
+    assert row["live_acceptance_stages"]["code"]["state"] == "passing"
+    assert row["live_acceptance_stages"]["review"]["state"] == "stale"
+    assert row["live_acceptance"]["reason"].startswith("live_acceptance_command_changed")
