@@ -48,6 +48,7 @@ The strict version-1 snapshot contains:
 - active change records;
 - delegated child records;
 - stable task/source identities;
+- exact source revisions and canonical issue-body digests from the already-refreshed StageMesh source cache;
 - exact approved specification pins;
 - manifest paths;
 - accepted implementation dependencies;
@@ -59,12 +60,15 @@ Unknown fields, duplicate JSON keys, duplicate IDs, duplicate issue bindings, mi
 
 The report records the SHA-256 of canonical snapshot JSON, exact base, manifest blob identities, computed totals, per-change classifications, task-type coverage, and every blocking diagnostic. It performs zero provider calls, network calls, package installs, file writes, ledger writes, or issue mutations.
 
+The snapshot is not allowed to assert its own source authority. Before classification, StageMesh compares every recorded source revision, state, issue-body digest, reciprocal task/spec binding, approved pin, and explicit hold with the complete read-only source state already stored by the normal StageMesh source refresh. Missing source state, an incomplete/admission-pending refresh, a changed revision or body, or any disagreement blocks the entire snapshot. The preflight does not fetch GitHub itself; a caller must complete the existing source refresh first. A project without a StageMesh source cache may use the standalone CLI only with an independently owner-pinned source record whose digest is itself named in the snapshot. Untrusted snapshot prose, labels, or status fields never substitute for either authority route.
+
 Acceptance:
 
 1. The complete fixture computes 77 active changes, 42 direct, 33 delegated, two planning-only, 89 children, and 339 scenarios.
 2. Count drift, an unpaired record, malformed manifest, duplicate mapping, unknown dependency, or cycle blocks the entire snapshot.
 3. Labels or prose status may be recorded as evidence but cannot override the structured authority state.
 4. A clean identical rerun emits the same digest and classification.
+5. Missing, incomplete, or stale source-cache evidence blocks globally without a network or provider call.
 
 ## SM-CAV-002: authority, pin, and dependency reconciliation
 
@@ -87,9 +91,10 @@ A planning-only manifest has scope planning-only and no files or children. It is
 
 A direct manifest has scope omitted or direct and a non-empty list of distinct literal path/operation pairs. Supported operations are create, modify, and delete. Wildcards, absolute/traversal paths, control directories, duplicate case-folded paths, and unknown operations fail closed.
 
-Child records distinguish:
+Child records distinguish issue materialization separately from active specification activation:
 
-- MATERIALIZED: live implementation identity, active direct record, exact pin, and atomic manifest;
+- ACTIVE-DIRECT: live implementation identity plus an active direct record, accepted exact pin, and atomic manifest;
+- REGISTERED-PROJECT-HOLD: live implementation identity exists, but its child specification is not accepted/pinned/active, so it remains PROJECT-HOLD;
 - DRAFT: no executable implementation identity, therefore PROJECT-HOLD; and
 - HISTORICAL: preserved reference after accepted parent delivery, never reopened.
 
@@ -97,8 +102,8 @@ Acceptance:
 
 1. No delegated parent or planning-only record can become READY or bind a provider contract.
 2. All delegated children are declared once by exactly one parent.
-3. A MATERIALIZED child must resolve to one direct active record; a DRAFT must not.
-4. The complete fixture classifies five materialized, four historical, and 80 draft children.
+3. An ACTIVE-DIRECT child must resolve to one direct active record. A REGISTERED-PROJECT-HOLD child must have one source identity but must not claim an active direct record. A DRAFT has neither.
+4. The complete fixture classifies two ACTIVE-DIRECT, three REGISTERED-PROJECT-HOLD, four HISTORICAL, and 80 DRAFT children, for five issue-materialized children and 89 total child records.
 5. Parent completion remains separate from child readiness and requires its project integration checklist outside this batch.
 
 ## SM-CAV-004: governed planning input
@@ -131,6 +136,8 @@ Acceptance:
 
 Every executable direct record declares exactly one of these types: typescript-node, python-api, ui-browser, workflow, multi-package, data-migration, or recovery. Its bounded capability object is deterministic project data, not provider output.
 
+Capability declarations are feasibility claims that StageMesh derives and cross-checks against the exact base tree and approved manifest operations. Every referenced target, project marker, workflow, package, profile, route, viewport manifest, checkpoint, and aggregate gate must either exist as a regular file at base_revision or be an explicitly authorized create operation in the direct manifest. Command arguments that name files must resolve to those literal paths; working directories stay inside the project; aggregate gates must remain in the frozen task contract. A declaration cannot turn a missing executable, script, profile, workflow, or evidence route into a pass. UI and hosted descriptors prove only that an exact-candidate evidence route is structurally possible; they never claim the evidence was executed.
+
 Required positive and negative semantics:
 
 | Type | Positive requirement | Fail-closed requirement |
@@ -151,6 +158,7 @@ Acceptance:
 2. At least one negative fixture for every type fails with a stable type-specific code.
 3. All seven types are represented among the READY fixture records.
 4. Preflight never invents a command, file, workflow, environment, decision, or evidence result.
+5. Removing or changing any referenced base-tree file, aggregate contract gate, or authorized create operation fails with a stable feasibility code.
 
 ## Runtime integration points
 
@@ -172,17 +180,19 @@ No other production file is authorized without a new specification revision.
 
 The exact implementation head must pass:
 
-1. a 77/89/339 full synthetic fixture with provider and subprocess entry points replaced by assertions that they were not called;
+1. a 77/89/339 full synthetic fixture with provider, network and subprocess entry points replaced by assertions that they were not called;
 2. direct, delegated, and planning-only manifest positive and negative tests;
 3. dependency, pin ancestry, count, cycle, duplicate, shared-file, and immutability negative tests;
-4. five-materialized/four-historical/80-draft child classification;
+4. two-active-direct/three-registered-held/four-historical/80-draft child classification;
 5. all seven task-type positive cases and type-specific negative cases;
 6. task-selection exclusion and contract-binding refusal tests;
 7. run-window global preflight refusal before provider refresh;
 8. read-only CLI output and deterministic digest tests;
 9. legacy behavior with no canonical workload snapshot;
-10. affected focused regression tests, repository quality checks, attribution, Linux CI, and Windows CI; and
-11. independent exact-head code-versus-spec review.
+10. source-cache missing, incomplete, stale-body, changed-pin, new-hold, and reciprocal-binding mismatch cases;
+11. exact-base feasibility failures for every task type, including a missing referenced file and a lost aggregate gate;
+12. affected focused regression tests, repository quality checks, attribution, Linux CI, and Windows CI; and
+13. independent exact-head code-versus-spec review.
 
 The final report must list every requirement that was not actually executed as NOT_VERIFIED. Green unit tests alone do not authorize Caventra pickup.
 
