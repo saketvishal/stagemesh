@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias
 
+from .concurrency import IntegrationLockTimeout
 from .contracts import ChangeContract, ContractError, GateCommand, _gate_payload, _matches, append_required_tests, parse_contract
 from .git import GitError, GitWorkspace
 from .github import GitHubClient, UrlLibGitHubTransport
 from .scoped_validation import SCOPED_WORKFLOW_UNVERIFIED, ScopedTestRule, ScopedTestTargetsMissing, scoped_required_tests
-from .task_sources import completed_spec_names_pin, visible_markdown_lines
+from .task_sources import completed_spec_names_pin, source_publication_lock, visible_markdown_lines
 from .validation_recovery import NodeValidationRecovery, verified_node_recovery
 
 if TYPE_CHECKING:
@@ -69,28 +70,32 @@ def approved_project_spec(
     *,
     record: bool = False,
 ) -> ApprovedProjectSpec:
-    task = store.get_task(task_id)
-    if task is None or task["source"] != "github" or not str(task["source_id"]).isdigit():
-        raise ApprovedProjectSpecError("approved-spec planning needs a GitHub implementation task")
-    source_id = str(task["source_id"])
-    source = store.source_state("github", source_id)
-    if source.get("state") != "OPEN" or not source.get("eligible") or {"admission_pending", "source_unavailable"} & source.keys():
-        raise ApprovedProjectSpecError("implementation issue approval evidence is unavailable from the source")
-    if not source.get("planning_source_complete") or not isinstance(source.get("source_revision"), str):
-        raise ApprovedProjectSpecError("refresh the complete implementation issue before using approved-spec planning")
-    source_body = str(source["planning_source"])
-    spec_id, commit, pr, repo = _pin(source_body)
-    seen = getattr(store, "project_spec_source_ids", None)
-    if seen is None or not {source_id, spec_id}.issubset(seen):
-        raise ApprovedProjectSpecError("current GitHub source could not confirm both implementation and specification issues")
-    if _pin(contract.objective) != (spec_id, commit, pr, repo):
-        raise ApprovedProjectSpecError("the frozen contract and implementation issue have different approved spec pins")
     from .auto_plan import source_file_scope_problem
 
-    problem = source_file_scope_problem(store, task_id, contract, fallback_body=source_body)
-    if problem:
-        raise ApprovedProjectSpecError(problem)
-    _verify_spec_issue(store.source_state("github", spec_id), source_id, commit, str(pr), repo)
+    try:
+        with source_publication_lock(store):
+            task = store.get_task(task_id)
+            if task is None or task["source"] != "github" or not str(task["source_id"]).isdigit():
+                raise ApprovedProjectSpecError("approved-spec planning needs a GitHub implementation task")
+            source_id = str(task["source_id"])
+            source = store.source_state("github", source_id)
+            if source.get("state") != "OPEN" or not source.get("eligible") or {"admission_pending", "source_unavailable"} & source.keys():
+                raise ApprovedProjectSpecError("implementation issue approval evidence is unavailable from the source")
+            if not source.get("planning_source_complete") or not isinstance(source.get("source_revision"), str):
+                raise ApprovedProjectSpecError("refresh the complete implementation issue before using approved-spec planning")
+            source_body = str(source["planning_source"])
+            spec_id, commit, pr, repo = _pin(source_body)
+            seen = getattr(store, "project_spec_source_ids", None)
+            if seen is None or not {source_id, spec_id}.issubset(seen):
+                raise ApprovedProjectSpecError("current GitHub source could not confirm both implementation and specification issues")
+            if _pin(contract.objective) != (spec_id, commit, pr, repo):
+                raise ApprovedProjectSpecError("the frozen contract and implementation issue have different approved spec pins")
+            problem = source_file_scope_problem(store, task_id, contract, fallback_body=source_body)
+            if problem:
+                raise ApprovedProjectSpecError(problem)
+            _verify_spec_issue(store.source_state("github", spec_id), source_id, commit, str(pr), repo)
+    except IntegrationLockTimeout as exc:
+        raise ApprovedProjectSpecError("source refresh is still publishing approval evidence; retry once it finishes") from exc
     authority = config.approval_authority
     if authority is None or repo != f"{config.github.owner}/{config.github.repo}".casefold():
         raise ApprovedProjectSpecError("the spec pin must point to the configured GitHub repository")

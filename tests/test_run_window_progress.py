@@ -100,6 +100,25 @@ def test_pr_opening_is_reported_and_other_hooks_are_untouched(tmp_path: Path) ->
     assert with_progress(rig_without_pr(rig), project / "x.sqlite3", ProgressReporter(stream)).open_pr is None
 
 
+def test_task_refusal_reports_a_bounded_reason_immediately(tmp_path: Path) -> None:
+    store, project = make_store(tmp_path, ["T-1"])
+    stream = WatchedStream()
+    reason = "task T-1 planning execution failed: verified approval receipt unavailable\n" + "x" * 400
+    outcome = RunResult("REFUSED:planning_execution", reason, 2)
+    rig = Rig(project, {"T-1": lambda *_: outcome})
+    try:
+        hooks = with_progress(rig.hooks(), project / ".stagemesh/stagemesh.sqlite3", ProgressReporter(stream), poll_seconds=0.01)
+        assert hooks.run_task("T-1", 1) is outcome
+    finally:
+        store.close()
+
+    finish = next(line for line in stream.getvalue().splitlines() if "finished:" in line)
+    assert "REFUSED:planning_execution | verified approval receipt unavailable" in finish
+    assert finish.endswith("...") and "x" * 300 not in finish
+    assert len(stream.getvalue().splitlines()) == 2
+    assert outcome.message == reason
+
+
 def rig_without_pr(rig: Rig):
     hooks = rig.hooks()
     hooks.open_pr = None

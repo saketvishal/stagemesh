@@ -242,6 +242,13 @@ def with_progress(
                 " (ledger complete; delivery pending: PR not yet published or merged)" if open_pr is not None
                 else " (ledger complete; integrated, but this run publishes and merges nothing)"
             )
+        elif result.stop_reason.startswith("REFUSED:") and result.message:
+            reason = result.message.removeprefix(f"task {task_id} planning execution failed: ")
+            reason = " ".join("".join(char for char in reason if char.isprintable() or char.isspace()).split())
+            if len(reason) > 240:
+                reason = reason[:237].rstrip() + "..."
+            if reason:
+                qualifier = " | " + reason
         reporter.line(f"task {task_id}: finished: {result.stop_reason}{qualifier}")
         return result
 

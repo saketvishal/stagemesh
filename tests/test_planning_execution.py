@@ -57,7 +57,7 @@ from stagemesh.spec_planning import (
     retire_planning_challenge,
 )
 from stagemesh.survivor_wave import INTEGRATION_LOCAL, STAGING_REF, RepoState, RunResult, WaveHooks
-from stagemesh.task_sources import ConfiguredGitHubTaskSource, DiscoveredTask
+from stagemesh.task_sources import ConfiguredGitHubTaskSource, DiscoveredTask, sync_source
 
 PROVIDER = r'''
 import json, pathlib, sys
@@ -1548,6 +1548,57 @@ def _project_spec_case(
     return project, source
 
 
+@pytest.mark.parametrize("pending_issue", ["4", "46"])
+def test_governed_approved_spec_waits_for_concurrent_source_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pending_issue: str,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+
+    project, source = _project_spec_case(tmp_path, monkeypatch)
+    config = load_config(project)
+    baseline = GitWorkspace(project).head()
+    database = project / ".stagemesh" / "stagemesh.sqlite3"
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        cli_module._sync_all_sources(store, project, config, None, integration_ref="refs/heads/main")
+        contract = bind_task_contract(store, project, "4", baseline).contract
+
+    fenced, release, reading = Event(), Event(), Event()
+
+    def publish() -> None:
+        with contextlib.closing(Store(database)) as writer:
+            cache_source = writer.cache_source
+
+            def pause(origin, source_id, state, status):
+                cache_source(origin, source_id, state, status)
+                if source_id == pending_issue and state.get("admission_pending"):
+                    fenced.set()
+                    assert release.wait(10)
+
+            writer.cache_source = pause
+            sync_source(writer, [task for task in source.tasks if task.source_id == pending_issue])
+
+    def verify():
+        with contextlib.closing(Store(database)) as reader:
+            reader.project_spec_source_ids = {"4", "46"}
+            reading.set()
+            return project_spec_module.approved_project_spec(reader, project, "4", contract, baseline, config)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writing = pool.submit(publish)
+        try:
+            assert fenced.wait(5)
+            verification = pool.submit(verify)
+            assert reading.wait(5)
+            with pytest.raises(TimeoutError):
+                verification.result(timeout=0.5)
+        finally:
+            release.set()
+        writing.result(timeout=5)
+        assert verification.result(timeout=10).commit == baseline
+
+
 @pytest.mark.parametrize("withdraw_after_checks", [False, True])
 def test_governed_approved_spec_hosted_merge_rechecks_source_at_landing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, withdraw_after_checks: bool,
@@ -1758,7 +1809,7 @@ def test_governed_approved_project_spec_replans_and_opens_a_pr_without_plan_appr
         )
         report = run_window(
             store, project, config,
-            WindowOptions(tasks=["4"], max_tasks=1, max_steps_per_task=8, open_prs=True),
+            WindowOptions(max_tasks=1, max_steps_per_task=8, open_prs=True),
             WaveHooks(
                 run_child, production_hooks.advance_baseline,
                 open_pr=production_hooks.open_pr,

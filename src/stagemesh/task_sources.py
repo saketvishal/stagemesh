@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from http.client import IncompleteRead
 from pathlib import Path
@@ -553,13 +554,18 @@ def _description(item: dict[str, object]) -> str:
     return ""
 
 
-def sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool = False) -> list[str]:
-    """Publish source eligibility only after its dependency/retirement updates are complete."""
+def source_publication_lock(store: Store) -> AbstractContextManager[None]:
+    """Synchronize approval snapshots with the committed phases of source publication."""
     if str(store.db_path) == ":memory:":  # a private SQLite connection cannot share a cross-process file lock
-        return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
+        return nullcontext()
     database = store.db_path.resolve()
     lock = IntegrationLock(database.with_name(database.name + ".source-sync.lock"), timeout_seconds=30)
-    with lock.hold("source-sync"):
+    return lock.hold("source-sync")
+
+
+def sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool = False) -> list[str]:
+    """Publish source eligibility only after its dependency/retirement updates are complete."""
+    with source_publication_lock(store):
         return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
 
 
