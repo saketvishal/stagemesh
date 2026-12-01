@@ -44,6 +44,7 @@ class Candidate:
     preferred_label: str | None
     contract: str  # "valid" | "needs_auto_plan" | "unplannable:<why>"
     tie_value: tuple[Any, ...]
+    workload_identity: dict[str, str] | None
 
     @property
     def key(self) -> tuple[Any, ...]:
@@ -63,6 +64,7 @@ class Candidate:
             "preferred_label": self.preferred_label,
             "contract": self.contract,
             "tie_value": list(self.tie_value),
+            "workload_identity": self.workload_identity,
         }
 
     def describe(self) -> str:
@@ -81,6 +83,7 @@ class Selection:
     candidates: list[dict[str, Any]] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
     policy: dict[str, Any] = field(default_factory=dict)
+    workload_identity: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +93,7 @@ class Selection:
             "candidates": self.candidates,
             "skipped": self.skipped,
             "policy": self.policy,
+            "workload_identity": self.workload_identity,
         }
 
 
@@ -274,7 +278,7 @@ def _tie_value(store: Store, task: Any, how: str) -> tuple[Any, ...]:
 
 def _collect(
     store: Store, project: Path, policy: TaskSelectionConfig, auto_plan: bool
-) -> tuple[list[Candidate], list[Candidate], list[dict[str, str]]]:
+) -> tuple[list[Candidate], list[Candidate], list[dict[str, str]], dict[str, object]]:
     """Every OPEN task as a viable candidate, an unplannable one, or a skip with its reason."""
     scheduler = Scheduler(store)
     skipped: list[dict[str, str]] = []
@@ -324,7 +328,7 @@ def _collect(
         (unplannable if candidate.contract.startswith("unplannable:") else candidates).append(
             candidate
         )
-    return candidates, unplannable, skipped
+    return candidates, unplannable, skipped, workload_report
 
 
 def _candidate_from_task(
@@ -335,6 +339,8 @@ def _candidate_from_task(
     task: Any,
     workload_report: dict[str, object] | None = None,
 ) -> Candidate:
+    from .workload_preflight import workload_identity
+
     labels = task_labels(store, task)
     priority_rank, priority_label = _first_match(labels, policy.priority_labels)
     preferred_rank, preferred_label = _first_match(labels, policy.preferred_labels)
@@ -349,6 +355,11 @@ def _candidate_from_task(
         preferred_label=preferred_label,
         contract=contract_state(store, project, task_id, auto_plan, workload_report),
         tie_value=_tie_value(store, task, policy.tie_breaker),
+        workload_identity=(
+            workload_identity(workload_report, task_id)
+            if workload_report is not None
+            else None
+        ),
     )
 
 
@@ -374,7 +385,13 @@ def select_next_task(
     auto_plan: bool = True,
     chooser: Callable[[list[Candidate]], str | None] | None = None,
 ) -> Selection:
-    candidates, unplannable, skipped = _collect(store, project, policy, auto_plan)
+    candidates, unplannable, skipped, workload_report = _collect(
+        store, project, policy, auto_plan
+    )
+    from .workload_preflight import workload_identity
+
+    def selected_identity(task_id: str) -> dict[str, str] | None:
+        return workload_identity(workload_report, task_id)
     # Unplannable tasks are passed over while any other task is viable; if nothing else is, the single best one falls through
     # so the run reports its precise contract refusal (missing_contract / auto_plan_failed) instead of "no eligible task".
     pool = candidates or unplannable
@@ -394,6 +411,7 @@ def select_next_task(
                 [],
                 skipped,
                 policy_info,
+                selected_identity(recovered["task_id"]),
             )
         provider_exhausted = [
             item for item in skipped if item["reason"].startswith("recent provider pool exhaustion")
@@ -407,6 +425,7 @@ def select_next_task(
                 [],
                 skipped,
                 policy_info,
+                selected_identity(recovered["task_id"]),
             )
         raise SelectionRefusal(
             "no_eligible_task",
@@ -425,6 +444,7 @@ def select_next_task(
             listing,
             skipped,
             policy_info,
+            only.workload_identity,
         )
     if chooser is not None:
         picked = chooser(ranked)
@@ -432,7 +452,15 @@ def select_next_task(
             raise SelectionRefusal(
                 "no_selection_made", "no task was chosen", candidates=listing, policy=policy_info
             )
-        return Selection("chosen", picked, "chosen interactively", listing, skipped, policy_info)
+        return Selection(
+            "chosen",
+            picked,
+            "chosen interactively",
+            listing,
+            skipped,
+            policy_info,
+            next(item.workload_identity for item in ranked if item.task_id == picked),
+        )
     if not policy.auto_select:
         raise SelectionRefusal(
             "multiple_eligible_tasks",
@@ -455,7 +483,15 @@ def select_next_task(
         f"highest-ranked of {len(ranked)} eligible tasks: {best.describe()}; "
         f"runner-up {runner_up.task_id} ({runner_up.describe()}); {_why_better(best, runner_up, policy)}"
     )
-    return Selection("auto", best.task_id, reason, listing, skipped, policy_info)
+    return Selection(
+        "auto",
+        best.task_id,
+        reason,
+        listing,
+        skipped,
+        policy_info,
+        best.workload_identity,
+    )
 
 
 def rank_batch_candidates(
@@ -464,7 +500,9 @@ def rank_batch_candidates(
     """Every task that may be started concurrently, best first. Blocked, excluded, stale-failed, dependency-blocked and
     unplannable tasks are returned as skips while fresh work is available. When every otherwise eligible task is stale
     remediation, one bounded recovery task is returned so parallel continue behaves like single-task continue."""
-    candidates, unplannable, skipped = _collect(store, project, policy, auto_plan)
+    candidates, unplannable, skipped, _workload_report = _collect(
+        store, project, policy, auto_plan
+    )
     skipped.extend(
         {"task_id": c.task_id, "reason": c.contract.split(":", 1)[1], "kind": "unplannable"}
         for c in unplannable

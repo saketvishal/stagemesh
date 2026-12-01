@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from .contracts import ChangeContract, ContractError, parse_contract, task_contract_path
+from .contracts import (
+    ChangeContract,
+    ContractError,
+    contract_admission_problem,
+    parse_contract,
+    task_contract_path,
+)
 from .git import GitError, GitWorkspace
 from .scope_manifest import ScopeManifest, ScopeManifestError, literal_path, read_scope_manifest
 
@@ -39,6 +45,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _MAX_SNAPSHOT_BYTES = 2_000_000
 _MAX_CHANGES = 512
 _MAX_CHILDREN = 2048
+_SELECTION_EVENT = "workload_preflight.selection"
 
 
 class WorkloadPreflightError(ValueError):
@@ -164,6 +171,90 @@ def task_admission_problem(
         expected = row.get("files")
         if not isinstance(expected, list) or tuple(expected) != _contract_write_scope(contract):
             return "workload_preflight:scope_mismatch: contract files differ from the immutable manifest"
+    return None
+
+
+def workload_identity(report: Mapping[str, object], task_id: str) -> dict[str, str] | None:
+    """Return the immutable workload identity selected for one executable task."""
+    if not report.get("configured"):
+        return None
+    admissions = report.get("admissions")
+    row = admissions.get(task_id) if isinstance(admissions, dict) else None
+    manifests = report.get("manifest_blobs")
+    change_id = row.get("change_id") if isinstance(row, dict) else None
+    manifest_blob = manifests.get(change_id) if isinstance(manifests, dict) else None
+    values = {
+        "snapshot_digest": report.get("snapshot_digest"),
+        "base_revision": report.get("base_revision"),
+        "change_id": change_id,
+        "manifest_blob": manifest_blob,
+    }
+    if not all(isinstance(value, str) and value for value in values.values()):
+        return None
+    return {key: str(value) for key, value in values.items()}
+
+
+def freeze_workload_selection(
+    project: Path,
+    store: SourceStateStore,
+    task_id: str,
+    selected: Mapping[str, object] | None,
+) -> dict[str, str] | None:
+    """Persist the selected queue identity before planning, claiming, or provider work."""
+    report = preflight_workload(project, store)
+    if not report.get("configured"):
+        return None
+    problem = task_admission_problem(project, store, task_id, report=report)
+    if problem:
+        raise WorkloadPreflightError("selection_admission", problem)
+    current = workload_identity(report, task_id)
+    if current is None or selected is None or dict(selected) != current:
+        raise WorkloadPreflightError(
+            "selection_changed",
+            "workload snapshot, base, task mapping, or manifest changed after selection",
+        )
+    add_event = getattr(store, "add_audit_event", None)
+    if not callable(add_event):
+        raise WorkloadPreflightError(
+            "selection_store", "workload selection cannot be persisted by this store"
+        )
+    add_event(_SELECTION_EVENT, {"task_id": task_id, **current})
+    return current
+
+
+def frozen_workload_selection_problem(
+    project: Path,
+    store: SourceStateStore,
+    task_id: str,
+    report: Mapping[str, object] | None = None,
+) -> str | None:
+    """Require binding to use the exact queue identity frozen by task selection."""
+    report = report or preflight_workload(project, store)
+    if not report.get("configured"):
+        return None
+    current = workload_identity(report, task_id)
+    connection = getattr(store, "conn", None)
+    if current is None or connection is None:
+        return "workload_preflight:selection_missing: no immutable workload selection is available"
+    row = connection.execute(
+        "SELECT payload FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (_SELECTION_EVENT, task_id),
+    ).fetchone()
+    try:
+        payload = json.loads(row["payload"]) if row is not None else None
+    except (KeyError, TypeError, ValueError):
+        payload = None
+    frozen = payload if isinstance(payload, dict) else None
+    if frozen is None:
+        return "workload_preflight:selection_missing: task has no frozen workload selection"
+    expected = {"task_id": task_id, **current}
+    if frozen != expected:
+        return (
+            "workload_preflight:selection_changed: workload snapshot, base, task mapping, "
+            "or manifest changed after selection"
+        )
     return None
 
 
@@ -786,6 +877,12 @@ def _classify(
                     f"READY change {change.change_id} has unaccepted dependencies",
                 )
             contract = _contract(root, change.task_id)
+            problem = contract_admission_problem(contract)
+            if problem:
+                raise WorkloadPreflightError(
+                    "contract_admission",
+                    f"task {change.task_id} contract is not admissible: {problem}",
+                )
             manifest = manifests[change.change_id]
             expected_files = tuple(path for path, _ in manifest.files)
             if _contract_write_scope(contract) != expected_files:
@@ -1239,18 +1336,36 @@ def _command(
     ):
         raise WorkloadPreflightError("command", f"change {owner} command is malformed")
     executable = str(argv[0])
-    if ("/" in executable and not _base_file_exists(root, base, executable)) or (
+    if ("/" in executable and not _base_executable_exists(root, base, executable)) or (
         "/" not in executable and shutil.which(executable) is None
     ):
         raise WorkloadPreflightError(
             "command_executable", f"change {owner} command executable is unavailable: {executable}"
         )
     normalized_targets = tuple(_path(item, "command target") for item in targets)
+    if len(set(normalized_targets)) != len(normalized_targets):
+        raise WorkloadPreflightError(
+            "command_target", f"change {owner} command targets contain duplicates"
+        )
     for target in normalized_targets:
         _authorized_path(root, base, manifest, target)
         if target not in argv:
             raise WorkloadPreflightError(
                 "command_target", f"change {owner} command does not name target {target}"
+            )
+    target_set = set(normalized_targets)
+    for argument in (str(item) for item in argv[1:]):
+        path_like = "://" not in argument and (
+            "/" in argument
+            or "\\" in argument
+            or _base_file_exists(root, base, argument)
+        )
+        if not path_like:
+            continue
+        if not literal_path(argument) or argument not in target_set:
+            raise WorkloadPreflightError(
+                "command_argument",
+                f"change {owner} command names undeclared or unsafe file argument: {argument}",
             )
     if cwd != "." and not _base_tree_exists(root, base, cwd):
         raise WorkloadPreflightError(

@@ -18,9 +18,11 @@ from stagemesh.scope_manifest import ScopeManifestError, parse_scope_manifest
 from stagemesh.scoped_validation import candidate_operation_problem
 from stagemesh.task_selection import contract_state
 from stagemesh.workload_preflight import (
+    freeze_workload_selection,
     preflight_workload,
     source_authority_digest,
     source_body_digest,
+    workload_identity,
 )
 
 EXPECTED = {
@@ -687,6 +689,48 @@ def test_generated_or_expanded_write_scope_must_equal_manifest(
     assert report["errors"][0]["code"] == "scope_mismatch"
 
 
+def test_protected_manifest_path_blocks_queue_wide_admission(
+    workload: WorkloadFixture,
+) -> None:
+    contract_path = workload.project / ".stagemesh" / "contracts" / "task-0.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract["protected_files"] = list(contract["allowed_files"])
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "contract_admission"
+
+
+def test_binding_rejects_snapshot_changed_after_selection(
+    workload: WorkloadFixture,
+) -> None:
+    selected_report = preflight_workload(workload.project, workload.store)
+    selected = workload_identity(selected_report, "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    changed = copy.deepcopy(workload.snapshot)
+    changed["changes"][0]["scenarios"] += 1
+    changed["changes"][1]["scenarios"] -= 1
+    workload.write(changed)
+
+    with pytest.raises(ContractRejected) as refused:
+        bind_task_contract(workload.store, workload.project, "task-0", workload.base)
+
+    assert refused.value.reason == "workload_preflight"
+    assert "selection_changed" in str(refused.value)
+
+
+def test_binding_requires_selection_for_configured_workload(
+    workload: WorkloadFixture,
+) -> None:
+    with pytest.raises(ContractRejected) as refused:
+        bind_task_contract(workload.store, workload.project, "task-0", workload.base)
+
+    assert refused.value.reason == "workload_preflight"
+    assert "selection_missing" in str(refused.value)
+
+
 def test_structured_specification_pin_cannot_be_satisfied_by_historical_prose(
     workload: WorkloadFixture,
 ) -> None:
@@ -730,6 +774,30 @@ def test_migration_rejects_nonlocal_or_destructive_command(workload: WorkloadFix
 
     assert report["ok"] is False
     assert report["errors"][0]["code"] == "migration_commands"
+
+
+def test_command_rejects_undeclared_traversal_argument(workload: WorkloadFixture) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    snapshot["changes"][0]["capability"]["command"]["argv"].append(
+        "../../outside.test.js"
+    )
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "command_argument"
+
+
+def test_command_rejects_nonexecutable_project_file(workload: WorkloadFixture) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    snapshot["changes"][0]["capability"]["command"]["argv"][0] = "web/index.html"
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "command_executable"
 
 
 def test_all_task_types_fail_when_exact_base_evidence_disappears(

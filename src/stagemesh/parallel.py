@@ -60,6 +60,7 @@ from .run_ready import (
     format_step_update,
 )
 from .task_selection import rank_batch_candidates
+from .workload_preflight import WorkloadPreflightError, freeze_workload_selection
 from .workspaces import remove_task_workspace, sweep_task_worktrees, task_workspace
 
 WORKER_PREFIX = "parallel-"
@@ -612,7 +613,7 @@ class ParallelRunner:
                 stop_reason="GLOBAL_SAFETY_FAILURE",
             )
         elif not self.stop.is_set():
-            for task_id, thread in list(self._threads.items()):
+            for _task_id, thread in list(self._threads.items()):
                 thread.join()
 
     def _resume_provider_waits(self, attempted: set[str]) -> None:
@@ -685,9 +686,24 @@ class ParallelRunner:
                 continue  # the source cache changed after ranking: no auto-planning, contract write or stage work for it
             plan_info: dict[str, Any] = {"occurred": False, "reused_existing": False, "events": []}
             try:
+                freeze_workload_selection(
+                    self.project,
+                    self.store,
+                    task_id,
+                    candidate.workload_identity,
+                )
                 _ensure_contract(self.store, self.project, task_id, self.auto_plan, plan_info, lambda m, i=plan_info: i["events"].append(m))
                 if any(row["task_id"] == task_id for row in self.store.running_executions()):
                     raise RunReadyRefusal("active_execution", f"task {task_id} has a live or unknown execution; not recovering it")
+            except WorkloadPreflightError as exc:
+                attempted.add(task_id)
+                self._record_refusal(
+                    summary,
+                    candidate.to_dict(),
+                    plan_info,
+                    RunReadyRefusal(exc.code, str(exc), task_id=task_id),
+                )
+                continue
             except RunReadyRefusal as refusal:
                 attempted.add(task_id)
                 self._record_refusal(summary, candidate.to_dict(), plan_info, refusal)

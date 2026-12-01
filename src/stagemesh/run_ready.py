@@ -214,6 +214,12 @@ def choose_task(
 ) -> Selection:
     """--task bypasses ranking only; objective-root/history safety still applies."""
     if requested is not None:
+        from .workload_preflight import (
+            preflight_workload,
+            task_admission_problem,
+            workload_identity,
+        )
+
         _require_runnable_task(store, requested)
         task = store.get_task(requested)
         if task is None or outside_label_selector(store, task, policy.required_label):
@@ -223,12 +229,27 @@ def choose_task(
                 "--task cannot bypass --label or inherited child scope",
                 task_id=requested,
             )
+        workload_report = preflight_workload(project, store)
+        workload_problem = task_admission_problem(
+            project, store, requested, report=workload_report
+        )
+        if workload_problem:
+            raise RunReadyRefusal(
+                "workload_preflight", workload_problem, task_id=requested
+            )
+        identity = workload_identity(workload_report, requested)
         if policy.required_label:
             return Selection(
                 "explicit", requested, f"explicit --task (ranking bypassed; label selector {policy.required_label!r} verified)",
                 policy={"required_label": policy.required_label},
+                workload_identity=identity,
             )
-        return Selection("explicit", requested, "explicit --task (selection policy bypassed)")
+        return Selection(
+            "explicit",
+            requested,
+            "explicit --task (selection policy bypassed)",
+            workload_identity=identity,
+        )
     try:
         return select_next_task(store, project, policy, auto_plan=auto_plan, chooser=chooser)
     except SelectionRefusal as refusal:
@@ -1080,6 +1101,16 @@ def run_ready(
         selection_info.update(selection.to_dict())
         _log_selection(selection, on_start)
         selected = selection.task_id
+        from .workload_preflight import WorkloadPreflightError, freeze_workload_selection
+
+        try:
+            freeze_workload_selection(
+                project, store, selected, selection.workload_identity
+            )
+        except WorkloadPreflightError as exc:
+            raise RunReadyRefusal(
+                exc.code, str(exc), task_id=selected
+            ) from exc
         recovered.extend(_recover_dead(store, selected))  # this runner is about to drive it: an owner-less stage row is its own
         if store.get_task(selected)["status"] == TaskStatus.BLOCKED:
             from .block_kinds import classify_block

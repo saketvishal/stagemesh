@@ -39,11 +39,23 @@ def bind_task_contract(
     store: Store, project: Path, task_id: str, baseline_sha: str
 ) -> BoundChangeContract:
     """Load, validate, canonicalize and freeze the task contract before the provider runs."""
-    from .workload_preflight import task_admission_problem
+    from .workload_preflight import (
+        frozen_workload_selection_problem,
+        preflight_workload,
+        task_admission_problem,
+    )
 
-    workload_problem = task_admission_problem(project, store, task_id)
+    workload_report = preflight_workload(project, store)
+    workload_problem = task_admission_problem(
+        project, store, task_id, report=workload_report
+    )
     if workload_problem:
         raise ContractRejected("workload_preflight", workload_problem)
+    selection_problem = frozen_workload_selection_problem(
+        project, store, task_id, workload_report
+    )
+    if selection_problem:
+        raise ContractRejected("workload_preflight", selection_problem)
     existing = store.task_contract(task_id)
     if existing is not None:
         try:
