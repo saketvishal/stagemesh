@@ -6,17 +6,19 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 from test_bounded_execution import SLEEPER, TASK, _running_execution, _setup
+from test_workload_preflight import _full_fixture
 
 import stagemesh.cli as cli_module
 from stagemesh.attribution import attribution_for_worker
 from stagemesh.contract_binding import bind_task_contract
 from stagemesh.coordinator import TargetSelection
 from stagemesh.diagnosis import DiagnosisPolicy
-from stagemesh.domain import EvidenceStatus, ExecutionKind, ExecutionStatus, Stage
+from stagemesh.domain import EvidenceStatus, ExecutionKind, ExecutionStatus, Stage, TaskStatus
 from stagemesh.execution import ExecutionResult, Executor
 from stagemesh.git import GitWorkspace
 from stagemesh.persistence import Store
@@ -115,6 +117,60 @@ def _run(project: Path, *argv: str) -> tuple[int, dict]:
     with contextlib.redirect_stdout(out):
         code = cli_module.main(["--project", str(project), "run-ready", "--dry-run", "--json", *argv])
     return code, json.loads(out.getvalue())
+
+
+def _register_workload_task(store: Store, task_id: str, source_id: str) -> None:
+    now = time.time()
+    with store.conn:
+        store.conn.execute(
+            "INSERT INTO tasks(id, title, stage, status, source, source_id, project, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'github', ?, NULL, ?, ?)",
+            (task_id, f"task {task_id}", Stage.PLAN, TaskStatus.OPEN, source_id, now, now),
+        )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_configured_workload_mutation_after_serial_selection_blocks_before_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    fixture = _full_fixture(tmp_path)
+    _register_workload_task(fixture.store, "task-0", "1000")
+    import stagemesh.run_ready as run_ready_module
+
+    original_choose = run_ready_module.choose_task
+
+    def choose_then_mutate(*args: object, **kwargs: object):
+        selection = original_choose(*args, **kwargs)
+        changed = json.loads(fixture.path.read_text(encoding="utf-8"))
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        fixture.write(changed)
+        return selection
+
+    monkeypatch.setattr(run_ready_module, "choose_task", choose_then_mutate)
+    coordinator_created = False
+
+    def make_coordinator(_target: TargetSelection):
+        nonlocal coordinator_created
+        coordinator_created = True
+        raise AssertionError("coordinator must not be created after workload identity changes")
+
+    try:
+        summary = run_ready_module.run_ready(
+            fixture.store,
+            fixture.project,
+            make_coordinator,
+            task_id="task-0" if explicit else None,
+            max_steps=1,
+        )
+        assert summary.started is False
+        assert summary.stop_reason == "REFUSED:selection_changed"
+        assert coordinator_created is False
+        assert fixture.store.conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0] == 0
+        assert fixture.store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+        assert fixture.store.task_contract("task-0") is None
+    finally:
+        fixture.store.close()
 
 
 def test_completes_a_fake_task_through_done(tmp_path: Path) -> None:

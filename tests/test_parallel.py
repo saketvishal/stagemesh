@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 
 import pytest
-from test_run_ready import _project
+from test_run_ready import _project, _register_workload_task
+from test_workload_preflight import _full_fixture
 
 import stagemesh.cli as cli_module
 from stagemesh.concurrency import (
@@ -116,6 +117,55 @@ class Rig:
 
     def outcomes(self, summary) -> dict[str, str]:
         return {t.task_id: t.summary.stop_reason for t in summary.tasks}
+
+
+def test_configured_workload_mutation_after_parallel_ranking_blocks_before_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stagemesh.parallel as parallel_module
+
+    fixture = _full_fixture(tmp_path)
+    _register_workload_task(fixture.store, "task-0", "1000")
+    original_rank = parallel_module.rank_batch_candidates
+
+    def rank_then_mutate(*args: object, **kwargs: object):
+        result = original_rank(*args, **kwargs)
+        changed = json.loads(fixture.path.read_text(encoding="utf-8"))
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        fixture.write(changed)
+        return result
+
+    monkeypatch.setattr(parallel_module, "rank_batch_candidates", rank_then_mutate)
+    coordinator_created = False
+
+    def make_coordinator(*_args: object, **_kwargs: object):
+        nonlocal coordinator_created
+        coordinator_created = True
+        raise AssertionError("coordinator must not be created after workload identity changes")
+
+    try:
+        runner = ParallelRunner(
+            fixture.store,
+            fixture.project,
+            make_coordinator,
+            concurrency=1,
+            poll_seconds=0.01,
+            sweep_worktrees=False,
+        )
+        summary = runner.run()
+        refusals = {
+            item.task_id: item.summary.stop_reason
+            for item in summary.tasks
+            if item.summary is not None
+        }
+        assert refusals == {"task-0": "REFUSED:selection_changed"}
+        assert coordinator_created is False
+        assert fixture.store.conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0] == 0
+        assert fixture.store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+        assert fixture.store.task_contract("task-0") is None
+    finally:
+        fixture.store.close()
 
 
 def test_two_independent_tasks_run_concurrently_in_separate_worktrees(tmp_path: Path) -> None:

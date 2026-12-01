@@ -966,7 +966,15 @@ def _validate_typescript(
 ) -> None:
     _fields(capability, {"focused_test", "command"}, "typescript-node capability")
     target = _path(capability.get("focused_test"), "TypeScript focused test")
-    command = _command(root, base, manifest, capability.get("command"), change.change_id)
+    command = _command(
+        root,
+        base,
+        manifest,
+        capability.get("command"),
+        change.change_id,
+        ("--test",),
+        "typescript_command",
+    )
     if command[0:2] != ("node", "--test") or target not in command:
         raise WorkloadPreflightError(
             "typescript_command", f"change {change.change_id} lacks exact node --test coverage"
@@ -984,7 +992,15 @@ def _validate_python(
     _fields(capability, {"focused_test", "project_marker", "command"}, "python-api capability")
     target = _path(capability.get("focused_test"), "Python focused test")
     marker = _path(capability.get("project_marker"), "Python project marker")
-    command = _command(root, base, manifest, capability.get("command"), change.change_id)
+    command = _command(
+        root,
+        base,
+        manifest,
+        capability.get("command"),
+        change.change_id,
+        ("-m", "pytest"),
+        "python_command",
+    )
     if (
         command[0].find("/") < 0
         or command[1:3] != ("-m", "pytest")
@@ -1310,6 +1326,8 @@ def _command(
     manifest: ScopeManifest,
     value: object,
     owner: str,
+    fixed_non_file_args: tuple[str, ...] = (),
+    argument_code: str = "command_argument",
 ) -> tuple[str, ...]:
     if not isinstance(value, dict):
         raise WorkloadPreflightError("command", f"change {owner} command must be an object")
@@ -1347,26 +1365,31 @@ def _command(
         raise WorkloadPreflightError(
             "command_target", f"change {owner} command targets contain duplicates"
         )
+    if set(normalized_targets) & set(fixed_non_file_args):
+        raise WorkloadPreflightError(
+            argument_code, f"change {owner} command argument declarations overlap"
+        )
     for target in normalized_targets:
         _authorized_path(root, base, manifest, target)
         if target not in argv:
             raise WorkloadPreflightError(
                 "command_target", f"change {owner} command does not name target {target}"
             )
-    target_set = set(normalized_targets)
-    for argument in (str(item) for item in argv[1:]):
-        path_like = "://" not in argument and (
-            "/" in argument
-            or "\\" in argument
-            or _base_file_exists(root, base, argument)
+    command_args = tuple(str(argument) for argument in argv[1:])
+    if len(set(command_args)) != len(command_args):
+        raise WorkloadPreflightError(
+            argument_code, f"change {owner} command contains repeated arguments"
         )
-        if not path_like:
-            continue
-        if not literal_path(argument) or argument not in target_set:
-            raise WorkloadPreflightError(
-                "command_argument",
-                f"change {owner} command names undeclared or unsafe file argument: {argument}",
-            )
+    target_set = set(normalized_targets)
+    if tuple(argument for argument in command_args if argument in target_set) != normalized_targets:
+        raise WorkloadPreflightError(
+            "command_target", f"change {owner} command target order or multiplicity differs"
+        )
+    non_file_args = tuple(argument for argument in command_args if argument not in target_set)
+    if non_file_args != fixed_non_file_args:
+        raise WorkloadPreflightError(
+            argument_code, f"change {owner} command has undeclared non-file arguments"
+        )
     if cwd != "." and not _base_tree_exists(root, base, cwd):
         raise WorkloadPreflightError(
             "command_cwd", f"change {owner} command cwd is absent from the base"

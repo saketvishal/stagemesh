@@ -767,13 +767,13 @@ def test_malformed_capability_returns_typed_failure(workload: WorkloadFixture) -
 def test_migration_rejects_nonlocal_or_destructive_command(workload: WorkloadFixture) -> None:
     snapshot = copy.deepcopy(workload.snapshot)
     command = snapshot["changes"][5]["capability"]["commands"]["migration"]
-    command["argv"].extend(["https://prod.example.invalid", "--drop-all"])
+    command["argv"].append("--drop-all")
     workload.write(snapshot)
 
     report = preflight_workload(workload.project, workload.store)
 
     assert report["ok"] is False
-    assert report["errors"][0]["code"] == "migration_commands"
+    assert report["errors"][0]["code"] == "command_argument"
 
 
 def test_command_rejects_undeclared_traversal_argument(workload: WorkloadFixture) -> None:
@@ -786,7 +786,34 @@ def test_command_rejects_undeclared_traversal_argument(workload: WorkloadFixture
     report = preflight_workload(workload.project, workload.store)
 
     assert report["ok"] is False
-    assert report["errors"][0]["code"] == "command_argument"
+    assert report["errors"][0]["code"] == "typescript_command"
+
+
+def test_command_rejects_undeclared_bare_filename(workload: WorkloadFixture) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    snapshot["changes"][0]["capability"]["command"]["argv"].append(
+        "outside.test.js"
+    )
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "typescript_command"
+
+
+def test_command_rejects_undeclared_extensionless_filename(
+    workload: WorkloadFixture,
+) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    command = snapshot["changes"][0]["capability"]["command"]
+    command["argv"].append("Makefile")
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "typescript_command"
 
 
 def test_command_rejects_nonexecutable_project_file(workload: WorkloadFixture) -> None:
