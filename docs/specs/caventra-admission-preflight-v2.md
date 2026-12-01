@@ -44,15 +44,15 @@ Acceptance:
 
 ## SM-CAV-006 amendment: typed command arguments
 
-Every command descriptor shall distinguish authorized file targets from non-file arguments without relying on slash characters or base-tree existence. In addition to `targets`, the strict descriptor contains `non_file_args`. Every argument after the executable appears in exactly one of those declarations. Every target is a bounded literal project path authorized by the manifest. A non-file argument is either an option beginning with `-` or a bounded alphanumeric identifier; it cannot contain a slash, backslash, dot, whitespace, control character, URL syntax, or path traversal. Both declarations are distinct and duplicate-free.
+Every command descriptor shall distinguish authorized file targets from non-file arguments without relying on slash characters, base-tree existence, or an author-supplied argument type. Every target is a bounded literal project path authorized by the manifest. All other arguments follow a code-owned finite grammar at fixed positions for that task type: TypeScript permits exactly `--test` immediately after `node`; Python permits exactly `-m` and `pytest` immediately after the project-local executable; the initial multi-package, data/migration, and recovery descriptors permit no non-file arguments. UI and workflow descriptors do not carry local commands in this batch.
 
-A relative bare filename such as `outside.test.js` is therefore a file argument and must appear exactly in `targets` and the approved manifest. It cannot be mislabeled as a non-file argument. Absolute, traversal, control, reserved-device, undeclared, duplicate, or differently spelled file arguments fail closed.
+A relative bare filename such as `outside.test.js` or `Makefile` must therefore appear exactly once in `targets` and exactly once in the argument vector. It cannot be mislabeled as a non-file argument or embedded in an option value. Each declared target appears once, no undeclared argument is accepted, and repeated target or fixed arguments fail. Absolute, traversal, control, reserved-device, undeclared, duplicate, or differently spelled file arguments fail closed. Expanding a task-type grammar requires another specification revision.
 
 Project-local command executables remain separate from targets and must resolve to an executable regular blob at the exact base. System executables must resolve through the validated host command path. Preflight executes neither form.
 
 Acceptance:
 
-1. An undeclared bare filename with a conventional file suffix fails even when absent from the base.
+1. An undeclared bare filename, including an extensionless name, fails even when absent from the base.
 2. An undeclared traversal, absolute, control, or Windows reserved-device argument fails.
 3. A declared target must appear exactly in the argument vector and approved manifest.
 4. A project-local executable with non-executable Git mode fails.
