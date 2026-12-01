@@ -101,13 +101,15 @@ The existing ledger remains the authority for claims, executions, candidates, ev
 
 The durable identity set is: task, repository, frozen workload selection when configured, baseline, contract, plan, challenge, approval receipt, lifecycle stage, recovery lineage and attempt number, claim, execution and process owner, provider dispatch intent and terminal receipt, worktree, candidate, validation, review, integration, PR, and merge observation. A boundary records only the identities that exist at that point; later recovery cannot invent an earlier identity.
 
-One stable recovery-lineage identifier shall be derived before the initial protected dispatch from task, stage, frozen authority, baseline, contract, provider-command identity, and candidate when applicable. The Store shall persist a dispatch intent with the lineage and monotonically assigned attempt number before starting a provider process. A terminal receipt then records the exact outcome. Reopening the Store, changing a claim, or creating a replacement execution does not create a new lineage or reset its bounded replacement budget.
+One stable outer operation-lineage identifier shall be derived before the initial protected dispatch from task, stage, frozen authority, baseline, contract, and candidate when applicable. Provider, actor, executable, arguments, and provider-command identity are deliberately excluded from this outer key. Each concrete command attempt is a child of the operation lineage and records those command identities. The Store shall persist a dispatch intent with the outer lineage and monotonically assigned attempt number before starting a provider process. A terminal receipt then records the exact outcome.
+
+The code-owned policy permits at most two started provider attempts per operation lineage: the initial attempt and at most one replacement after a durable terminal failure with no candidate. A preflight refusal before process start records no provider attempt. An attempt with an unknown outcome consumes its attempt number and prohibits automatic replacement even when the numeric budget has room. Reopening the Store, changing a claim or execution ID, choosing a fallback provider, resolving an alias, or changing provider configuration, executable, or command does not create a new outer lineage or reset its budget.
 
 Recovery rules:
 
 1. a live process owner retains its claim and blocks replacement;
 2. missing or unknown process ownership, or a dispatch intent without a provable terminal outcome, is an unknown side effect and blocks replacement;
-3. a provably dead process with a durable terminal failure and no candidate can be terminalized once, after which at most one replacement execution may be created under the same lineage, frozen authority, and global replacement budget;
+3. a provably dead process with a durable terminal failure and no candidate can be terminalized once, after which at most one replacement execution may be created under the same outer operation lineage, frozen authority, and global replacement budget;
 4. a durable candidate, PR, validation, or review record is reused only for the exact bound identity and never by provider-output similarity;
 5. source refresh re-evaluates stale evidence once, preserves genuine owner/specialist holds, and publishes one complete source snapshot before governed planning reads it;
 6. a targeted workflow-evidence repair is attempted at most once for the same finding identity and exact task inputs; recurrence preserves the candidate and records a typed exhausted owner instead of looping; and
@@ -118,13 +120,14 @@ Recovery may retry transient reads with the existing bounded retry controls. It 
 Acceptance:
 
 1. A table-driven synthetic journey interrupts after freeze, planning, claim, implementation handoff, candidate recording, validation, review, PR publication, and merge observation; reopening the Store preserves all earlier identities.
-2. Replaying every cut point produces at most one candidate, one PR publication, one active claim, and only the provider calls permitted by the single stable lineage budget; changing execution identity never resets a count.
+2. Replaying every cut point produces at most one candidate, one PR publication, one active claim, and no more than two started provider attempts under the single stable outer operation lineage; changing execution identity never resets a count.
 3. Crash injection immediately before dispatch-intent persistence, after intent persistence but before process start, immediately after process start, during output, after process exit, and immediately before terminal-receipt commit proves global provider-call counts. Any started attempt without a durable terminal outcome remains unknown and is never replaced automatically.
 4. Live, durably failed/dead, unknown, malformed, and missing process-owner cases take the exact rule above.
 5. Source refresh interruption exposes either the prior complete snapshot or the next complete snapshot, never a mixed approval/pin view.
 6. Fresh installation and an existing ledger containing a stale approved-spec dependency reach the same typed classification.
 7. Repeated identical workflow-proof failure stops after one targeted repair and preserves the exact candidate, findings, retry receipt, and next owner.
 8. An unrelated ready task continues while another task is under a genuine project hold.
+9. Fallback provider, provider alias, command drift, executable change, provider reconfiguration, new claim, and new execution ID all remain children of the same outer operation lineage and cannot reset the two-start total.
 
 ## SM-CAV-009: exact PR, CI, and merge delivery
 
@@ -147,7 +150,11 @@ Acceptance:
 
 This section wires the existing objective-governance artifacts into the normal runtime; it does not redesign objective planning.
 
-Objective delivery is enabled only by one immutable, accountable attachment record. The record is stored outside the candidate worktree, backed by one append-only StageMesh audit receipt, and created by an explicit operator action that reuses the configured accountable-approval authority. No provider may create it. Its strict version-1 fields are repository, task ID, objective ID, exact latest plan digest and revision, terminal task ID, contract digest, baseline SHA, authority digest, approver identity, and receipt ID. Unknown fields, duplicate active records, a missing/mismatched receipt, or any stale binding fail closed. A plan revision, contract change, baseline change, repository change, or authority change requires a new attachment; no field is silently refreshed.
+Objective delivery is enabled only by an immutable, accountable attachment chain. Every attachment is stored outside the candidate worktree, backed by one append-only StageMesh audit receipt, and created by an explicit operator action that reuses the configured accountable-approval authority. No provider may create it. Its strict version-1 fields are attachment digest, previous attachment digest or null for the root, repository, task ID, objective ID, exact latest plan digest and revision, terminal task ID, contract digest, baseline SHA, authority digest, approver identity, and receipt ID. The attachment digest is the SHA-256 of canonical JSON for every field except itself and the receipt ID; the receipt binds that digest and every field.
+
+The first attachment has a null predecessor. A plan revision, contract change, baseline change, or authority change creates an append-only supersession attachment naming the exact prior attachment and receipt digests. Exactly one continuous current leaf is authoritative. An older attachment becomes historical only when one authorized successor names it. Forks, cycles, gaps, multiple roots, multiple leaves, missing/corrupt predecessors, unauthorized successors, task/repository/objective changes within a chain, mismatched receipts, or unknown fields block. No field is silently refreshed and Store reopen recomputes the same chain. Changing objective ID requires separate amended authority; version 1 cannot repoint an attached task to another objective.
+
+The operator surface shall provide one narrow action for initial attachment and supersession. It accepts task and objective identifiers but no approver, authority, repository, baseline, contract, plan, terminal-task, digest, or receipt override; StageMesh derives all protected values. Supersession additionally requires the caller to name the exact current attachment digest as a compare-and-swap predecessor. The action uses the same trusted operator boundary as accountable planning approval and refuses from provider execution. It also refuses without configured accountable authority, without a current valid accountable planning-approval receipt whose approver and authority digest match that configuration, or when that approver conflicts with the plan's planner/challenger or any recorded implementer/reviewer identity. It writes the append-only audit receipt before the inspectable attachment projection and is idempotent only for identical complete inputs.
 
 The attached task shall be the single terminal task in the bound plan: no other plan task depends on it, and its transitive dependency closure covers every other task in that plan. Component tasks may complete through their normal exact-evidence gates so the terminal task can consume their results; they do not independently claim that the whole objective was delivered and require no attachment record. A stray plan file has no authority to attach or block a task. A task follows the existing non-objective path only when no attachment record or attachment receipt exists for it. If either exists, a stale, corrupt, ambiguous, unreceipted, or nonterminal attachment blocks; it never falls through to the legacy path. The runtime shall load the bound complete immutable plan lineage, accepted challenge, and exact candidate-bound evaluation using the existing safe-path and digest checks.
 
@@ -172,11 +179,13 @@ Acceptance:
 
 1. Unit and contract gates pass while one cross-component criterion fails; the task remains not delivered with `objective_not_achieved`.
 2. An unknown criterion yields `objective_inconclusive`; no DONE, publication, promotion, or merge occurs.
-3. Missing/mismatched attachment receipt, duplicate/stale/corrupt/nonterminal attachment, malformed plan, stale/self-evaluated/wrong-candidate evaluation, zero/multiple-terminal plan, incomplete-terminal closure, incomplete task map, and mismatched evidence fail closed. A stray unbound plan neither attaches nor blocks a task.
+3. Missing/mismatched attachment receipt, forked/gapped/cyclic/multiple-leaf chain, stale/corrupt/nonterminal attachment, malformed plan, stale/self-evaluated/wrong-candidate evaluation, zero/multiple-terminal plan, incomplete-terminal closure, incomplete task map, and mismatched evidence fail closed. A stray unbound plan neither attaches nor blocks a task.
 4. A complete accepted plan/challenge/evaluation with all criteria PASS and exact Store evidence reaches the existing delivery gate without bypassing any provider, review, CI, or merge rule.
 5. The durable decision record traces objective, plan, challenge, task/dependency IDs, candidates, contract/evidence digests, criterion results, evaluator, and final verdict.
 6. Reopen/retry returns the same decision until one immutable input changes; a changed plan or candidate requires a new evaluation.
 7. An already-DONE synthetic legacy task with a newly discovered failing attached objective is not published or reconciled as delivered.
+8. Initial attachment, valid plan revision/baseline supersession, Store reopen, competing successor forks, cycle/gap/corrupt predecessor, mismatched task/repository/objective, and stale compare-and-swap predecessor produce deterministic chain decisions.
+9. Missing accountable authority, provider-context invocation, missing/stale planning-approval receipt, receipt/config approver or authority mismatch, free-form protected-field override, and approver conflict with planner, challenger, implementer, or reviewer cannot create or supersede an attachment. The configured accountable operator boundary with a matching approval receipt and distinct roles creates the exact derived projection and matching durable receipt.
 
 ## Implementation scope and duplicate prevention
 
@@ -187,6 +196,7 @@ The implementation shall begin with acceptance tests against current main and ch
 - existing claim/execution, source-publication, approved-project-spec, planning-execution, remediation, and recovery modules for the bounded SM-CAV-008 cases;
 - existing delivery-state, publication, follow-up, outbound reconciliation, integration, and autonomous-supervisor modules for SM-CAV-009 and promotion enforcement;
 - `src/stagemesh/objective_governance.py` and one narrowly named objective-delivery decision module for SM-CAV-010;
+- the existing CLI/operator-command, accountable-approval, audit-receipt, and persistence modules, only for the strict objective attachment/supersession action and append-only chain above;
 - the focused tests for every touched component; and
 - component validation metadata only when a newly touched production/test pair is otherwise absent from the current catalog.
 
