@@ -21,13 +21,13 @@ The denominator remains the 24 capability rows in `docs/caventra-capability-gap-
 
 | Status | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| PRESENT | 6 | 11 | +5 |
-| PARTIAL | 13 | 10 | -3 |
+| PRESENT | 6 | 10 | +4 |
+| PARTIAL | 13 | 11 | -2 |
 | MISSING | 3 | 1 | -2 |
 | PROJECT-HOLD | 2 | 2 | 0 |
-| Open product capability gaps | 16 | 11 | -5 |
+| Open product capability gaps | 16 | 12 | -4 |
 
-The earlier 16 open gaps were distinct matrix rows, not the number of implementation tickets. This batch closes five rows completely and materially advances seven other rows without prematurely calling them closed.
+The earlier 16 open gaps were distinct matrix rows, not the number of implementation tickets. This batch closes four rows completely and materially advances eight other rows without prematurely calling them closed.
 
 ## Matrix transitions
 
@@ -37,7 +37,7 @@ The earlier 16 open gaps were distinct matrix rows, not the number of implementa
 | Computed readiness from issue pair, predecessors, pins, manifest and holds | PARTIAL | PRESENT | One reconciler now verifies exact source revisions/body digests, reciprocal task/spec bindings, structured accepted pins, pin ancestry, implementation dependencies, manifests, authority states, and explicit holds before selection. |
 | Direct atomic manifest ingestion and issue/contract equality | PARTIAL | PRESENT | Direct manifests bind literal create/modify/delete operations; the complete effective contract write scope must equal the manifest; candidate operations are checked against the exact base. |
 | Delegated parent/child admission | MISSING | PRESENT | Delegated parents and planning-only records are non-executable; active, registered-held, historical, and draft children have disjoint strict semantics and the complete fixture proves 2/3/4/80. |
-| Approved-pin and planning evidence use one authority path | PARTIAL | PRESENT | Candidate/selection state carries the exact snapshot, base, change, and manifest identity; serial and parallel planning paths freeze it durably and contract binding rejects missing or changed identity. |
+| Approved-pin and planning evidence use one authority path | PARTIAL | PARTIAL | Candidate/selection state carries the exact snapshot, base, change, and manifest identity; serial and parallel planning paths freeze it durably and contract binding rejects missing or changed identity. A valid workload mutation immediately after freeze can still reach contract creation and governed auto-planning before binding revalidates that identity, so an exact pre-planning fence remains required. |
 | TypeScript/Node exact named test acquisition | PARTIAL | PARTIAL | Exact `node --test TARGET`, aggregate gate, target, and command grammar are now derived without execution. Node 24 host identity and real Caventra execution remain for host qualification. |
 | UI/browser candidate evidence | PARTIAL | PARTIAL | Exact-candidate/loopback/route/viewport/hash/independent-review descriptors are structurally checked, but hosted browser evidence and a real varied task remain unexecuted. |
 | Workflow-file authorization and exact hosted evidence | PARTIAL | PARTIAL | Authorized workflow, exact PR head, job, and step are derived from the base; no hosted Caventra workflow was run. |
@@ -55,7 +55,7 @@ All other rows retain their prior status. In particular, objective-level accepta
 | SM-CAV-001 immutable queue snapshot | PASS | None at component boundary |
 | SM-CAV-002 authority and pin reconciliation | PASS | Real installed-host source refresh belongs to qualification |
 | SM-CAV-003 delegated scope semantics | PASS | Parent project integration acceptance remains a project responsibility |
-| SM-CAV-004 governed planning input | PASS | Executed provider/reviewer qualification belongs to SM-CAV-007 |
+| SM-CAV-004 governed planning input | PARTIAL | Revalidate the frozen workload identity before contract creation, governed planning, claim acquisition, or provider readiness; add serial and parallel post-freeze mutation regressions |
 | SM-CAV-005 exact scope and shared-file order | PASS | Accepted-base multi-task journey belongs to SM-CAV-008/011 |
 | SM-CAV-006 task-type capability preflight | PASS | Structural feasibility is not execution; all seven real paths belong to SM-CAV-011 |
 
@@ -71,13 +71,14 @@ All other rows retain their prior status. In particular, objective-level accepta
 
 ## Next ordered batch
 
-The next bounded specification shall cover SM-CAV-007 through SM-CAV-010 only:
+The next bounded specification shall cover the residual SM-CAV-004 boundary plus SM-CAV-007 through SM-CAV-010 only:
 
-1. provider and independent-review qualification, preserving specialist/owner holds;
-2. durable execution/recovery across claim, plan, candidate, validation, review, and PR identities;
-3. exact-head PR/CI/merge reconciliation; and
-4. objective verdict wiring so NOT_ACHIEVED or INCONCLUSIVE blocks DONE/promotion.
+1. exact frozen-identity revalidation before contract creation, governed planning, claim acquisition, or provider readiness, including post-freeze mutation cases;
+2. provider and independent-review qualification, preserving specialist/owner holds;
+3. durable execution/recovery across claim, plan, candidate, validation, review, and PR identities;
+4. exact-head PR/CI/merge reconciliation; and
+5. objective verdict wiring so NOT_ACHIEVED or INCONCLUSIVE blocks DONE/promotion.
 
 It shall split and rebase only reusable parts of draft PR #872 and the objective runtime portion already owned by #811. Optional hosted fast-forward work in #871, release PR #866, Caventra product changes, live/paid providers, and SM-CAV-011 ten-task qualification remain out of scope.
 
-After SM-CAV-007 through SM-CAV-010 merge and pass their own re-audit, SM-CAV-011 shall perform installed-host and ten-varied-task qualification. Caventra development remains paused until that final qualification proves the remaining PARTIAL rows.
+After the residual SM-CAV-004 repair and SM-CAV-007 through SM-CAV-010 merge and pass their own re-audit, SM-CAV-011 shall perform installed-host and ten-varied-task qualification. Caventra development remains paused until that final qualification proves the remaining PARTIAL rows.
