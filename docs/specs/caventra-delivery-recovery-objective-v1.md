@@ -69,6 +69,7 @@ Acceptance:
 4. Missing, malformed, or stale frozen identity produces one typed refusal and no provider or task command.
 5. Store reopen preserves the frozen identity and applies the same comparison before resume.
 6. The approved synthetic #5 fact enters bounded revision and independent rechallenge; a distinct unresolved product choice remains `PROJECT-HOLD` with its source and exact question.
+7. A parameterized serial-and-parallel boundary matrix injects a valid identity mutation immediately before stale-contract refresh, explicit governed planning, challenge, approval evaluation, claim acquisition, IMPLEMENT readiness, REVIEW readiness, and replacement execution. Each case proves the named boundary and every later boundary were not called, while the task and earlier evidence remain intact.
 
 ## SM-CAV-007: provider and independent-review qualification
 
@@ -81,14 +82,14 @@ Qualification shall record:
 - whether the result was executed, cancelled, partial, unavailable, skipped, or passed; and
 - for REVIEW, the implementer lineage, selected reviewer identity, and the exact independence decision.
 
-Unknown, skipped, cancelled, partial, timed-out, or malformed readiness is not PASS. IMPLEMENT and REVIEW receipts cannot be exchanged. Reconfiguration or command drift invalidates an earlier receipt. Same canonical actor always fails independence. Same provider also fails when the configured independent-review policy requires a distinct provider. A fallback reviewer earns its own receipt and cannot inherit the failed actor's identity.
+Unknown, skipped, cancelled, partial, timed-out, or malformed readiness is not PASS. IMPLEMENT and REVIEW receipts cannot be exchanged. Reconfiguration or command drift invalidates an earlier receipt. For the Caventra governed profile, the canonical REVIEW actor and canonical provider shall both differ from every IMPLEMENT actor and provider in the candidate lineage. Provider aliases that resolve to the same configured adapter, executable, account, or canonical provider identity are the same provider. Configuration cannot weaken either distinction. A fallback reviewer earns its own receipt and cannot inherit the failed actor's identity.
 
 A workload record marked for a qualified specialist or unresolved owner decision remains `PROJECT-HOLD`. Ordinary model review, provider availability, or a passing code review cannot satisfy that hold or relabel it as a StageMesh failure.
 
 Acceptance:
 
 1. Synthetic distinct IMPLEMENT and REVIEW actors with exact PR #873 command receipts pass to their respective dispatch boundaries.
-2. Same actor, forbidden same provider, missing actor, command drift, stale executable, and cross-stage receipt reuse fail before process start.
+2. Same actor, same canonical provider (including aliases), missing actor, command drift, stale executable, and cross-stage receipt reuse fail before process start even if local configuration requests weaker review.
 3. Cancellation, partial JSON, timeout, authentication failure, exhausted budget, and unavailable independent review preserve the task and produce honest non-PASS evidence.
 4. Alternate-reviewer recovery runs at most one newly qualified actor at a time and never turns the failed receipt into success.
 5. A specialist hold and an owner-decision hold remain `PROJECT-HOLD`; no provider is invoked for either.
@@ -98,36 +99,40 @@ Acceptance:
 
 The existing ledger remains the authority for claims, executions, candidates, evidence, and delivery. Each recoverable boundary shall persist enough immutable identity to decide after a process or runner restart whether to resume, retry once, refuse, or wait. Absence of proof never authorizes a second provider call.
 
-The durable identity set is: task, repository, frozen workload selection when configured, baseline, contract, plan, challenge, approval receipt, lifecycle stage, claim, execution and process owner, provider command receipt, worktree, candidate, validation, review, integration, PR, and merge observation. A boundary records only the identities that exist at that point; later recovery cannot invent an earlier identity.
+The durable identity set is: task, repository, frozen workload selection when configured, baseline, contract, plan, challenge, approval receipt, lifecycle stage, recovery lineage and attempt number, claim, execution and process owner, provider dispatch intent and terminal receipt, worktree, candidate, validation, review, integration, PR, and merge observation. A boundary records only the identities that exist at that point; later recovery cannot invent an earlier identity.
+
+One stable recovery-lineage identifier shall be derived before the initial protected dispatch from task, stage, frozen authority, baseline, contract, provider-command identity, and candidate when applicable. The Store shall persist a dispatch intent with the lineage and monotonically assigned attempt number before starting a provider process. A terminal receipt then records the exact outcome. Reopening the Store, changing a claim, or creating a replacement execution does not create a new lineage or reset its bounded replacement budget.
 
 Recovery rules:
 
-1. a live or unknown process owner retains its claim and blocks replacement;
-2. a provably dead process can be terminalized once, after which one replacement execution may be created with a new identity and the same frozen authority;
-3. a durable candidate, PR, validation, or review record is reused only for the exact bound identity and never by provider-output similarity;
-4. source refresh re-evaluates stale evidence once, preserves genuine owner/specialist holds, and publishes one complete source snapshot before governed planning reads it;
-5. a targeted workflow-evidence repair is attempted at most once for the same finding identity and exact task inputs; recurrence preserves the candidate and records a typed exhausted owner instead of looping; and
-6. a technical provenance question that current approved records answer follows bounded revision/rechallenge, while a genuine choice remains held.
+1. a live process owner retains its claim and blocks replacement;
+2. missing or unknown process ownership, or a dispatch intent without a provable terminal outcome, is an unknown side effect and blocks replacement;
+3. a provably dead process with a durable terminal failure and no candidate can be terminalized once, after which at most one replacement execution may be created under the same lineage, frozen authority, and global replacement budget;
+4. a durable candidate, PR, validation, or review record is reused only for the exact bound identity and never by provider-output similarity;
+5. source refresh re-evaluates stale evidence once, preserves genuine owner/specialist holds, and publishes one complete source snapshot before governed planning reads it;
+6. a targeted workflow-evidence repair is attempted at most once for the same finding identity and exact task inputs; recurrence preserves the candidate and records a typed exhausted owner instead of looping; and
+7. a technical provenance question that current approved records answer follows bounded revision/rechallenge, while a genuine choice remains held.
 
 Recovery may retry transient reads with the existing bounded retry controls. It must not force-delete a claim, kill an unknown process, create a second PR, substitute another branch, weaken a gate, or ask the founder to operate the runner.
 
 Acceptance:
 
 1. A table-driven synthetic journey interrupts after freeze, planning, claim, implementation handoff, candidate recording, validation, review, PR publication, and merge observation; reopening the Store preserves all earlier identities.
-2. Replaying every cut point produces at most one candidate, one PR publication, one active claim, and one provider execution per execution identity.
-3. Live, dead, unknown, malformed, and missing process-owner cases take the exact rule above.
-4. Source refresh interruption exposes either the prior complete snapshot or the next complete snapshot, never a mixed approval/pin view.
-5. Fresh installation and an existing ledger containing a stale approved-spec dependency reach the same typed classification.
-6. Repeated identical workflow-proof failure stops after one targeted repair and preserves the exact candidate, findings, retry receipt, and next owner.
-7. An unrelated ready task continues while another task is under a genuine project hold.
+2. Replaying every cut point produces at most one candidate, one PR publication, one active claim, and only the provider calls permitted by the single stable lineage budget; changing execution identity never resets a count.
+3. Crash injection immediately before dispatch-intent persistence, after intent persistence but before process start, immediately after process start, during output, after process exit, and immediately before terminal-receipt commit proves global provider-call counts. Any started attempt without a durable terminal outcome remains unknown and is never replaced automatically.
+4. Live, durably failed/dead, unknown, malformed, and missing process-owner cases take the exact rule above.
+5. Source refresh interruption exposes either the prior complete snapshot or the next complete snapshot, never a mixed approval/pin view.
+6. Fresh installation and an existing ledger containing a stale approved-spec dependency reach the same typed classification.
+7. Repeated identical workflow-proof failure stops after one targeted repair and preserves the exact candidate, findings, retry receipt, and next owner.
+8. An unrelated ready task continues while another task is under a genuine project hold.
 
 ## SM-CAV-009: exact PR, CI, and merge delivery
 
-The Caventra governed profile remains PR-only. Local integration success is not upstream delivery. Publication, hosted-check observation, independent review, promotion, merge, and external-merge reconciliation shall use one exact delivery identity: repository, task, candidate SHA, PR number and URL, head SHA, base ref, required-check policy, approval receipt when configured, and observed merge commit.
+The Caventra governed profile remains PR-only. Local integration success is not upstream delivery. Publication, hosted-check observation, independent review, promotion, merge, and external-merge reconciliation shall use one exact delivery identity: repository, task, candidate SHA, PR number and URL, head SHA, base ref, required-check policy, approval receipt when configured, and observed merge commit. The published PR head shall equal the exact candidate SHA at every accepted boundary.
 
 The runtime shall distinguish candidate-head evidence from merge-preview evidence. Only configured required checks for the exact candidate head can satisfy promotion. A missing, skipped, cancelled, neutral, stale, or failed required check blocks. A changed head, changed base, stale review, missing independent review, unresolved finding, or ambiguous merge ancestry blocks without opening another PR.
 
-When a PR is merged outside StageMesh, reconciliation shall verify the configured repository, recorded PR, published head, current merged head, base, required exact-head checks, candidate containment, merge ancestry, and authorized merge actor where the current policy requires it. Only then may it record the accepted merge and close the upstream issue. The observation is idempotent.
+When a PR is merged outside StageMesh, reconciliation shall verify the configured repository, recorded PR, published head, merged head, base, required exact-head checks, merge ancestry, and authorized merge actor where the current policy requires it. The published and merged heads shall both equal the exact candidate SHA. A changed head is external divergence: if still open it must become a new StageMesh candidate and repeat planning bindings, validation, independent review, objective decision, and hosted checks before any merge authority; if already merged it may be recorded as divergence evidence but never accepted as delivery or used to close the upstream issue. Only an unchanged exact head may record the accepted merge. The observation is idempotent.
 
 Acceptance:
 
@@ -135,18 +140,21 @@ Acceptance:
 2. Exact-head success for every named required check permits promotion; merge-preview-only success does not.
 3. Changed head/base, stale review, missing/skipped/cancelled/failed check, unresolved finding, and unverified ancestry each block with no merge call.
 4. Restart while checks are pending resumes the same PR and does not republish or duplicate a follow-up.
-5. An externally merged unchanged head and an authorized, fully revalidated changed head reconcile once; every failed identity or ancestry case remains unmerged in StageMesh evidence.
+5. An externally merged unchanged exact head reconciles once. An open changed head is blocked until it becomes a new fully gated candidate, and an already-merged changed head records external divergence without accepted delivery; every failed identity or ancestry case remains unmerged in StageMesh evidence.
 6. Optional hosted fast-forward mode from PR #871 is neither imported nor required.
 
 ## SM-CAV-010: objective outcome blocks delivery
 
 This section wires the existing objective-governance artifacts into the normal runtime; it does not redesign objective planning.
 
-An objective-delivery task is the single terminal task in one latest valid objective plan: no other plan task depends on it, and its transitive dependency closure covers every other task in that plan. Component tasks may complete through their normal exact-evidence gates so the terminal task can consume their results; they do not independently claim that the whole objective was delivered. A plan with zero or multiple terminal tasks, an incomplete terminal dependency closure, or more than one active latest plan naming the same terminal task is `objective_binding_ambiguous` and blocks objective delivery. A task that is not such a terminal task follows the existing non-objective path. The runtime shall load the complete immutable plan lineage, the accepted challenge for the active plan, and the exact candidate-bound evaluation using the existing safe-path and digest checks.
+Objective delivery is enabled only by one immutable, accountable attachment record. The record is stored outside the candidate worktree, backed by one append-only StageMesh audit receipt, and created by an explicit operator action that reuses the configured accountable-approval authority. No provider may create it. Its strict version-1 fields are repository, task ID, objective ID, exact latest plan digest and revision, terminal task ID, contract digest, baseline SHA, authority digest, approver identity, and receipt ID. Unknown fields, duplicate active records, a missing/mismatched receipt, or any stale binding fail closed. A plan revision, contract change, baseline change, repository change, or authority change requires a new attachment; no field is silently refreshed.
+
+The attached task shall be the single terminal task in the bound plan: no other plan task depends on it, and its transitive dependency closure covers every other task in that plan. Component tasks may complete through their normal exact-evidence gates so the terminal task can consume their results; they do not independently claim that the whole objective was delivered and require no attachment record. A stray plan file has no authority to attach or block a task. A task follows the existing non-objective path only when no attachment record or attachment receipt exists for it. If either exists, a stale, corrupt, ambiguous, unreceipted, or nonterminal attachment blocks; it never falls through to the legacy path. The runtime shall load the bound complete immutable plan lineage, accepted challenge, and exact candidate-bound evaluation using the existing safe-path and digest checks.
 
 For promotion, integration, DONE, PR publication, merge, or external-merge reconciliation of an objective-delivery task, one shared objective-delivery decision shall require:
 
 - the active plan and accepted challenge identities;
+- the exact accountable attachment and authority receipt;
 - the terminal task and every plan dependency to be represented without cycles or unknown task IDs;
 - exact current candidate and bound contract/validation/review/integration evidence for each completed plan task;
 - criterion evidence references that name the task, candidate, evidence kind, and digest they claim;
@@ -164,7 +172,7 @@ Acceptance:
 
 1. Unit and contract gates pass while one cross-component criterion fails; the task remains not delivered with `objective_not_achieved`.
 2. An unknown criterion yields `objective_inconclusive`; no DONE, publication, promotion, or merge occurs.
-3. Missing, malformed, stale, self-evaluated, wrong-candidate, ambiguous-plan, zero/multiple-terminal, incomplete-terminal-closure, incomplete-task-map, and mismatched-evidence cases fail closed.
+3. Missing/mismatched attachment receipt, duplicate/stale/corrupt/nonterminal attachment, malformed plan, stale/self-evaluated/wrong-candidate evaluation, zero/multiple-terminal plan, incomplete-terminal closure, incomplete task map, and mismatched evidence fail closed. A stray unbound plan neither attaches nor blocks a task.
 4. A complete accepted plan/challenge/evaluation with all criteria PASS and exact Store evidence reaches the existing delivery gate without bypassing any provider, review, CI, or merge rule.
 5. The durable decision record traces objective, plan, challenge, task/dependency IDs, candidates, contract/evidence digests, criterion results, evaluator, and final verdict.
 6. Reopen/retry returns the same decision until one immutable input changes; a changed plan or candidate requires a new evaluation.
@@ -182,7 +190,7 @@ The implementation shall begin with acceptance tests against current main and ch
 - the focused tests for every touched component; and
 - component validation metadata only when a newly touched production/test pair is otherwise absent from the current catalog.
 
-Before implementation is marked ready, its governing issue and contract shall replace these categories with an exact `allowed_files` list. No implementation change may touch `docs/specs/**`, the original or post-batch audit, release/version/package metadata, unrelated UI/operator output, provider defaults, Caventra files, or workflow files except a focused StageMesh test fixture explicitly named by that contract.
+Before implementation is marked ready, its governing issue and contract shall replace these categories with an exact `allowed_files` list. No implementation change may touch `docs/specs/**`, the original or post-batch audit, release/version/package metadata, unrelated UI/operator output, provider defaults, Caventra files, or any active workflow file under `.github/workflows/**`. Inert synthetic workflow documents are allowed only as data under an exact test-fixture path such as `tests/fixtures/workflows/**` named by that contract; they must not be runnable repository workflows.
 
 Use current main implementations where they pass. Reusable draft PR #872 changes must be re-authored or cherry-picked by exact hunk onto the merged specification base, reviewed against this file, and accompanied by focused regressions. The draft branch itself must not be merged, retargeted, or treated as a passing batch. PR #871 remains deferred. Issue #811 remains the owner of the final independent governed-profile canary; this batch closes its runtime objective gate only.
 
