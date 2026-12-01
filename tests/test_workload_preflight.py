@@ -731,6 +731,25 @@ def test_binding_requires_selection_for_configured_workload(
     assert "selection_missing" in str(refused.value)
 
 
+def test_frozen_selection_survives_store_reopen(workload: WorkloadFixture) -> None:
+    with workload.store.conn:
+        workload.store.conn.execute(
+            "INSERT INTO tasks(id, title, stage, status, source, source_id, project, created_at, updated_at) "
+            "VALUES ('task-0', 'task task-0', 'PLAN', 'OPEN', 'github', '1000', NULL, 1, 1)"
+        )
+    report = preflight_workload(workload.project, workload.store)
+    selected = workload_identity(report, "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    reopened = Store(workload.store.db_path)
+    reopened.migrate()
+
+    try:
+        bound = bind_task_contract(reopened, workload.project, "task-0", workload.base)
+        assert bound.baseline_sha == workload.base
+    finally:
+        reopened.close()
+
+
 def test_structured_specification_pin_cannot_be_satisfied_by_historical_prose(
     workload: WorkloadFixture,
 ) -> None:
@@ -808,6 +827,20 @@ def test_command_rejects_undeclared_extensionless_filename(
     snapshot = copy.deepcopy(workload.snapshot)
     command = snapshot["changes"][0]["capability"]["command"]
     command["argv"].append("Makefile")
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "typescript_command"
+
+
+@pytest.mark.parametrize("argument", ["--config=Makefile", "--test", "--alternate-test"])
+def test_command_rejects_embedded_repeated_or_alternate_fixed_argument(
+    workload: WorkloadFixture, argument: str
+) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    snapshot["changes"][0]["capability"]["command"]["argv"].append(argument)
     workload.write(snapshot)
 
     report = preflight_workload(workload.project, workload.store)
