@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from .contracts import ChangeContract, ContractError, parse_contract, task_contract_path
 from .git import GitError, GitWorkspace
@@ -123,6 +124,13 @@ def preflight_workload(
         return report
     except WorkloadPreflightError as exc:
         return _failure(path, exc.code, str(exc), root)
+    except (AttributeError, KeyError, TypeError) as exc:
+        return _failure(
+            path,
+            "snapshot_validation",
+            f"workload snapshot contains malformed validation data ({type(exc).__name__})",
+            root,
+        )
 
 
 def task_admission_problem(
@@ -154,11 +162,42 @@ def task_admission_problem(
         return f"workload_preflight:project_hold: {reason}"
     if contract is not None:
         expected = row.get("files")
-        if not isinstance(expected, list) or tuple(expected) != tuple(
-            sorted(contract.allowed_files)
-        ):
+        if not isinstance(expected, list) or tuple(expected) != _contract_write_scope(contract):
             return "workload_preflight:scope_mismatch: contract files differ from the immutable manifest"
     return None
+
+
+def candidate_admission_problem(
+    project: Path,
+    store: SourceStateStore,
+    task_id: str,
+    baseline_sha: str | None,
+    candidate_sha: str,
+) -> str | None:
+    report = preflight_workload(project, store)
+    if not report.get("configured"):
+        return None
+    problem = task_admission_problem(project, store, task_id, report=report)
+    if problem:
+        return problem
+    admissions = report.get("admissions", {})
+    row = admissions.get(task_id) if isinstance(admissions, dict) else None
+    operations = row.get("operations") if isinstance(row, dict) else None
+    if not isinstance(operations, list):
+        return "workload_preflight:operations_missing: immutable operations are unavailable"
+    expected: dict[str, str] = {}
+    for item in operations:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"path", "operation"}
+            or not isinstance(item.get("path"), str)
+            or not isinstance(item.get("operation"), str)
+        ):
+            return "workload_preflight:operations_invalid: immutable operations are malformed"
+        expected[str(item["path"])] = str(item["operation"])
+    from .scoped_validation import candidate_operation_problem
+
+    return candidate_operation_problem(project, baseline_sha, candidate_sha, expected)
 
 
 def _snapshot_path(root: Path, value: Path | None) -> Path:
@@ -597,6 +636,12 @@ def _reciprocal(
         implementation_body,
         re.IGNORECASE | re.MULTILINE,
     )
+    specification_pin = re.findall(
+        r"^\s*approved\s+(?:specification\s+commit|exact\s+revision)\s*:\s*`?"
+        r"([0-9a-f]{40}(?:[0-9a-f]{24})?)\b`?",
+        specification_body,
+        re.IGNORECASE | re.MULTILINE,
+    )
     if governing != [change.specification.source_id] or implementations != [
         change.implementation.source_id
     ]:
@@ -608,9 +653,10 @@ def _reciprocal(
             "source_pin",
             f"change {change.change_id} implementation source has another approved pin",
         )
-    if change.spec_pin not in specification_body.casefold():
+    if [item.casefold() for item in specification_pin] != [change.spec_pin]:
         raise WorkloadPreflightError(
-            "source_pin", f"change {change.change_id} specification source lacks the approved pin"
+            "source_pin",
+            f"change {change.change_id} specification source has another approved pin",
         )
 
 
@@ -742,7 +788,7 @@ def _classify(
             contract = _contract(root, change.task_id)
             manifest = manifests[change.change_id]
             expected_files = tuple(path for path, _ in manifest.files)
-            if tuple(sorted(contract.allowed_files)) != expected_files:
+            if _contract_write_scope(contract) != expected_files:
                 raise WorkloadPreflightError(
                     "scope_mismatch",
                     f"task {change.task_id} contract differs from {change.change_id} manifest",
@@ -783,6 +829,18 @@ def _contract(root: Path, task_id: str) -> ChangeContract:
         raise WorkloadPreflightError(
             "contract_invalid", f"READY task {task_id} contract is invalid"
         ) from exc
+
+
+def _contract_write_scope(contract: ChangeContract) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            {
+                *contract.allowed_files,
+                *contract.allowed_generated_files,
+                *contract.approved_scope_expansions,
+            }
+        )
+    )
 
 
 def _capability(
@@ -830,7 +888,12 @@ def _validate_python(
     target = _path(capability.get("focused_test"), "Python focused test")
     marker = _path(capability.get("project_marker"), "Python project marker")
     command = _command(root, base, manifest, capability.get("command"), change.change_id)
-    if "pytest" not in command or target not in command:
+    if (
+        command[0].find("/") < 0
+        or command[1:3] != ("-m", "pytest")
+        or target not in command
+        or not _base_executable_exists(root, base, command[0])
+    ):
         raise WorkloadPreflightError(
             "python_command", f"change {change.change_id} lacks exact pytest coverage"
         )
@@ -849,6 +912,7 @@ def _validate_ui(
         capability,
         {
             "routes",
+            "route_files",
             "viewports",
             "hash_manifest",
             "loopback_only",
@@ -857,11 +921,19 @@ def _validate_ui(
         },
         "ui-browser capability",
     )
-    routes, viewports = capability.get("routes"), capability.get("viewports")
+    routes, route_files, viewports = (
+        capability.get("routes"),
+        capability.get("route_files"),
+        capability.get("viewports"),
+    )
     if (
         not isinstance(routes, list)
         or not routes
         or not all(isinstance(item, str) and item.startswith("/") for item in routes)
+        or len(set(routes)) != len(routes)
+        or not isinstance(route_files, dict)
+        or set(route_files) != set(routes)
+        or not all(isinstance(item, str) and literal_path(item) for item in route_files.values())
         or not isinstance(viewports, list)
         or not viewports
         or not all(
@@ -879,6 +951,12 @@ def _validate_ui(
         )
     target = _path(capability.get("hash_manifest"), "browser hash manifest")
     _authorized_path(root, base, manifest, target)
+    for route, route_file in route_files.items():
+        if not isinstance(route, str) or not isinstance(route_file, str):
+            raise WorkloadPreflightError(
+                "ui_evidence", f"change {change.change_id} has malformed route evidence"
+            )
+        _authorized_path(root, base, manifest, route_file)
 
 
 def _validate_workflow(
@@ -904,16 +982,44 @@ def _validate_workflow(
         )
     _authorized_path(root, base, manifest, workflow)
     body = _base_text(root, base, workflow, "workflow_missing")
-    if (
-        job not in body
-        or step not in body
-        or str(capability["head_ref"]) not in body
-        or "continue-on-error: true" in body
-    ):
+    if not _workflow_evidence_route(body, job, step, str(capability["head_ref"])):
         raise WorkloadPreflightError(
             "workflow_evidence",
             f"change {change.change_id} workflow evidence route is absent or skippable",
         )
+
+
+def _workflow_evidence_route(body: str, job: str, step: str, head_ref: str) -> bool:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job) or "continue-on-error: true" in body:
+        return False
+    lines = body.splitlines()
+    job_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.fullmatch(rf"  {re.escape(job)}:\s*", line)
+        ),
+        None,
+    )
+    if job_index is None or not any(line.rstrip() == "jobs:" for line in lines[:job_index]):
+        return False
+    job_lines: list[str] = []
+    for line in lines[job_index + 1 :]:
+        if line and not line.startswith("    "):
+            break
+        job_lines.append(line)
+    for index, line in enumerate(job_lines):
+        if re.fullmatch(rf"\s+-\s+name:\s*{re.escape(step)}\s*", line):
+            step_lines = job_lines[index + 1 :]
+            next_step = next(
+                (offset for offset, item in enumerate(step_lines) if re.match(r"\s+-\s+", item)),
+                len(step_lines),
+            )
+            return any(
+                re.match(r"\s+run:\s*", item) and head_ref in item
+                for item in step_lines[:next_step]
+            )
+    return False
 
 
 def _validate_multi_package(
@@ -943,8 +1049,40 @@ def _validate_multi_package(
         raise WorkloadPreflightError(
             "multi_package", f"change {change.change_id} lacks bounded package coverage and order"
         )
+    package_names: dict[str, str] = {}
+    package_payloads: dict[str, dict[str, object]] = {}
     for package in packages:
-        _base_file(root, base, str(package), "package_missing")
+        package_path = str(package)
+        try:
+            payload = json.loads(_base_text(root, base, package_path, "package_missing"))
+        except (TypeError, ValueError) as exc:
+            raise WorkloadPreflightError(
+                "multi_package", f"change {change.change_id} package metadata is malformed"
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("name"), str):
+            raise WorkloadPreflightError(
+                "multi_package", f"change {change.change_id} package metadata lacks a name"
+            )
+        name = str(payload["name"])
+        if name in package_names:
+            raise WorkloadPreflightError(
+                "multi_package", f"change {change.change_id} package names are not distinct"
+            )
+        package_names[name] = package_path
+        package_payloads[package_path] = payload
+    positions = {str(package): index for index, package in enumerate(order)}
+    for package_path, payload in package_payloads.items():
+        dependencies = payload.get("dependencies", {})
+        if not isinstance(dependencies, dict):
+            raise WorkloadPreflightError(
+                "multi_package", f"change {change.change_id} package dependencies are malformed"
+            )
+        for dependency in set(dependencies) & set(package_names):
+            if positions[package_names[dependency]] >= positions[package_path]:
+                raise WorkloadPreflightError(
+                    "multi_package",
+                    f"change {change.change_id} package dependency order disagrees with the base tree",
+                )
     command_argv = [
         _command(root, base, manifest, command, change.change_id) for command in commands
     ]
@@ -975,14 +1113,51 @@ def _validate_data_migration(
             "migration_profile",
             f"change {change.change_id} lacks a disposable local migration profile",
         )
-    _authorized_path(root, base, manifest, profile)
+    if dict(manifest.files).get(profile) != "modify":
+        raise WorkloadPreflightError(
+            "migration_profile",
+            f"change {change.change_id} migration profile is not derived from the base tree",
+        )
+    try:
+        profile_data = json.loads(_base_text(root, base, profile, "migration_profile"))
+    except (TypeError, ValueError) as exc:
+        raise WorkloadPreflightError(
+            "migration_profile", f"change {change.change_id} migration profile is malformed"
+        ) from exc
+    endpoint = profile_data.get("endpoint") if isinstance(profile_data, dict) else None
+    try:
+        parsed = urlsplit(endpoint) if isinstance(endpoint, str) else None
+        hostname = parsed.hostname if parsed is not None else None
+    except ValueError as exc:
+        raise WorkloadPreflightError(
+            "migration_profile", f"change {change.change_id} migration endpoint is malformed"
+        ) from exc
+    if (
+        not isinstance(profile_data, dict)
+        or set(profile_data) != {"endpoint", "disposable", "destructive_scope"}
+        or profile_data.get("disposable") is not True
+        or profile_data.get("destructive_scope") != "transaction"
+        or parsed is None
+        or parsed.scheme not in {"postgres", "postgresql"}
+        or hostname not in {"127.0.0.1", "localhost", "::1"}
+    ):
+        raise WorkloadPreflightError(
+            "migration_profile",
+            f"change {change.change_id} migration profile is not bounded and loopback-only",
+        )
     if set(commands) != {"transaction", "migration", "rollback", "restart"}:
         raise WorkloadPreflightError(
             "migration_commands",
             f"change {change.change_id} lacks transaction/migration/rollback/restart checks",
         )
+    dangerous = {"--drop-all", "--force", "--production", "--no-transaction"}
     for command in commands.values():
-        _command(root, base, manifest, command, change.change_id)
+        argv = _command(root, base, manifest, command, change.change_id)
+        if dangerous & set(argv) or any("://" in argument for argument in argv):
+            raise WorkloadPreflightError(
+                "migration_commands",
+                f"change {change.change_id} migration command contains an unbounded endpoint or operation",
+            )
 
 
 def _validate_recovery(
@@ -1001,10 +1176,16 @@ def _validate_recovery(
     if (
         not isinstance(checkpoints, dict)
         or set(checkpoints) != {"planning", "implementation", "validation"}
-        or len(set(checkpoints.values())) != 3
-        or not isinstance(identities, list)
-        or set(identities) != {"spec", "base", "candidate", "process"}
-        or len(identities) != 4
+        or not all(isinstance(item, str) and literal_path(item) for item in checkpoints.values())
+        or len({str(item) for item in checkpoints.values()}) != 3
+        or not isinstance(identities, dict)
+        or identities
+        != {
+            "spec": change.spec_pin,
+            "base": base,
+            "candidate": "UNBOUND",
+            "process": "NONE",
+        }
         or capability.get("uncertain_process") != "block"
     ):
         raise WorkloadPreflightError(
@@ -1141,7 +1322,9 @@ def _verify_base(root: Path, base: str) -> None:
     git = GitWorkspace(root)
     try:
         head = git.head()
-        resolved = git.run("rev-parse", "--verify", f"{base}^{{commit}}").stdout.strip()
+        resolved = git.run(
+            "--no-replace-objects", "rev-parse", "--verify", f"{base}^{{commit}}"
+        ).stdout.strip()
     except GitError as exc:
         raise WorkloadPreflightError("base_revision", "workload base cannot be resolved") from exc
     if resolved != base or head != base:
@@ -1182,6 +1365,26 @@ def _base_file_exists(root: Path, base: str, path: str) -> bool:
     )
 
 
+def _base_executable_exists(root: Path, base: str, path: str) -> bool:
+    if not literal_path(path):
+        return False
+    result = GitWorkspace(root).run(
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "ls-tree",
+        base,
+        "--",
+        path,
+        check=False,
+        encoding="utf-8",
+    )
+    return (
+        result.returncode == 0
+        and bool(result.stdout.strip().split())
+        and result.stdout.split()[0] == "100755"
+    )
+
+
 def _base_tree_exists(root: Path, base: str, path: str) -> bool:
     result = GitWorkspace(root).run(
         "--no-replace-objects",
@@ -1200,7 +1403,11 @@ def _base_tree_exists(root: Path, base: str, path: str) -> bool:
 def _base_text(root: Path, base: str, path: str, code: str) -> str:
     _base_file(root, base, path, code)
     try:
-        return str(GitWorkspace(root).run("show", f"{base}:{path}", encoding="utf-8").stdout)
+        return str(
+            GitWorkspace(root)
+            .run("--no-replace-objects", "show", f"{base}:{path}", encoding="utf-8")
+            .stdout
+        )
     except (GitError, UnicodeDecodeError) as exc:
         raise WorkloadPreflightError(code, f"cannot read required base file: {path}") from exc
 

@@ -15,6 +15,7 @@ from stagemesh.git import GitWorkspace
 from stagemesh.persistence import Store
 from stagemesh.runtime_freshness import RuntimeFreshness
 from stagemesh.scope_manifest import ScopeManifestError, parse_scope_manifest
+from stagemesh.scoped_validation import candidate_operation_problem
 from stagemesh.task_selection import contract_state
 from stagemesh.workload_preflight import (
     preflight_workload,
@@ -65,17 +66,19 @@ class WorkloadFixture:
         )
 
 
-def _write(project: Path, name: str, text: str) -> None:
+def _write(project: Path, name: str, text: str, *, executable: bool = False) -> None:
     path = project / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    if executable:
+        path.chmod(0o755)
 
 
 def _command(argv: list[str], targets: list[str]) -> dict[str, object]:
     return {"argv": argv, "cwd": ".", "timeout_seconds": 30, "targets": targets}
 
 
-def _capability(task_type: str, files: list[dict[str, str]]) -> dict[str, object]:
+def _capability(task_type: str, files: list[dict[str, str]], base: str) -> dict[str, object]:
     paths = [item["path"] for item in files]
     if task_type == "typescript-node":
         target = paths[0]
@@ -90,12 +93,13 @@ def _capability(task_type: str, files: list[dict[str, str]]) -> dict[str, object
             "aggregate_gate": "aggregate",
             "focused_test": target,
             "project_marker": "pyproject.toml",
-            "command": _command(["python", "-m", "pytest", target], [target]),
+            "command": _command(["tools/project-python", "-m", "pytest", target], [target]),
         }
     if task_type == "ui-browser":
         return {
             "aggregate_gate": "aggregate",
             "routes": ["/", "/settings"],
+            "route_files": {"/": "web/index.html", "/settings": "web/settings.html"},
             "viewports": [[1280, 720], [390, 844]],
             "hash_manifest": paths[0],
             "loopback_only": True,
@@ -106,7 +110,7 @@ def _capability(task_type: str, files: list[dict[str, str]]) -> dict[str, object
         return {
             "aggregate_gate": "aggregate",
             "workflow": paths[0],
-            "job": "quality:",
+            "job": "quality",
             "step": "Exact head",
             "head_ref": "${{ github.event.pull_request.head.sha }}",
             "authorized": True,
@@ -139,7 +143,12 @@ def _capability(task_type: str, files: list[dict[str, str]]) -> dict[str, object
     return {
         "aggregate_gate": "aggregate",
         "checkpoints": checkpoints,
-        "preserve_identities": ["spec", "base", "candidate", "process"],
+        "preserve_identities": {
+            "spec": base,
+            "base": base,
+            "candidate": "UNBOUND",
+            "process": "NONE",
+        },
         "uncertain_process": "block",
         "command": _command(["python", paths[0]], [paths[0]]),
     }
@@ -148,6 +157,8 @@ def _capability(task_type: str, files: list[dict[str, str]]) -> dict[str, object
 def _direct_files(index: int) -> list[dict[str, str]]:
     if index == 3:
         return [{"path": ".github/workflows/quality.yml", "operation": "modify"}]
+    if index == 5:
+        return [{"path": "config/migration-test.json", "operation": "modify"}]
     if index == 6:
         return [
             {"path": f"generated/recovery-{name}.json", "operation": "create"}
@@ -186,8 +197,27 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
     git.run("config", "user.email", "test@example.invalid")
     git.run("config", "user.name", "StageMesh Test")
     _write(project, "pyproject.toml", "[project]\nname='fixture'\n")
+    _write(project, "tools/project-python", '#!/bin/sh\nexec python "$@"\n', executable=True)
+    _write(project, "web/index.html", "<main>home</main>\n")
+    _write(project, "web/settings.html", "<main>settings</main>\n")
+    _write(
+        project,
+        "config/migration-test.json",
+        json.dumps(
+            {
+                "endpoint": "postgresql://127.0.0.1/test_fixture",
+                "disposable": True,
+                "destructive_scope": "transaction",
+            }
+        )
+        + "\n",
+    )
     _write(project, "packages/a/package.json", '{"name":"a"}\n')
-    _write(project, "packages/b/package.json", '{"name":"b"}\n')
+    _write(
+        project,
+        "packages/b/package.json",
+        '{"name":"b","dependencies":{"a":"workspace:*"}}\n',
+    )
     _write(
         project,
         ".github/workflows/quality.yml",
@@ -282,7 +312,7 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
             "dependencies": [],
             "scenarios": 5 if index < 31 else 4,
             "task_type": task_type,
-            "capability": _capability(str(task_type), files) if task_type else None,
+            "capability": _capability(str(task_type), files, base) if task_type else None,
         }
         changes.append(record)
         if ready:
@@ -564,6 +594,9 @@ def test_unordered_shared_writers_are_rejected(workload: WorkloadFixture) -> Non
     snapshot["base_revision"] = new_base
     for change in snapshot["changes"]:
         change["spec_pin"] = new_base
+        if change["task_type"] == "recovery":
+            change["capability"]["preserve_identities"]["spec"] = new_base
+            change["capability"]["preserve_identities"]["base"] = new_base
         if change["id"] in {"change-07", "change-08"}:
             change["manifest_revision"] = new_base
         implementation_id = change["implementation_source"]["id"]
@@ -608,6 +641,157 @@ def test_missing_referenced_base_file_and_legacy_absence(workload: WorkloadFixtu
     report = preflight_workload(workload.project, workload.store)
     assert report["configured"] is False
     assert report["ok"] is True
+
+
+def test_git_replace_ref_cannot_substitute_authority_blob(workload: WorkloadFixture) -> None:
+    git = GitWorkspace(workload.project)
+    manifest = "workloads/manifests/change-00.json"
+    original = git.run("rev-parse", f"{workload.base}:{manifest}").stdout.strip()
+    replacement_path = workload.project / "replacement-manifest.json"
+    replacement_path.write_text(
+        '{"scope":"planning-only","files":[],"children":[]}\n', encoding="utf-8"
+    )
+    replacement = git.run("hash-object", "-w", str(replacement_path)).stdout.strip()
+    git.run("replace", original, replacement)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is True, json.dumps(report, sort_keys=True)
+    assert report["manifest_blobs"]["change-00"] == original
+
+
+def test_no_contract_held_task_is_excluded_before_auto_planning(
+    workload: WorkloadFixture,
+) -> None:
+    assert not (workload.project / ".stagemesh" / "contracts" / "task-7.json").exists()
+
+    selection = contract_state(workload.store, workload.project, "task-7", auto_plan=True)
+
+    assert selection.startswith("unplannable:workload_preflight:project_hold")
+    with pytest.raises(ContractRejected) as refused:
+        bind_task_contract(workload.store, workload.project, "task-7", workload.base)
+    assert refused.value.reason == "workload_preflight"
+
+
+def test_generated_or_expanded_write_scope_must_equal_manifest(
+    workload: WorkloadFixture,
+) -> None:
+    contract_path = workload.project / ".stagemesh" / "contracts" / "task-0.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract["allowed_generated_files"] = ["generated/outside-manifest.txt"]
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "scope_mismatch"
+
+
+def test_structured_specification_pin_cannot_be_satisfied_by_historical_prose(
+    workload: WorkloadFixture,
+) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    binding = snapshot["changes"][0]["specification_source"]
+    state = workload.store.source_state("github", binding["id"])
+    state["objective"] = (
+        "Specification for implementation: #1000\n"
+        f"Approved exact revision: {'f' * 40}\n"
+        f"Historical note only: {workload.base}"
+    )
+    workload.store.cache_source("github", binding["id"], state, "fresh")
+    binding["body_digest"] = source_body_digest(str(state["objective"]))
+    binding["digest"] = source_authority_digest(state)
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "source_pin"
+
+
+def test_malformed_capability_returns_typed_failure(workload: WorkloadFixture) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    snapshot["changes"][6]["capability"]["checkpoints"]["validation"] = ["not", "a", "path"]
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "recovery_identity"
+
+
+def test_migration_rejects_nonlocal_or_destructive_command(workload: WorkloadFixture) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    command = snapshot["changes"][5]["capability"]["commands"]["migration"]
+    command["argv"].extend(["https://prod.example.invalid", "--drop-all"])
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "migration_commands"
+
+
+def test_all_task_types_fail_when_exact_base_evidence_disappears(
+    workload: WorkloadFixture,
+) -> None:
+    mutations = [
+        (0, lambda item: item.update(focused_test="missing/ts.test.js"), "capability_path"),
+        (1, lambda item: item.update(project_marker="missing-pyproject.toml"), "python_marker"),
+        (
+            2,
+            lambda item: item["route_files"].update({"/": "missing/index.html"}),
+            "capability_path",
+        ),
+        (3, lambda item: item.update(step="Missing exact-head step"), "workflow_evidence"),
+        (
+            4,
+            lambda item: item["packages"].__setitem__(1, "missing/package.json"),
+                "multi_package",
+        ),
+        (5, lambda item: item.update(profile="missing/migration.json"), "migration_profile"),
+        (
+            6,
+            lambda item: item["checkpoints"].update({"validation": "missing/checkpoint.json"}),
+            "capability_path",
+        ),
+    ]
+    for index, mutate, code in mutations:
+        snapshot = copy.deepcopy(workload.snapshot)
+        capability = snapshot["changes"][index]["capability"]
+        mutate(capability)
+        if index == 0:
+            capability["command"]["argv"][-1] = capability["focused_test"]
+            capability["command"]["targets"] = [capability["focused_test"]]
+        if index == 4:
+            capability["dependency_order"][1] = capability["packages"][1]
+            capability["commands"][1]["argv"][-1] = capability["packages"][1]
+            capability["commands"][1]["targets"] = [capability["packages"][1]]
+        workload.write(snapshot)
+        report = preflight_workload(workload.project, workload.store)
+        assert report["ok"] is False
+        assert report["errors"][0]["code"] == code
+
+
+def test_candidate_operations_must_match_manifest(tmp_path: Path) -> None:
+    project = tmp_path / "operations"
+    project.mkdir()
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    git.run("config", "user.email", "test@example.invalid")
+    git.run("config", "user.name", "StageMesh Test")
+    _write(project, "README.md", "base\n")
+    base = git.commit_all("base")
+    _write(project, "created.txt", "candidate\n")
+    candidate = git.commit_all("candidate")
+
+    assert candidate_operation_problem(project, base, candidate, {"created.txt": "create"}) is None
+    assert "requires modify" in str(
+        candidate_operation_problem(project, base, candidate, {"created.txt": "modify"})
+    )
+    assert "outside" in str(
+        candidate_operation_problem(project, base, candidate, {"README.md": "modify"})
+    )
 
 
 def test_selection_and_binding_share_held_workload_refusal(workload: WorkloadFixture) -> None:
@@ -698,3 +882,14 @@ def test_scope_manifest_strict_shapes_and_paths() -> None:
         parse_scope_manifest(
             '{"scope":"direct","files":[{"path":"../escape.py","operation":"create"}],"children":[]}'
         )
+    for path in ("NUL", "con.txt", "aux/file.py", "COM1.log", "nested/Lpt9.json"):
+        with pytest.raises(ScopeManifestError):
+            parse_scope_manifest(
+                json.dumps(
+                    {
+                        "scope": "direct",
+                        "files": [{"path": path, "operation": "create"}],
+                        "children": [],
+                    }
+                )
+            )

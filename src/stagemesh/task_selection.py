@@ -47,7 +47,12 @@ class Candidate:
 
     @property
     def key(self) -> tuple[Any, ...]:
-        return (self.priority_rank, self.preferred_rank, 0 if self.contract == "valid" else 1, self.tie_value)
+        return (
+            self.priority_rank,
+            self.preferred_rank,
+            0 if self.contract == "valid" else 1,
+            self.tie_value,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,7 +138,8 @@ def last_auto_recovery_at(store: Store, task_id: str) -> float:
     """When StageMesh itself last chose to retry this task: failures recorded before that are history, not a reason to skip it."""
     latest = 0.0
     for row in store.conn.execute(
-        "SELECT payload, created_at FROM audit_events WHERE event_type IN (?, ?) ORDER BY created_at DESC LIMIT 100", _AUTO_RECOVERY_EVENTS
+        "SELECT payload, created_at FROM audit_events WHERE event_type IN (?, ?) ORDER BY created_at DESC LIMIT 100",
+        _AUTO_RECOVERY_EVENTS,
     ):
         try:
             payload = json.loads(row["payload"])
@@ -156,10 +162,15 @@ def stale_failure(store: Store, task: Any) -> str | None:
             "SELECT status, created_at FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (task["id"], candidate["sha"], EvidenceKind.INTEGRATION),
         ).fetchone()
-        if row is not None and row["status"] == EvidenceStatus.FAILED and float(row["created_at"]) > last_auto_recovery_at(store, str(task["id"])):
+        if (
+            row is not None
+            and row["status"] == EvidenceStatus.FAILED
+            and float(row["created_at"]) > last_auto_recovery_at(store, str(task["id"]))
+        ):
             return "latest integration failed"
     pending = store.conn.execute(
-        "SELECT stage FROM task_remediations WHERE task_id=? AND cleared=0 ORDER BY created_at DESC LIMIT 1", (task["id"],)
+        "SELECT stage FROM task_remediations WHERE task_id=? AND cleared=0 ORDER BY created_at DESC LIMIT 1",
+        (task["id"],),
     ).fetchone()
     if pending is not None and task["stage"] == Stage.IMPLEMENT:
         return f"remediation pending after failed {pending['stage']}"
@@ -197,20 +208,27 @@ def contract_state(
     workload_report: dict[str, object] | None = None,
 ) -> str:
     """Shared read-only admission for selectors, window plans and execution entry points."""
+    from .workload_preflight import preflight_workload, task_admission_problem
+
+    workload_report = workload_report or preflight_workload(project, store)
+    problem = task_admission_problem(project, store, task_id, report=workload_report)
+    if problem:
+        return f"unplannable:{problem}"
     record = store.task_contract(task_id)
     path = task_contract_path(project, task_id)
     if record is not None or path is not None:
         try:
-            contract = (bound_contract_from_record(dict(record)).contract if record is not None
-                        else parse_contract(json.loads(path.read_text(encoding="utf-8"))))
+            contract = (
+                bound_contract_from_record(dict(record)).contract
+                if record is not None
+                else parse_contract(json.loads(path.read_text(encoding="utf-8")))
+            )
             size = len(canonical_contract_json(contract))
         except (OSError, ValueError, ContractError):
             return "unplannable:contract file or frozen binding is invalid"
         problem = contract_admission_problem(contract)
         if problem:
             return f"unplannable:{problem}"
-        from .workload_preflight import task_admission_problem
-
         problem = task_admission_problem(project, store, task_id, contract, workload_report)
         if problem:
             return f"unplannable:{problem}"
@@ -219,7 +237,9 @@ def contract_state(
             return f"unplannable:{problem}"
         if size > MAX_CANONICAL_CONTRACT_CHARS:
             return "unplannable:contract exceeds the size limit"
-        if store.latest_candidate(task_id) is None:  # before any implementation: a contract that cannot be satisfied is not admitted
+        if (
+            store.latest_candidate(task_id) is None
+        ):  # before any implementation: a contract that cannot be satisfied is not admitted
             from .contract_feasibility import check_contract_feasibility
 
             report = check_contract_feasibility(project, contract)
@@ -270,7 +290,14 @@ def _collect(
         labels = task_labels(store, task)
         if outside_label_selector(store, task, policy.required_label):
             from .selection_scope import task_problem
-            skipped.append({"task_id": task_id, "reason": task_problem(store, task) or label_selector_reason(policy.required_label)})
+
+            skipped.append(
+                {
+                    "task_id": task_id,
+                    "reason": task_problem(store, task)
+                    or label_selector_reason(policy.required_label),
+                }
+            )
             continue
         objective_reason = objective_root_reason(store, task)
         if objective_reason is not None:
@@ -286,13 +313,17 @@ def _collect(
             continue
         stale = stale_failure(store, task)
         if stale is not None:
-            reason = stale if stale.startswith("recent provider pool exhaustion") else f"stale failed state ({stale}); continuing with other eligible tasks"
+            reason = (
+                stale
+                if stale.startswith("recent provider pool exhaustion")
+                else f"stale failed state ({stale}); continuing with other eligible tasks"
+            )
             skipped.append({"task_id": task_id, "reason": reason})
             continue
-        candidate = _candidate_from_task(
-            store, project, policy, auto_plan, task, workload_report
+        candidate = _candidate_from_task(store, project, policy, auto_plan, task, workload_report)
+        (unplannable if candidate.contract.startswith("unplannable:") else candidates).append(
+            candidate
         )
-        (unplannable if candidate.contract.startswith("unplannable:") else candidates).append(candidate)
     return candidates, unplannable, skipped
 
 
@@ -348,7 +379,9 @@ def select_next_task(
     # so the run reports its precise contract refusal (missing_contract / auto_plan_failed) instead of "no eligible task".
     pool = candidates or unplannable
     if candidates:
-        skipped.extend({"task_id": c.task_id, "reason": c.contract.split(":", 1)[1]} for c in unplannable)
+        skipped.extend(
+            {"task_id": c.task_id, "reason": c.contract.split(":", 1)[1]} for c in unplannable
+        )
     policy_info = _policy_info(policy)
     if not pool:
         remediation_pending = _recoverable_stale(skipped, "remediation pending after failed")
@@ -362,7 +395,9 @@ def select_next_task(
                 skipped,
                 policy_info,
             )
-        provider_exhausted = [item for item in skipped if item["reason"].startswith("recent provider pool exhaustion")]
+        provider_exhausted = [
+            item for item in skipped if item["reason"].startswith("recent provider pool exhaustion")
+        ]
         if provider_exhausted:
             recovered = provider_exhausted[0]
             return Selection(
@@ -374,17 +409,29 @@ def select_next_task(
                 policy_info,
             )
         raise SelectionRefusal(
-            "no_eligible_task", "no eligible OPEN task" + _skipped_text(skipped), skipped=skipped, policy=policy_info
+            "no_eligible_task",
+            "no eligible OPEN task" + _skipped_text(skipped),
+            skipped=skipped,
+            policy=policy_info,
         )
     ranked = sorted(pool, key=lambda c: c.key)
     listing = [c.to_dict() for c in ranked]
     if len(ranked) == 1:
         only = ranked[0]
-        return Selection("single", only.task_id, f"the only eligible task ({only.describe()})", listing, skipped, policy_info)
+        return Selection(
+            "single",
+            only.task_id,
+            f"the only eligible task ({only.describe()})",
+            listing,
+            skipped,
+            policy_info,
+        )
     if chooser is not None:
         picked = chooser(ranked)
         if picked is None or picked not in {c.task_id for c in ranked}:
-            raise SelectionRefusal("no_selection_made", "no task was chosen", candidates=listing, policy=policy_info)
+            raise SelectionRefusal(
+                "no_selection_made", "no task was chosen", candidates=listing, policy=policy_info
+            )
         return Selection("chosen", picked, "chosen interactively", listing, skipped, policy_info)
     if not policy.auto_select:
         raise SelectionRefusal(
@@ -418,8 +465,15 @@ def rank_batch_candidates(
     unplannable tasks are returned as skips while fresh work is available. When every otherwise eligible task is stale
     remediation, one bounded recovery task is returned so parallel continue behaves like single-task continue."""
     candidates, unplannable, skipped = _collect(store, project, policy, auto_plan)
-    skipped.extend({"task_id": c.task_id, "reason": c.contract.split(":", 1)[1], "kind": "unplannable"} for c in unplannable)
-    skipped.extend({"task_id": str(t["id"]), "reason": "blocked"} for t in store.tasks() if t["status"] == TaskStatus.BLOCKED)
+    skipped.extend(
+        {"task_id": c.task_id, "reason": c.contract.split(":", 1)[1], "kind": "unplannable"}
+        for c in unplannable
+    )
+    skipped.extend(
+        {"task_id": str(t["id"]), "reason": "blocked"}
+        for t in store.tasks()
+        if t["status"] == TaskStatus.BLOCKED
+    )
     if not candidates and not unplannable:
         remediation_pending = _recoverable_stale(skipped, "remediation pending after failed")
         if remediation_pending:
@@ -443,8 +497,14 @@ def _skipped_text(skipped: list[dict[str, str]]) -> str:
     if not skipped:
         return ""
     outside = [s for s in skipped if s["reason"].startswith("outside label selector")]
-    inside = [s for s in skipped if s not in outside]  # in-label reasons first so they are not buried by unrelated backlog
-    text = " (skipped: " + "; ".join(f"{s['task_id']}: {s['reason']}" for s in inside[:10]) + ")" if inside else ""
+    inside = [
+        s for s in skipped if s not in outside
+    ]  # in-label reasons first so they are not buried by unrelated backlog
+    text = (
+        " (skipped: " + "; ".join(f"{s['task_id']}: {s['reason']}" for s in inside[:10]) + ")"
+        if inside
+        else ""
+    )
     if outside:
         text += f" ({len(outside)} open task(s) {outside[0]['reason']}; no unlabelled fallback)"
     return text

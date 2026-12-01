@@ -13,6 +13,11 @@ from .git import GitError, GitWorkspace
 _REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _CHANGE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,199}")
 _CONTROL_DIRS = frozenset({".git", ".stagemesh", ".codex", ".agents"})
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{number}" for number in range(1, 10)}
+    | {f"LPT{number}" for number in range(1, 10)}
+)
 
 
 class ScopeManifestError(ValueError):
@@ -41,20 +46,28 @@ def read_scope_manifest(
     git = GitWorkspace(project)
     try:
         if git.run(
-            "--no-replace-objects", "merge-base", "--is-ancestor",
-            authority_revision, base_revision, check=False,
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            authority_revision,
+            base_revision,
+            check=False,
         ).returncode:
-            raise ScopeManifestError("manifest authority revision must be an ancestor of the workload base")
+            raise ScopeManifestError(
+                "manifest authority revision must be an ancestor of the workload base"
+            )
         authority = _tree_entry(git, authority_revision, path)
         current = _tree_entry(git, base_revision, path)
         if authority is None or authority[0] not in {"100644", "100755"}:
             raise ScopeManifestError("scope manifest is missing from its authority revision")
         if current != authority:
             raise ScopeManifestError("scope manifest changed after its authority revision")
-        size = int(git.run("cat-file", "-s", authority[1]).stdout.strip())
+        size = int(git.run("--no-replace-objects", "cat-file", "-s", authority[1]).stdout.strip())
         if size > 64_000:
             raise ScopeManifestError("scope manifest exceeds 64000 bytes")
-        source = git.run("cat-file", "blob", authority[1], encoding="utf-8").stdout
+        source = git.run(
+            "--no-replace-objects", "cat-file", "blob", authority[1], encoding="utf-8"
+        ).stdout
         manifest = parse_scope_manifest(source, authority[1])
         if manifest.kind == "direct":
             _verify_operations(git, base_revision, manifest.files)
@@ -69,12 +82,16 @@ def parse_scope_manifest(source: str, blob_sha: str = "") -> ScopeManifest:
     try:
         raw: object = json.loads(source, object_pairs_hook=_distinct_fields)
     except (TypeError, ValueError) as exc:
-        raise ScopeManifestError("scope manifest must contain valid JSON with distinct keys") from exc
+        raise ScopeManifestError(
+            "scope manifest must contain valid JSON with distinct keys"
+        ) from exc
     if not isinstance(raw, dict):
         raise ScopeManifestError("scope manifest root must be an object")
     unknown = set(raw) - {"scope", "files", "children"}
     if unknown:
-        raise ScopeManifestError("scope manifest contains unsupported fields: " + ", ".join(sorted(unknown)))
+        raise ScopeManifestError(
+            "scope manifest contains unsupported fields: " + ", ".join(sorted(unknown))
+        )
     kind = raw.get("scope", "direct")
     if kind not in {"direct", "delegated", "planning-only"}:
         raise ScopeManifestError("scope manifest scope must be direct, delegated, or planning-only")
@@ -98,6 +115,7 @@ def literal_path(value: object) -> TypeGuard[str]:
     return bool(
         all(part not in {"", ".", ".."} and not part.endswith((" ", ".")) for part in parts)
         and not any(part.casefold() in _CONTROL_DIRS for part in parts)
+        and not any(part.split(".", 1)[0].upper() in _WINDOWS_DEVICES for part in parts)
     )
 
 
@@ -110,11 +128,15 @@ def _files(value: object) -> tuple[tuple[str, str], ...]:
             raise ScopeManifestError("scope manifest file entries require only path and operation")
         path, operation = item.get("path"), item.get("operation")
         if not literal_path(path) or operation not in {"create", "modify", "delete"}:
-            raise ScopeManifestError("scope manifest files require literal paths and supported operations")
+            raise ScopeManifestError(
+                "scope manifest files require literal paths and supported operations"
+            )
         assert isinstance(path, str) and isinstance(operation, str)
         folded = path.casefold()
         if folded in entries:
-            raise ScopeManifestError("scope manifest file paths must be case-insensitively distinct")
+            raise ScopeManifestError(
+                "scope manifest file paths must be case-insensitively distinct"
+            )
         entries[folded] = (path, operation)
     return tuple(sorted(entries.values()))
 
@@ -138,17 +160,27 @@ def _verify_operations(
     for path, operation in entries:
         existing = _tree_entry(git, base_revision, path)
         if operation == "create" and existing is not None:
-            raise ScopeManifestError(f"manifest create operation conflicts with the base tree: {path}")
+            raise ScopeManifestError(
+                f"manifest create operation conflicts with the base tree: {path}"
+            )
         if operation in {"modify", "delete"} and (
             existing is None or existing[0] not in {"100644", "100755"}
         ):
-            raise ScopeManifestError(f"manifest {operation} operation lacks a regular base file: {path}")
+            raise ScopeManifestError(
+                f"manifest {operation} operation lacks a regular base file: {path}"
+            )
 
 
 def _tree_entry(git: GitWorkspace, revision: str, path: str) -> tuple[str, str] | None:
     line = git.run(
-        "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z",
-        revision, "--", path, encoding="utf-8",
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        revision,
+        "--",
+        path,
+        encoding="utf-8",
     ).stdout.rstrip("\0")
     if not line:
         return None
