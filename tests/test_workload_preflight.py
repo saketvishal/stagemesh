@@ -1,0 +1,700 @@
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+import stagemesh.cli as cli_module
+from stagemesh import run_window
+from stagemesh.cli import main
+from stagemesh.contract_binding import ContractRejected, bind_task_contract
+from stagemesh.git import GitWorkspace
+from stagemesh.persistence import Store
+from stagemesh.runtime_freshness import RuntimeFreshness
+from stagemesh.scope_manifest import ScopeManifestError, parse_scope_manifest
+from stagemesh.task_selection import contract_state
+from stagemesh.workload_preflight import (
+    preflight_workload,
+    source_authority_digest,
+    source_body_digest,
+)
+
+EXPECTED = {
+    "active_changes": 77,
+    "active_direct_children": 2,
+    "children": 89,
+    "delegated": 33,
+    "direct": 42,
+    "draft_children": 80,
+    "historical_children": 4,
+    "planning_only": 2,
+    "registered_project_hold_children": 3,
+    "scenarios": 339,
+    "task_types": 7,
+}
+TASK_TYPES = (
+    "typescript-node",
+    "python-api",
+    "ui-browser",
+    "workflow",
+    "multi-package",
+    "data-migration",
+    "recovery",
+)
+
+
+@dataclass
+class WorkloadFixture:
+    project: Path
+    store: Store
+    base: str
+    snapshot: dict[str, object]
+
+    @property
+    def path(self) -> Path:
+        return self.project / ".stagemesh" / "workload-preflight.json"
+
+    def write(self, snapshot: dict[str, object] | None = None) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps(snapshot or self.snapshot, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _write(project: Path, name: str, text: str) -> None:
+    path = project / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _command(argv: list[str], targets: list[str]) -> dict[str, object]:
+    return {"argv": argv, "cwd": ".", "timeout_seconds": 30, "targets": targets}
+
+
+def _capability(task_type: str, files: list[dict[str, str]]) -> dict[str, object]:
+    paths = [item["path"] for item in files]
+    if task_type == "typescript-node":
+        target = paths[0]
+        return {
+            "aggregate_gate": "aggregate",
+            "focused_test": target,
+            "command": _command(["node", "--test", target], [target]),
+        }
+    if task_type == "python-api":
+        target = paths[0]
+        return {
+            "aggregate_gate": "aggregate",
+            "focused_test": target,
+            "project_marker": "pyproject.toml",
+            "command": _command(["python", "-m", "pytest", target], [target]),
+        }
+    if task_type == "ui-browser":
+        return {
+            "aggregate_gate": "aggregate",
+            "routes": ["/", "/settings"],
+            "viewports": [[1280, 720], [390, 844]],
+            "hash_manifest": paths[0],
+            "loopback_only": True,
+            "exact_candidate": True,
+            "independent_decision": True,
+        }
+    if task_type == "workflow":
+        return {
+            "aggregate_gate": "aggregate",
+            "workflow": paths[0],
+            "job": "quality:",
+            "step": "Exact head",
+            "head_ref": "${{ github.event.pull_request.head.sha }}",
+            "authorized": True,
+        }
+    if task_type == "multi-package":
+        packages = ["packages/a/package.json", "packages/b/package.json"]
+        return {
+            "aggregate_gate": "aggregate",
+            "packages": packages,
+            "dependency_order": packages,
+            "commands": [_command(["python", package], [package]) for package in packages],
+        }
+    if task_type == "data-migration":
+        profile = paths[0]
+        return {
+            "aggregate_gate": "aggregate",
+            "profile": profile,
+            "local_only": True,
+            "disposable": True,
+            "commands": {
+                name: _command(["python", profile], [profile])
+                for name in ("transaction", "migration", "rollback", "restart")
+            },
+        }
+    checkpoints = {
+        "planning": paths[0],
+        "implementation": paths[1],
+        "validation": paths[2],
+    }
+    return {
+        "aggregate_gate": "aggregate",
+        "checkpoints": checkpoints,
+        "preserve_identities": ["spec", "base", "candidate", "process"],
+        "uncertain_process": "block",
+        "command": _command(["python", paths[0]], [paths[0]]),
+    }
+
+
+def _direct_files(index: int) -> list[dict[str, str]]:
+    if index == 3:
+        return [{"path": ".github/workflows/quality.yml", "operation": "modify"}]
+    if index == 6:
+        return [
+            {"path": f"generated/recovery-{name}.json", "operation": "create"}
+            for name in ("planning", "implementation", "validation")
+        ]
+    names = (
+        "ts.test.js",
+        "test_api.py",
+        "ui-hashes.json",
+        "unused",
+        "multi.txt",
+        "migration-profile.json",
+    )
+    suffix = names[index] if index < len(names) else f"accepted-{index}.txt"
+    return [{"path": f"generated/{suffix}", "operation": "create"}]
+
+
+def _source_state(
+    body: str, *, authority: str, hold_reason: str | None = None
+) -> dict[str, object]:
+    return {
+        "objective": body,
+        "state": "OPEN" if authority in {"READY", "PROJECT-HOLD"} else "CLOSED",
+        "eligible": authority == "READY",
+        "workload_authority": authority,
+        "hold_reason": hold_reason,
+        "revision": "fixture-source-v1",
+    }
+
+
+def _full_fixture(tmp_path: Path) -> WorkloadFixture:
+    project = tmp_path / "project"
+    project.mkdir()
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    git.run("config", "user.email", "test@example.invalid")
+    git.run("config", "user.name", "StageMesh Test")
+    _write(project, "pyproject.toml", "[project]\nname='fixture'\n")
+    _write(project, "packages/a/package.json", '{"name":"a"}\n')
+    _write(project, "packages/b/package.json", '{"name":"b"}\n')
+    _write(
+        project,
+        ".github/workflows/quality.yml",
+        "jobs:\n  quality:\n    steps:\n      - name: Exact head\n"
+        "        run: echo '${{ github.event.pull_request.head.sha }}'\n",
+    )
+
+    child_ids = [f"child-{index:02d}" for index in range(89)]
+    parent_children: dict[str, list[str]] = {}
+    offset = 0
+    for parent_index in range(33):
+        amount = 3 if parent_index < 23 else 2
+        parent_children[f"change-{42 + parent_index:02d}"] = child_ids[offset : offset + amount]
+        offset += amount
+
+    manifest_files: dict[str, list[dict[str, str]]] = {}
+    for index in range(77):
+        change_id = f"change-{index:02d}"
+        if index < 42:
+            files = _direct_files(index)
+            manifest = {"scope": "direct", "files": files, "children": []}
+            manifest_files[change_id] = files
+        elif index < 75:
+            manifest = {
+                "scope": "delegated",
+                "files": [],
+                "children": parent_children[change_id],
+            }
+            manifest_files[change_id] = []
+        else:
+            manifest = {"scope": "planning-only", "files": [], "children": []}
+            manifest_files[change_id] = []
+        _write(
+            project,
+            f"workloads/manifests/{change_id}.json",
+            json.dumps(manifest, sort_keys=True) + "\n",
+        )
+    base = git.commit_all("fixture base")
+
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    store.migrate()
+    changes: list[dict[str, object]] = []
+    source_states: dict[str, dict[str, object]] = {}
+    for index in range(77):
+        change_id = f"change-{index:02d}"
+        implementation_id, specification_id = str(1000 + index), str(2000 + index)
+        ready = index < 7
+        kind = "direct" if index < 42 else "delegated" if index < 75 else "planning-only"
+        authority = "READY" if ready else "ACCEPTED" if index < 42 else "PROJECT-HOLD"
+        hold_reason = (
+            "delegated or planning authority is not active" if authority == "PROJECT-HOLD" else None
+        )
+        implementation = _source_state(
+            f"Governing specification issue: #{specification_id}\n"
+            f"Approved specification commit: {base}",
+            authority=authority,
+            hold_reason=hold_reason,
+        )
+        specification = _source_state(
+            f"Specification for implementation: #{implementation_id}\n"
+            f"Approved exact revision: {base}",
+            authority="ACCEPTED",
+        )
+        source_states[implementation_id] = implementation
+        source_states[specification_id] = specification
+        store.cache_source("github", implementation_id, implementation, "fresh")
+        store.cache_source("github", specification_id, specification, "fresh")
+        task_type = TASK_TYPES[index] if ready else None
+        files = manifest_files[change_id]
+        task_id = f"task-{index}" if kind == "direct" else None
+        record: dict[str, object] = {
+            "id": change_id,
+            "kind": kind,
+            "task_id": task_id,
+            "implementation_source": {
+                "id": implementation_id,
+                "revision": str(implementation["revision"]),
+                "body_digest": source_body_digest(str(implementation["objective"])),
+                "digest": source_authority_digest(implementation),
+            },
+            "specification_source": {
+                "id": specification_id,
+                "revision": str(specification["revision"]),
+                "body_digest": source_body_digest(str(specification["objective"])),
+                "digest": source_authority_digest(specification),
+            },
+            "spec_pin": base,
+            "manifest_revision": base,
+            "manifest_path": f"workloads/manifests/{change_id}.json",
+            "authority": authority,
+            "hold_reason": hold_reason,
+            "dependencies": [],
+            "scenarios": 5 if index < 31 else 4,
+            "task_type": task_type,
+            "capability": _capability(str(task_type), files) if task_type else None,
+        }
+        changes.append(record)
+        if ready:
+            contract = {
+                "objective": f"implement fixture {index}",
+                "explicit": True,
+                "allowed_files": sorted(item["path"] for item in files),
+                "required_tests": [{"name": "aggregate", "command": ["python", "-c", "pass"]}],
+            }
+            _write(
+                project,
+                f".stagemesh/contracts/{task_id}.json",
+                json.dumps(contract, sort_keys=True) + "\n",
+            )
+
+    children: list[dict[str, object]] = []
+    parent_for = {child: parent for parent, values in parent_children.items() for child in values}
+    for index, child_id in enumerate(child_ids):
+        if index < 2:
+            active = changes[index]
+            children.append(
+                {
+                    "id": child_id,
+                    "parent": parent_for[child_id],
+                    "state": "ACTIVE-DIRECT",
+                    "implementation_source": active["implementation_source"],
+                    "active_change": active["id"],
+                }
+            )
+        elif index < 5:
+            source_id = str(3000 + index)
+            state = _source_state(
+                f"registered held child {child_id}",
+                authority="PROJECT-HOLD",
+                hold_reason="child specification is not active",
+            )
+            store.cache_source("github", source_id, state, "fresh")
+            children.append(
+                {
+                    "id": child_id,
+                    "parent": parent_for[child_id],
+                    "state": "REGISTERED-PROJECT-HOLD",
+                    "implementation_source": {
+                        "id": source_id,
+                        "revision": str(state["revision"]),
+                        "body_digest": source_body_digest(str(state["objective"])),
+                        "digest": source_authority_digest(state),
+                    },
+                    "active_change": None,
+                }
+            )
+        else:
+            children.append(
+                {
+                    "id": child_id,
+                    "parent": parent_for[child_id],
+                    "state": "HISTORICAL" if index < 9 else "DRAFT",
+                    "implementation_source": None,
+                    "active_change": None,
+                }
+            )
+    snapshot: dict[str, object] = {
+        "schema_version": 1,
+        "base_revision": base,
+        "expected": EXPECTED,
+        "changes": changes,
+        "children": children,
+    }
+    fixture = WorkloadFixture(project, store, base, snapshot)
+    fixture.write()
+    return fixture
+
+
+@pytest.fixture
+def workload(tmp_path: Path) -> WorkloadFixture:
+    fixture = _full_fixture(tmp_path)
+    yield fixture
+    fixture.store.close()
+
+
+def test_complete_77_89_339_fixture_is_deterministic_and_provider_free(
+    workload: WorkloadFixture,
+) -> None:
+    first = preflight_workload(workload.project, workload.store)
+    second = preflight_workload(workload.project, workload.store)
+
+    assert first["ok"] is True, json.dumps(first, sort_keys=True)
+    assert first["counts"] == EXPECTED
+    assert first["task_types"] == sorted(TASK_TYPES)
+    assert first["snapshot_digest"] == second["snapshot_digest"]
+    assert first["admissions"] == second["admissions"]
+    assert first["provider_calls"] == first["network_calls"] == first["task_commands_run"] == 0
+
+
+def test_child_classification_matches_materialization_boundary(workload: WorkloadFixture) -> None:
+    report = preflight_workload(workload.project, workload.store)
+    counts = report["counts"]
+    assert counts["active_direct_children"] == 2
+    assert counts["registered_project_hold_children"] == 3
+    assert counts["historical_children"] == 4
+    assert counts["draft_children"] == 80
+
+
+@pytest.mark.parametrize(
+    ("task_type", "mutate", "code"),
+    [
+        (
+            "typescript-node",
+            lambda item: item["command"].update(argv=["node", item["focused_test"]]),
+            "typescript_command",
+        ),
+        (
+            "python-api",
+            lambda item: item["command"].update(argv=["python", item["focused_test"]]),
+            "python_command",
+        ),
+        ("ui-browser", lambda item: item.update(loopback_only=False), "ui_evidence"),
+        ("workflow", lambda item: item.update(authorized=False), "workflow_authority"),
+        (
+            "multi-package",
+            lambda item: item.update(packages=[item["packages"][0]]),
+            "multi_package",
+        ),
+        ("data-migration", lambda item: item.update(local_only=False), "migration_profile"),
+        ("recovery", lambda item: item.update(uncertain_process="continue"), "recovery_identity"),
+    ],
+)
+def test_each_task_type_has_a_stable_negative_case(
+    workload: WorkloadFixture,
+    task_type: str,
+    mutate: object,
+    code: str,
+) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    change = next(item for item in snapshot["changes"] if item["task_type"] == task_type)
+    mutate(change["capability"])
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == code
+
+
+def test_global_count_cycle_and_stale_source_fail_closed(workload: WorkloadFixture) -> None:
+    count_drift = copy.deepcopy(workload.snapshot)
+    count_drift["expected"]["scenarios"] = 338
+    workload.write(count_drift)
+    assert (
+        preflight_workload(workload.project, workload.store)["errors"][0]["code"]
+        == "count_mismatch"
+    )
+
+    cycle = copy.deepcopy(workload.snapshot)
+    cycle["changes"][0]["dependencies"] = ["change-01"]
+    cycle["changes"][1]["dependencies"] = ["change-00"]
+    workload.write(cycle)
+    assert (
+        preflight_workload(workload.project, workload.store)["errors"][0]["code"]
+        == "dependency_cycle"
+    )
+
+    stale = copy.deepcopy(workload.snapshot)
+    stale["changes"][0]["implementation_source"]["digest"] = "0" * 64
+    workload.write(stale)
+    assert (
+        preflight_workload(workload.project, workload.store)["errors"][0]["code"] == "source_stale"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("missing", "source_incomplete"),
+        ("incomplete", "source_incomplete"),
+        ("changed-pin", "source_pin"),
+        ("new-hold", "source_authority"),
+        ("reciprocal", "source_binding"),
+    ],
+)
+def test_source_cache_reconciliation_failures_are_global(
+    workload: WorkloadFixture, case: str, code: str
+) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    binding = snapshot["changes"][0]["implementation_source"]
+    source_id = binding["id"]
+    state = workload.store.source_state("github", source_id)
+    if case == "missing":
+        workload.store.conn.execute(
+            "DELETE FROM source_cache WHERE source='github' AND source_id=?", (source_id,)
+        )
+        workload.store.conn.commit()
+    else:
+        if case == "incomplete":
+            state["admission_pending"] = {"reason": "refresh incomplete"}
+        elif case == "changed-pin":
+            state["objective"] = (
+                f"Governing specification issue: #2000\nApproved specification commit: {'f' * 40}"
+            )
+        elif case == "new-hold":
+            state["eligible"] = False
+        else:
+            state["objective"] = (
+                f"Governing specification issue: #2999\nApproved specification commit: {workload.base}"
+            )
+        workload.store.cache_source("github", source_id, state, "fresh")
+        binding["body_digest"] = source_body_digest(str(state["objective"]))
+        binding["digest"] = source_authority_digest(state)
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == code
+    assert report["provider_calls"] == report["network_calls"] == report["task_commands_run"] == 0
+
+
+def test_pin_duplicate_dependency_and_lost_gate_fail_closed(workload: WorkloadFixture) -> None:
+    invalid_pin = copy.deepcopy(workload.snapshot)
+    invalid_pin["changes"][0]["spec_pin"] = "f" * 40
+    workload.write(invalid_pin)
+    assert preflight_workload(workload.project, workload.store)["errors"][0]["code"] == "spec_pin"
+
+    duplicate = copy.deepcopy(workload.snapshot)
+    duplicate["changes"][1]["implementation_source"] = duplicate["changes"][0][
+        "implementation_source"
+    ]
+    workload.write(duplicate)
+    assert (
+        preflight_workload(workload.project, workload.store)["errors"][0]["code"]
+        == "duplicate_source"
+    )
+
+    unknown = copy.deepcopy(workload.snapshot)
+    unknown["changes"][0]["dependencies"] = ["not-a-change"]
+    workload.write(unknown)
+    assert preflight_workload(workload.project, workload.store)["errors"][0]["code"] == "dependency"
+
+    workload.write()
+    contract_path = workload.project / ".stagemesh" / "contracts" / "task-0.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract["required_tests"][0]["name"] = "renamed"
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    assert (
+        preflight_workload(workload.project, workload.store)["errors"][0]["code"]
+        == "aggregate_gate"
+    )
+
+
+def test_changed_manifest_fails_immutability(workload: WorkloadFixture) -> None:
+    changed_manifest = copy.deepcopy(workload.snapshot)
+    manifest_path = workload.project / "workloads" / "manifests" / "change-07.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "scope": "direct",
+                "files": [{"path": "generated/changed.txt", "operation": "create"}],
+                "children": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_base = GitWorkspace(workload.project).commit_all("change manifest after authority")
+    changed_manifest["base_revision"] = new_base
+    workload.write(changed_manifest)
+    assert preflight_workload(workload.project, workload.store)["errors"][0]["code"] == "manifest"
+
+
+def test_unordered_shared_writers_are_rejected(workload: WorkloadFixture) -> None:
+    snapshot = copy.deepcopy(workload.snapshot)
+    shared = [{"path": "generated/shared.txt", "operation": "create"}]
+    for index in (7, 8):
+        path = workload.project / "workloads" / "manifests" / f"change-{index:02d}.json"
+        path.write_text(
+            json.dumps({"scope": "direct", "files": shared, "children": []}),
+            encoding="utf-8",
+        )
+    new_base = GitWorkspace(workload.project).commit_all("shared writer manifests")
+    snapshot["base_revision"] = new_base
+    for change in snapshot["changes"]:
+        change["spec_pin"] = new_base
+        if change["id"] in {"change-07", "change-08"}:
+            change["manifest_revision"] = new_base
+        implementation_id = change["implementation_source"]["id"]
+        specification_id = change["specification_source"]["id"]
+        implementation = workload.store.source_state("github", implementation_id)
+        specification = workload.store.source_state("github", specification_id)
+        implementation["objective"] = (
+            f"Governing specification issue: #{specification_id}\n"
+            f"Approved specification commit: {new_base}"
+        )
+        specification["objective"] = (
+            f"Specification for implementation: #{implementation_id}\n"
+            f"Approved exact revision: {new_base}"
+        )
+        workload.store.cache_source("github", implementation_id, implementation, "fresh")
+        workload.store.cache_source("github", specification_id, specification, "fresh")
+        change["implementation_source"]["digest"] = source_authority_digest(implementation)
+        change["implementation_source"]["body_digest"] = source_body_digest(
+            str(implementation["objective"])
+        )
+        change["specification_source"]["digest"] = source_authority_digest(specification)
+        change["specification_source"]["body_digest"] = source_body_digest(
+            str(specification["objective"])
+        )
+    workload.write(snapshot)
+
+    report = preflight_workload(workload.project, workload.store)
+
+    assert report["ok"] is False
+    assert report["errors"][0]["code"] == "shared_file_order"
+
+
+def test_missing_referenced_base_file_and_legacy_absence(workload: WorkloadFixture) -> None:
+    missing = copy.deepcopy(workload.snapshot)
+    missing["changes"][1]["capability"]["project_marker"] = "missing-project.toml"
+    workload.write(missing)
+    assert (
+        preflight_workload(workload.project, workload.store)["errors"][0]["code"] == "python_marker"
+    )
+
+    workload.path.unlink()
+    report = preflight_workload(workload.project, workload.store)
+    assert report["configured"] is False
+    assert report["ok"] is True
+
+
+def test_selection_and_binding_share_held_workload_refusal(workload: WorkloadFixture) -> None:
+    held = workload.snapshot["changes"][7]
+    task_id = held["task_id"]
+    manifest = parse_scope_manifest(
+        (workload.project / held["manifest_path"]).read_text(encoding="utf-8")
+    )
+    _write(
+        workload.project,
+        f".stagemesh/contracts/{task_id}.json",
+        json.dumps(
+            {
+                "objective": "held task",
+                "explicit": True,
+                "allowed_files": [path for path, _operation in manifest.files],
+                "required_tests": [{"name": "aggregate", "command": ["python", "-c", "pass"]}],
+            }
+        ),
+    )
+
+    selection = contract_state(workload.store, workload.project, str(task_id), auto_plan=False)
+    assert selection.startswith("unplannable:workload_preflight:project_hold")
+    with pytest.raises(ContractRejected) as refused:
+        bind_task_contract(workload.store, workload.project, str(task_id), workload.base)
+    assert refused.value.reason == "workload_preflight"
+
+
+def test_run_window_blocks_before_provider_refresh(workload: WorkloadFixture) -> None:
+    invalid = copy.deepcopy(workload.snapshot)
+    invalid["expected"]["children"] = 88
+    workload.write(invalid)
+    called = False
+
+    def providers(*args: object, **kwargs: object) -> run_window.Check:
+        nonlocal called
+        called = True
+        raise AssertionError("provider readiness must not run")
+
+    options = run_window.WindowOptions(integration_mode="local")
+    config = cli_module.load_config(workload.project)
+    fresh = RuntimeFreshness(
+        running_from="src", running_from_source=True, installed_cli="x", source_cli="y"
+    )
+    checks, _ = run_window.preflight(
+        workload.store,
+        workload.project,
+        config,
+        options,
+        base_ref="refs/heads/main",
+        runtime=fresh,
+        provider_check=providers,
+        recover=False,
+    )
+
+    assert called is False
+    assert next(check for check in checks if check.name == "workload_preflight").ok is False
+
+
+def test_read_only_cli_reports_same_digest_without_ledger_writes(
+    workload: WorkloadFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = workload.store.conn.execute("SELECT COUNT(*) FROM source_cache").fetchone()[0]
+    expected = preflight_workload(workload.project, workload.store)["snapshot_digest"]
+
+    exit_code = main(["--project", str(workload.project), "workload-preflight", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    after = workload.store.conn.execute("SELECT COUNT(*) FROM source_cache").fetchone()[0]
+    assert exit_code == 0
+    assert payload["snapshot_digest"] == expected
+    assert after == before
+
+
+def test_scope_manifest_strict_shapes_and_paths() -> None:
+    assert parse_scope_manifest(
+        '{"scope":"delegated","files":[],"children":["child-1"]}'
+    ).children == ("child-1",)
+    assert (
+        parse_scope_manifest('{"scope":"planning-only","files":[],"children":[]}').kind
+        == "planning-only"
+    )
+    with pytest.raises(ScopeManifestError):
+        parse_scope_manifest(
+            '{"scope":"direct","files":[{"path":"src/**","operation":"modify"}],"children":[]}'
+        )
+    with pytest.raises(ScopeManifestError):
+        parse_scope_manifest(
+            '{"scope":"direct","files":[{"path":"../escape.py","operation":"create"}],"children":[]}'
+        )

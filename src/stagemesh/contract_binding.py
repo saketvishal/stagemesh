@@ -46,7 +46,7 @@ def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: 
         problem = contract_admission_problem(bound.contract)
         if problem:
             raise ContractRejected("invalid_contract" if problem.startswith("invalid invariant:") else "placeholder_validation_gates", problem)
-        _require_source_scope(store, task_id, bound.contract)
+        _require_source_scope(store, project, task_id, bound.contract)
         if store.latest_candidate(task_id) is None:
             _require_feasible(project, task_id, bound.contract)
         return bound
@@ -62,7 +62,7 @@ def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: 
     problem = contract_admission_problem(contract)
     if problem:
         raise ContractRejected("invalid_contract" if problem.startswith("invalid invariant:") else "placeholder_validation_gates", problem)
-    _require_source_scope(store, task_id, contract)
+    _require_source_scope(store, project, task_id, contract)
     _require_feasible(project, task_id, contract)
     try:
         capability_policy = capability_policy_snapshot(project, contract.capability_refs)
@@ -82,7 +82,14 @@ def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: 
     return bound_contract_from_record(dict(store.task_contract(task_id)))
 
 
-def _require_source_scope(store: Store, task_id: str, contract: ChangeContract) -> None:
+def _require_source_scope(
+    store: Store, project: Path, task_id: str, contract: ChangeContract
+) -> None:
+    from .workload_preflight import task_admission_problem
+
+    workload_problem = task_admission_problem(project, store, task_id, contract)
+    if workload_problem:
+        raise ContractRejected("workload_preflight", workload_problem)
     problem = source_file_scope_problem(store, task_id, contract)
     if problem:
         raise ContractRejected("contract_policy_conflict", problem)

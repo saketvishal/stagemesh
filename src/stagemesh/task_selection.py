@@ -189,7 +189,13 @@ def recent_provider_pool_exhaustion(store: Store, task_id: str) -> str | None:
     return None
 
 
-def contract_state(store: Store, project: Path, task_id: str, auto_plan: bool) -> str:
+def contract_state(
+    store: Store,
+    project: Path,
+    task_id: str,
+    auto_plan: bool,
+    workload_report: dict[str, object] | None = None,
+) -> str:
     """Shared read-only admission for selectors, window plans and execution entry points."""
     record = store.task_contract(task_id)
     path = task_contract_path(project, task_id)
@@ -201,6 +207,11 @@ def contract_state(store: Store, project: Path, task_id: str, auto_plan: bool) -
         except (OSError, ValueError, ContractError):
             return "unplannable:contract file or frozen binding is invalid"
         problem = contract_admission_problem(contract)
+        if problem:
+            return f"unplannable:{problem}"
+        from .workload_preflight import task_admission_problem
+
+        problem = task_admission_problem(project, store, task_id, contract, workload_report)
         if problem:
             return f"unplannable:{problem}"
         problem = source_file_scope_problem(store, task_id, contract)
@@ -249,6 +260,9 @@ def _collect(
     skipped: list[dict[str, str]] = []
     candidates: list[Candidate] = []
     unplannable: list[Candidate] = []
+    from .workload_preflight import preflight_workload
+
+    workload_report = preflight_workload(project, store)
     for task in store.tasks():
         task_id = str(task["id"])
         if task["status"] != TaskStatus.OPEN or task["stage"] == Stage.DONE:
@@ -275,12 +289,21 @@ def _collect(
             reason = stale if stale.startswith("recent provider pool exhaustion") else f"stale failed state ({stale}); continuing with other eligible tasks"
             skipped.append({"task_id": task_id, "reason": reason})
             continue
-        candidate = _candidate_from_task(store, project, policy, auto_plan, task)
+        candidate = _candidate_from_task(
+            store, project, policy, auto_plan, task, workload_report
+        )
         (unplannable if candidate.contract.startswith("unplannable:") else candidates).append(candidate)
     return candidates, unplannable, skipped
 
 
-def _candidate_from_task(store: Store, project: Path, policy: TaskSelectionConfig, auto_plan: bool, task: Any) -> Candidate:
+def _candidate_from_task(
+    store: Store,
+    project: Path,
+    policy: TaskSelectionConfig,
+    auto_plan: bool,
+    task: Any,
+    workload_report: dict[str, object] | None = None,
+) -> Candidate:
     labels = task_labels(store, task)
     priority_rank, priority_label = _first_match(labels, policy.priority_labels)
     preferred_rank, preferred_label = _first_match(labels, policy.preferred_labels)
@@ -293,7 +316,7 @@ def _candidate_from_task(store: Store, project: Path, policy: TaskSelectionConfi
         priority_label=priority_label,
         preferred_rank=preferred_rank,
         preferred_label=preferred_label,
-        contract=contract_state(store, project, task_id, auto_plan),
+        contract=contract_state(store, project, task_id, auto_plan, workload_report),
         tie_value=_tie_value(store, task, policy.tie_breaker),
     )
 

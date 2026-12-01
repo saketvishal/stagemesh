@@ -90,6 +90,7 @@ from .survivor_wave import (
 )
 from .task_selection import contract_state
 from .window_journal import record_finished, record_refused, record_started, record_task_context
+from .workload_preflight import preflight_workload
 
 EXIT_OK, EXIT_STOPPED, EXIT_REFUSED, EXIT_REPORT = 0, 1, 2, 3
 _DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
@@ -964,7 +965,34 @@ def preflight(
             live_baseline=live_baseline,
         )
     )
-    checks.append(provider_check(store, config, strict_live=options.strict_live))
+    workload = preflight_workload(project, store)
+    workload_ok = bool(workload.get("ok"))
+    if workload.get("configured"):
+        detail = (
+            f"immutable workload admitted at {workload.get('base_revision')}; "
+            f"counts={json.dumps(workload.get('counts'), sort_keys=True)}"
+            if workload_ok
+            else f"immutable workload blocked: {json.dumps(workload.get('errors'), sort_keys=True)}"
+        )
+        checks.append(
+            Check(
+                "workload_preflight",
+                workload_ok,
+                detail,
+                fix="stagemesh workload-preflight --json" if not workload_ok else "",
+            )
+        )
+    if workload_ok:
+        checks.append(provider_check(store, config, strict_live=options.strict_live))
+    else:
+        checks.append(
+            Check(
+                "providers",
+                False,
+                "provider readiness was not refreshed because workload admission failed",
+                fix="stagemesh workload-preflight --json",
+            )
+        )
 
     path = options.report_path
     if path is not None:
