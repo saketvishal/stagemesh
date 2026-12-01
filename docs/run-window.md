@@ -295,3 +295,24 @@ Run a 1-hour window with 5 concurrent workers in batch CI mode:
 ```bash
 stagemesh run-window --duration 1h --concurrency 5 --ci-mode batch --auto-merge-ff --required-checks "linux,windows"
 ```
+
+## Immutable workload admission
+
+Projects may opt into queue-wide admission with a version-1 snapshot at
+`.stagemesh/workload-preflight.json`. Before a run window refreshes provider
+readiness, StageMesh checks the snapshot against the exact repository `HEAD`,
+the existing read-only source cache, immutable Git scope manifests, accepted
+dependencies, delegated-child inventory, explicit contracts, and task-type
+capability descriptors. Any disagreement blocks the whole window. Delegated
+parents and planning-only records are never executable.
+
+Inspect the canonical snapshot without refreshing sources, contacting a
+provider, running a task command, or writing the ledger:
+
+```bash
+stagemesh workload-preflight --json
+```
+
+An explicit `--snapshot PATH` is available for read-only operator inspection.
+Unattended task selection and contract binding always use the canonical project
+path. A project without that canonical file keeps legacy behavior.

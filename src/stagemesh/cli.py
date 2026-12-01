@@ -215,6 +215,7 @@ from .work_transport import (
     write_packet_envelope,
 )
 from .workers import WorkerValidationError, heartbeat_worker, register_worker
+from .workload_preflight import preflight_workload
 from .workspaces import legacy_worktree_roots, sweep_task_worktrees, worktree_root
 
 DEFAULT_GITHUB_SOURCE_LABELS = ("stagemesh:ready",)
@@ -1712,6 +1713,67 @@ def command_contract_check(args: argparse.Namespace) -> int:
     report = check_contract(project, args.task, Path(args.file) if args.file else None, require_spec=args.require_spec)
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else "\n".join(format_report(report)))
     return 0 if report["ok"] else 2
+
+
+class _ReadOnlySourceCache:
+    """Small read-only adapter so workload-preflight cannot migrate or write the ledger."""
+
+    def __init__(self, database: Path):
+        self.conn: sqlite3.Connection | None = None
+        if database.is_file():
+            self.conn = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+
+    def source_state(self, source: str, source_id: str) -> dict[str, object]:
+        if self.conn is None:
+            return {}
+        try:
+            row = self.conn.execute(
+                "SELECT state FROM source_cache WHERE source=? AND source_id=?",
+                (source, source_id),
+            ).fetchone()
+        except sqlite3.Error:
+            return {}
+        if row is None:
+            return {}
+        try:
+            state = json.loads(row["state"])
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+
+
+def command_workload_preflight(args: argparse.Namespace) -> int:
+    """Read-only queue-wide authority and capability audit; never refreshes a source."""
+    project = Path(args.project).resolve()
+    cache = _ReadOnlySourceCache(db_path(project))
+    try:
+        report = preflight_workload(
+            project,
+            cache,
+            Path(args.snapshot) if args.snapshot else None,
+            required=True,
+        )
+    finally:
+        cache.close()
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    elif report.get("ok"):
+        print(
+            f"workload preflight passed at {report.get('base_revision')} "
+            f"(snapshot {report.get('snapshot_digest')})"
+        )
+        print("counts: " + json.dumps(report.get("counts"), sort_keys=True))
+    else:
+        print("workload preflight blocked", file=sys.stderr)
+        for error in report.get("errors", []):
+            if isinstance(error, dict):
+                print(f"  {error.get('code')}: {error.get('message')}", file=sys.stderr)
+    return 0 if report.get("ok") else 2
 
 
 def command_spec_audit(args: argparse.Namespace) -> int:
@@ -6293,6 +6355,7 @@ _COMMAND_GROUPS = (
             "rebind-contract",
             "contract-check",
             "spec-audit",
+            "workload-preflight",
             "rebaseline-task",
             "finding-disposition",
             "delivery-unblock",
@@ -6513,6 +6576,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     spec_audit.add_argument("--json", action="store_true")
     spec_audit.set_defaults(func=command_spec_audit)
+    workload_preflight = sub.add_parser(
+        "workload-preflight",
+        help="Read-only queue-wide workload, source, scope and capability admission audit",
+    )
+    workload_preflight.add_argument(
+        "--snapshot",
+        help="Explicit workload snapshot path (unattended dispatch always uses the canonical project path)",
+    )
+    workload_preflight.add_argument("--json", action="store_true")
+    workload_preflight.set_defaults(func=command_workload_preflight)
     rebase = sub.add_parser("rebaseline-task", help="Move a stale task baseline to the candidate's merge-base with the integration ref (audited)")
     rebase.add_argument("--task", required=True)
     rebase.add_argument("--to", required=True, metavar="INTEGRATION_REF", help="Integration ref the baseline is recomputed against")

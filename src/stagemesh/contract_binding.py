@@ -35,8 +35,27 @@ class ContractRejected(ContractError):
         self.reason = reason
 
 
-def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: str) -> BoundChangeContract:
+def bind_task_contract(
+    store: Store, project: Path, task_id: str, baseline_sha: str
+) -> BoundChangeContract:
     """Load, validate, canonicalize and freeze the task contract before the provider runs."""
+    from .workload_preflight import (
+        frozen_workload_selection_problem,
+        preflight_workload,
+        task_admission_problem,
+    )
+
+    workload_report = preflight_workload(project, store)
+    workload_problem = task_admission_problem(
+        project, store, task_id, report=workload_report
+    )
+    if workload_problem:
+        raise ContractRejected("workload_preflight", workload_problem)
+    selection_problem = frozen_workload_selection_problem(
+        project, store, task_id, workload_report
+    )
+    if selection_problem:
+        raise ContractRejected("workload_preflight", selection_problem)
     existing = store.task_contract(task_id)
     if existing is not None:
         try:
@@ -45,14 +64,21 @@ def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: 
             raise ContractRejected("invalid_contract", str(exc)) from exc
         problem = contract_admission_problem(bound.contract)
         if problem:
-            raise ContractRejected("invalid_contract" if problem.startswith("invalid invariant:") else "placeholder_validation_gates", problem)
-        _require_source_scope(store, task_id, bound.contract)
+            raise ContractRejected(
+                "invalid_contract"
+                if problem.startswith("invalid invariant:")
+                else "placeholder_validation_gates",
+                problem,
+            )
+        _require_source_scope(store, project, task_id, bound.contract)
         if store.latest_candidate(task_id) is None:
             _require_feasible(project, task_id, bound.contract)
         return bound
     path = task_contract_path(project, task_id)
     if path is None:
-        raise ContractRejected("missing_explicit_contract", f"no task-specific contract exists for {task_id}")
+        raise ContractRejected(
+            "missing_explicit_contract", f"no task-specific contract exists for {task_id}"
+        )
     try:
         contract = parse_contract(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError) as exc:
@@ -61,8 +87,13 @@ def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: 
         raise ContractRejected("missing_explicit_contract", "change contract must be explicit")
     problem = contract_admission_problem(contract)
     if problem:
-        raise ContractRejected("invalid_contract" if problem.startswith("invalid invariant:") else "placeholder_validation_gates", problem)
-    _require_source_scope(store, task_id, contract)
+        raise ContractRejected(
+            "invalid_contract"
+            if problem.startswith("invalid invariant:")
+            else "placeholder_validation_gates",
+            problem,
+        )
+    _require_source_scope(store, project, task_id, contract)
     _require_feasible(project, task_id, contract)
     try:
         capability_policy = capability_policy_snapshot(project, contract.capability_refs)
@@ -82,7 +113,14 @@ def bind_task_contract(store: Store, project: Path, task_id: str, baseline_sha: 
     return bound_contract_from_record(dict(store.task_contract(task_id)))
 
 
-def _require_source_scope(store: Store, task_id: str, contract: ChangeContract) -> None:
+def _require_source_scope(
+    store: Store, project: Path, task_id: str, contract: ChangeContract
+) -> None:
+    from .workload_preflight import task_admission_problem
+
+    workload_problem = task_admission_problem(project, store, task_id, contract)
+    if workload_problem:
+        raise ContractRejected("workload_preflight", workload_problem)
     problem = source_file_scope_problem(store, task_id, contract)
     if problem:
         raise ContractRejected("contract_policy_conflict", problem)
@@ -95,22 +133,39 @@ def _require_feasible(project: Path, task_id: str, contract: ChangeContract) -> 
         raise ContractRejected("contract_policy_conflict", report.message(task_id, contract))
 
 
-def contract_for_candidate(store: Store, task_id: str, candidate_sha: str, project: Path) -> BoundChangeContract:
+def contract_for_candidate(
+    store: Store, task_id: str, candidate_sha: str, project: Path
+) -> BoundChangeContract:
     existing = store.contract_binding(task_id, candidate_sha)
     if existing is not None:
-        return bound_contract_from_record(dict(existing))
+        return _require_candidate_workload_scope(
+            store, project, task_id, bound_contract_from_record(dict(existing))
+        )
 
     frozen = store.task_contract(task_id)
     if frozen is not None:
         base = bound_contract_from_record(dict(frozen))
-        inherited = _inherited_baseline(store, project, task_id, candidate_sha) if store.task_baseline(task_id) else None
+        inherited = (
+            _inherited_baseline(store, project, task_id, candidate_sha)
+            if store.task_baseline(task_id)
+            else None
+        )
         baseline = inherited or str(frozen["baseline_sha"])
-        store.bind_contract(task_id, candidate_sha, baseline, base.version, base.digest, base.canonical_json)
-        return replace(base, baseline_sha=baseline, candidate_sha=candidate_sha)
+        store.bind_contract(
+            task_id, candidate_sha, baseline, base.version, base.digest, base.canonical_json
+        )
+        return _require_candidate_workload_scope(
+            store,
+            project,
+            task_id,
+            replace(base, baseline_sha=baseline, candidate_sha=candidate_sha),
+        )
 
     task_baseline = store.task_baseline(task_id)
     # Without a recorded task baseline (legacy/synthetic runs) there is no stable base to inherit: diff against the parent.
-    inherited = _inherited_baseline(store, project, task_id, candidate_sha) if task_baseline else None
+    inherited = (
+        _inherited_baseline(store, project, task_id, candidate_sha) if task_baseline else None
+    )
     baseline_sha = inherited or task_baseline or _candidate_parent(project, candidate_sha)
     bound = bind_contract(project, task_id, baseline_sha=baseline_sha, candidate_sha=candidate_sha)
     store.bind_contract(
@@ -121,10 +176,28 @@ def contract_for_candidate(store: Store, task_id: str, candidate_sha: str, proje
         bound.digest,
         bound.canonical_json,
     )
+    return _require_candidate_workload_scope(store, project, task_id, bound)
+
+
+def _require_candidate_workload_scope(
+    store: Store,
+    project: Path,
+    task_id: str,
+    bound: BoundChangeContract,
+) -> BoundChangeContract:
+    from .workload_preflight import candidate_admission_problem
+
+    problem = candidate_admission_problem(
+        project, store, task_id, bound.baseline_sha, str(bound.candidate_sha or "")
+    )
+    if problem:
+        raise ContractRejected("workload_scope", problem)
     return bound
 
 
-def _inherited_baseline(store: Store, project: Path, task_id: str, candidate_sha: str) -> str | None:
+def _inherited_baseline(
+    store: Store, project: Path, task_id: str, candidate_sha: str
+) -> str | None:
     """The baseline this candidate inherits from the same task's earlier bindings, or None to keep the original baseline.
 
     A rebase moves a task's base to the integration tip and binds the rebased candidate to it. A later candidate on the same
@@ -152,7 +225,10 @@ def _inherited_baseline(store: Store, project: Path, task_id: str, candidate_sha
         (task_id,),
     ).fetchall()
     own_candidates = sorted(
-        {str(r[0]) for r in store.conn.execute("SELECT sha FROM candidates WHERE task_id=?", (task_id,))}
+        {
+            str(r[0])
+            for r in store.conn.execute("SELECT sha FROM candidates WHERE task_id=?", (task_id,))
+        }
         | {str(row["candidate_sha"]) for row in rows}
     )
     qualifying: list[tuple[str, str]] = []
@@ -179,7 +255,9 @@ def _inherited_baseline(store: Store, project: Path, task_id: str, candidate_sha
 def _candidate_parent(project: Path, candidate_sha: str) -> str | None:
     try:
         workspace = GitWorkspace(project)
-        parts = workspace.run("rev-list", "--parents", "-n", "1", candidate_sha).stdout.strip().split()
+        parts = (
+            workspace.run("rev-list", "--parents", "-n", "1", candidate_sha).stdout.strip().split()
+        )
     except (GitError, OSError):
         return None
     return parts[1] if len(parts) > 1 else None
