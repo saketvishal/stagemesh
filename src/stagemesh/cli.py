@@ -6385,6 +6385,7 @@ _COMMAND_GROUPS = (
             "finding-disposition",
             "delivery-unblock",
             "approve-planning",
+            "attach-objective",
             "refresh-planning-challenge",
             "advance-baseline",
             "survivor-wave",
