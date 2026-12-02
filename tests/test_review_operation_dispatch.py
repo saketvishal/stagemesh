@@ -293,3 +293,26 @@ def test_review_wrappers_cannot_discard_protected_operation_context(tmp_path, mo
         assert 'operation_completed' in rig.review_payload()['review_response']
     finally:
         rig.store.close()
+
+
+@pytest.mark.parametrize('provider', ['first', 'second'])
+def test_reservation_rejects_prior_recorded_implementation_contributor(tmp_path, monkeypatch, provider):
+    from contextlib import closing
+
+    from test_distinct_review_roles import recorded_repair_lineage
+    from test_provider_operations import inputs
+
+    from stagemesh import provider_review_operations as review_ops
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import command_snapshot
+
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        monkeypatch.setattr(review_ops, 'current_review_inputs', lambda *args: inputs('REVIEW_NORMAL', candidate_sha='e' * 40))
+        count = store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0]
+        token = review_ops.enter_review(store, tmp_path, '1', 'e' * 40, 'normal')
+        try:
+            with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+                review_ops.reserve_review(store, tmp_path, '1', 'e' * 40, command_snapshot(provider, ['new']))
+        finally:
+            review_ops.leave_review(token)
+        assert store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0] == count

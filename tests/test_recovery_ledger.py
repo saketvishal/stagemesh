@@ -465,3 +465,286 @@ def test_candidate_workflow_proof_drives_one_repair_and_exhaustion(tmp_path):
             candidate_workflow_findings(project, store, task, fixture.base, second)
     finally:
         store.close()
+
+
+def _execute_composed_planning(project, task, store, reopen, monkeypatch):
+    """Interrupt only artifact writes; the CLI executes and verifies both providers."""
+    from test_run_ready import _run
+    from stagemesh import planning_execution
+    from stagemesh.spec_planning import load_planning_challenge, planning_artifact_paths, planning_challenge_path
+
+    original = planning_execution._write_new
+    paths = (planning_artifact_paths(project, task)[0], planning_challenge_path(project, task))
+    for number, (role, target) in enumerate(zip(("planner", "challenger"), paths, strict=True), 1):
+        fired = []
+
+        def cut(path, text, *, cut_target=target, cut_fired=fired):
+            if path == cut_target:
+                cut_fired.append(path)
+                raise OSError("composed artifact publication cut")
+            return original(path, text)
+
+        result = None
+        store.close()
+        with monkeypatch.context() as interruption:
+            interruption.setattr(planning_execution, "_write_new", cut)
+            try:
+                result = _run(project)
+            except OSError as exc:
+                assert str(exc) == "composed artifact publication cut"
+        store = reopen(role + "_result")
+        assert fired == [target], {"role": role, "fired": fired, "result": result}
+        assert not target.exists(), result
+        assert len(list(store.task_audit_events("provider.planning_result", task))) == number, result
+    store.close()
+    _, result = _run(project)
+    store = reopen("planning_publication")
+    assert result["detail"]["next_action"] == "obtain_planning_approval", result
+    receipts = planning_execution.planning_execution_receipts(store, task)
+    assert receipts["planner"]["execution_verified"] is True
+    assert receipts["challenger"]["execution_verified"] is True
+    assert receipts["challenger"]["review_protocol_version"] == 3
+    assert load_planning_challenge(project, task)["version"] == 2
+    assert receipts["planner"]["command_digest"] != receipts["challenger"]["command_digest"]
+    store.close()
+    _, replay = _run(project)
+    store = reopen("planning_replay")
+    assert replay["detail"]["next_action"] == "obtain_planning_approval", replay
+    assert len(list(store.task_audit_events("provider.planning_result", task))) == 2
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+    assert len(list(store.task_audit_events("planning.spec_produced", task))) == 1
+    assert len(list(store.task_audit_events("planning.challenge_produced", task))) == 1
+
+
+@pytest.mark.parametrize("executed_planning", [False, True], ids=["seeded-planning", "executed-planning"])
+def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path, monkeypatch, executed_planning):
+    """No live providers or hosting writes; planner subprocesses are synthetic."""
+    import json
+    import sys
+    from test_accountable_planning_approval import Lifecycle, _gate_config
+    from test_exact_delivery import ExactTransport
+    from test_objective_governance import _challenge, _evaluation, _plan
+    from test_provider_acceptance import _dispatch_receipt
+    from test_run_ready import _register_workload_task
+    from test_workload_preflight import _full_fixture
+
+    from stagemesh import exact_delivery, objective_delivery, provider_operations
+    from stagemesh.contract_binding import bind_task_contract
+    from stagemesh.config import load_config
+    from stagemesh.delivery_state import PR_MERGED_OBSERVED, record_publication, task_delivery
+    from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionStatus, Stage
+    from stagemesh.git import GitWorkspace
+    from stagemesh.github import GitHubClient
+    from stagemesh.integration import Integrator
+    from stagemesh.objective_attachment import attach_objective
+    from stagemesh.objective_governance import save_objective_challenge, save_objective_evaluation, save_objective_plan
+    from stagemesh.outbound_lifecycle import sync_outbound_outcomes
+    from stagemesh.provider_acceptance import require_dispatch_readiness, record_dispatch_qualification
+    from stagemesh.providers import RuntimeCommandAdapter
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity, require_independent_implementation_lineage
+    from stagemesh.task_sources import GitHubOutboundSync
+    from stagemesh.spec_planning import record_planning_approval
+    from stagemesh.validation import Validator
+    from stagemesh.workload_preflight import freeze_workload_selection, preflight_workload, workload_identity
+
+    fixture = _full_fixture(tmp_path)
+    store, project, task = fixture.store, fixture.project, "task-0"
+    snapshot = dict(fixture.snapshot)
+    snapshot["changes"] = [fixture.snapshot["changes"][0]]
+    snapshot["children"] = []
+    snapshot["expected"] = dict.fromkeys(fixture.snapshot["expected"], 0) | {
+        "active_changes": 1, "direct": 1, "scenarios": 5, "task_types": 1,
+    }
+    fixture.write(snapshot)
+    _register_workload_task(store, task, "1000")
+    config = {"github": {"owner": "o", "repo": "r"},
+              "planning_gate": _gate_config("github:owner"),
+              "routing": {"require_independent_review": True},
+              "merging": {"required_checks": ["check"], "check_app_id": 42}}
+    if executed_planning:
+        from test_planning_execution import PROVIDER, _script, _governed_config
+
+        script = _script(tmp_path)
+        approved_contract = json.loads((project / ".stagemesh/contracts/task-0.json").read_text())
+        script.write_text(PROVIDER.replace('"affected_paths": ["README.md"]',
+            '"affected_paths": ' + json.dumps(approved_contract["allowed_files"])), encoding="utf-8")
+        governed = _governed_config(script)
+        config = {**governed, **config,
+            "planning_gate": {**governed["planning_gate"], **config["planning_gate"]},
+            "merging": {"mode": "pr_only", **config["merging"]}}
+    (project / ".stagemesh/config.json").write_text(json.dumps(config), encoding="utf-8")
+    cuts = []
+
+    def reopen(cut):
+        nonlocal store
+        database = store.db_path
+        store.close()
+        store = Store(database)
+        store.migrate()
+        cuts.append(cut)
+        return store
+
+    def count(table, where="1=1", args=()):
+        return store.conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]
+
+    try:
+        selection = workload_identity(preflight_workload(project, store), task)
+        freeze_workload_selection(project, store, task, selection)
+        reopen("selection")
+        assert freeze_workload_selection(project, store, task, selection) == selection
+        store.set_task_baseline(task, fixture.base)
+        bind_task_contract(store, project, task, fixture.base)
+        reopen("contract")
+        contract = dict(store.task_contract(task))
+        # Reuse the established synthetic accountable-planning fixture on this
+        # real repository and task, rather than replacing any authority gate.
+        if executed_planning:
+            _execute_composed_planning(project, task, store, reopen, monkeypatch)
+        else:
+            lifecycle = Lifecycle.__new__(Lifecycle)
+            lifecycle.root, lifecycle.store, lifecycle.task_id = project, store, task
+            (project / ".stagemesh/planning").mkdir(exist_ok=True)
+            lifecycle.write_plan({"behavior": ["Add a synthetic test"],
+                                  "affected_paths": ["generated/ts.test.js"],
+                                  "acceptance_checks": ["aggregate"],
+                                  "contract_hash": contract["digest"], "baseline_sha": fixture.base})
+            reopen("planning")
+        record_planning_approval(store, project, task,
+            authority=load_config(project).approval_authority, require_challenge=True)
+        reopen("approval")
+        objective = _plan()
+        objective["tasks"] = [{"id": task, "title": "Synthetic terminal task", "dependencies": [],
+                               "criterion_ids": ["feature", "restart"]}]
+        plan, _ = save_objective_plan(store, project, objective)
+        reopen("objective_plan")
+        challenge, _ = save_objective_challenge(store, project, _challenge(plan), plan)
+        reopen("objective_challenge")
+        attachment = attach_objective(store, project, task, "OBJ-1")
+        reopen("attachment")
+        assert attach_objective(store, project, task, "OBJ-1") == attachment
+
+        inputs = provider_operations.current_implementation_inputs(store, project, task)
+        assert inputs is not None
+        implementer = RuntimeCommandAdapter("fixture-builder", (sys.executable, "-c", "pass # implement"))
+        _dispatch_receipt(store, implementer)
+        command = command_snapshot(implementer.name, implementer.command)
+        require_dispatch_readiness(store, implementer.name, "code", adapter=implementer, launch_cwd=project)
+        operation = provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+        record_dispatch_qualification(store, operation, adapter=implementer, capability="code", launch_cwd=project)
+        reopen("provider_intent")
+        with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+            provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+        git = GitWorkspace(project)
+        target = project / "generated/ts.test.js"
+        target.parent.mkdir(exist_ok=True)
+        target.write_text("// composed synthetic candidate\n", encoding="utf-8")
+        git.run("add", "--", "generated/ts.test.js")
+        tree = git.run("write-tree").stdout.strip()
+        candidate = git.run("commit-tree", tree, "-p", fixture.base, "-m", "synthetic lifecycle").stdout.strip()
+        git.run("restore", "--source", fixture.base, "--staged", "--worktree", "--", "generated/ts.test.js")
+        def publish_candidate():
+            store.add_candidate(task, candidate, "fixture-builder", True)
+            record_implementation_identity(store, task, candidate, operation.execution_id, command)
+
+        provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
+            candidate_sha=candidate, publish=publish_candidate)
+        reopen("candidate_terminal")
+        provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
+            candidate_sha=candidate, publish=lambda: pytest.fail("candidate published twice"))
+        with pytest.raises(provider_operations.OperationRefusal, match="operation_candidate_recorded"):
+            provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+        assert Validator().validate(store, task, candidate, project) is EvidenceStatus.PASSED
+        reopen("validation")
+        binding = dict(store.contract_binding(task, candidate))
+        roles = {}
+        policy = load_config(project).adverse_review
+        for role in ("normal", "adverse"):
+            provider = "fixture-" + role
+            adapter = RuntimeCommandAdapter(provider, (sys.executable, "-c", "pass # " + role))
+            _dispatch_receipt(store, adapter)
+            identity = command_snapshot(provider, adapter.command)
+            require_independent_implementation_lineage(store, task, candidate, identity)
+            require_dispatch_readiness(store, provider, "review", adapter=adapter, launch_cwd=project)
+            review_inputs = provider_operations.current_review_inputs(store, project, task, candidate, "REVIEW_" + role.upper())
+            review = provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
+            record_dispatch_qualification(store, review, adapter=adapter, capability="review", launch_cwd=project)
+            reopen(role + "_intent")
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+                provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
+            roles[role] = {**identity, "role": role, "command": "sha256:" + identity["command_digest"],
+                "candidate_sha": candidate, "contract_hash": binding["digest"], "policy_digest": policy.digest(),
+                "verdict": "PASS", "findings": [], "execution_id": review.execution_id, "executed": True}
+            payload = {"contract_version": binding["version"], "contract_hash": binding["digest"],
+                "baseline_sha": fixture.base, "candidate_sha": candidate, "independent_reviewer": True,
+                "review_execution_invoked": True, "implementer_provider": "fixture-builder",
+                "review_provider": provider, "findings": [], "review_role": role, "review_roles": dict(roles),
+                "adverse_policy_digest": policy.digest(), "adverse_review_gate": role == "adverse",
+                "implementer_command": "sha256:" + command["command_digest"],
+                "implementer_execution_id": operation.execution_id, "implementer_origin_candidate": candidate}
+            provider_operations.finish_attempt(store, review, ExecutionStatus.SUCCEEDED, candidate_sha=candidate,
+                publish=lambda review_payload=payload: store.add_evidence(task, candidate, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload))
+            reopen(role + "_terminal")
+            provider_operations.finish_attempt(store, review, ExecutionStatus.SUCCEEDED, candidate_sha=candidate,
+                publish=lambda: pytest.fail("review evidence published twice"))
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_completed"):
+                provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
+        assert Integrator(require_independent_review=True).integrate(store, task, candidate, project) is EvidenceStatus.UNKNOWN
+        with pytest.raises(ValueError, match="objective_evaluation_missing"):
+            record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main")
+        assert count("audit_events", "event_type='delivery.pr_published'") == 0
+        transport = ExactTransport(candidate)
+        assert not GitHubOutboundSync(store, GitHubClient("o", "r", transport)).reconcile_merged(task)
+        assert transport.requests == []
+        evaluation = _evaluation(plan, accepted_challenge=challenge)
+        evaluation["candidate_sha"] = candidate
+        for criterion in evaluation["criteria"]:
+            kind = "VALIDATION" if criterion["criterion_id"] == "feature" else "REVIEW"
+            evidence = dict(store.conn.execute("SELECT * FROM evidence WHERE task_id=? AND kind=? ORDER BY rowid DESC LIMIT 1", (task, kind)).fetchone())
+            criterion["evidence_refs"] = [objective_delivery.evidence_reference(evidence)]
+        save_objective_evaluation(store, project, evaluation, plan, challenge)
+        reopen("evaluation")
+        assert Integrator(require_independent_review=True).integrate(store, task, candidate, project) is EvidenceStatus.PASSED
+        reopen("integration")
+        store.advance_task(task, Stage.DONE)
+        reopen("done")
+        policy = exact_delivery.prepare_publication(store, task, candidate, "main")
+        reopen("publication_policy")
+        assert exact_delivery.prepare_publication(store, task, candidate, "main") == policy
+        record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
+        reopen("publication")
+        record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
+        transport.app_id = 999
+        assert not GitHubOutboundSync(store, GitHubClient("o", "r", transport)).reconcile_merged(task)
+        assert count("audit_events", "event_type=?", (PR_MERGED_OBSERVED,)) == 0
+        assert not transport.calls("PATCH")
+        transport.app_id = 42
+        for cut in ("merge_observation", "outbound_close", "repeated_reconciliation"):
+            sync = GitHubOutboundSync(store, GitHubClient("o", "r", transport))
+            if cut == "merge_observation":
+                assert sync.reconcile_merged(task)
+            else:
+                sync_outbound_outcomes(store, sync, frozenset({"github"}), [store.get_task(task)], {})
+            reopen(cut)
+            assert task_delivery(store, task).state == "MERGED"
+        assert count("executions", "kind='IMPLEMENTATION'") == 1
+        assert count("executions", "kind='REVIEW'") == 4  # Planner, challenger, normal and adverse.
+        assert count("executions", "kind='VALIDATION'") == 1
+        assert count("executions", "kind='INTEGRATION'") == 1
+        assert count("audit_events", "event_type='provider.dispatch_qualification'") == 3
+        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='intent'") == (5 if executed_planning else 3)
+        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='terminal'") == (5 if executed_planning else 3)
+        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='process'") == (2 if executed_planning else 0)
+        assert count("audit_events", "event_type='candidate.implementation_identity'") == 1
+        assert count("evidence", "kind='REVIEW'") == 2
+        assert count("candidates", "task_id=?", (task,)) == 1
+        assert count("audit_events", "event_type='delivery.pr_published'") == 1
+        assert count("audit_events", "event_type=?", (PR_MERGED_OBSERVED,)) == 1
+        assert count("tasks") == 1  # No recovery follow-up was manufactured.
+        assert count("task_remediations") == 0
+        assert len(transport.calls("PATCH")) == 1
+        assert not transport.calls("PUT")  # External merge is observed, never repeated.
+        posts = transport.calls("POST")
+        assert len(posts) == 1 and posts[0][1].endswith("/issues/1000/comments")
+        assert len(cuts) == (25 if executed_planning else 22) and len(set(cuts)) == len(cuts)
+    finally:
+        store.close()

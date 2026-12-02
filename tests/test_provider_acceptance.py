@@ -280,7 +280,8 @@ def test_dispatch_readiness_preserves_executable_alias_invocation(tmp_path, monk
 
 
 @pytest.mark.parametrize("capability", ["code", "review"])
-def test_dispatch_readiness_old_fingerprint_requires_explicit_requalification(tmp_path, capability):
+@pytest.mark.parametrize("version", [1, 2])
+def test_dispatch_readiness_old_fingerprint_requires_explicit_requalification(tmp_path, capability, version):
     import hashlib
 
     from stagemesh import provider_acceptance as acceptance
@@ -289,8 +290,10 @@ def test_dispatch_readiness_old_fingerprint_requires_explicit_requalification(tm
     store = Store(tmp_path / "dispatch.db")
     store.migrate()
     adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
-    old_identity = {"version": 1, "capability": capability, "argv": list(adapter.command),
+    old_identity = {"version": version, "capability": capability, "argv": list(adapter.command),
                     "executable": str(Path(sys.executable).resolve())}
+    if version == 2:
+        old_identity["launch_executable"] = str(Path(sys.executable).absolute())
     old_digest = hashlib.sha256(json.dumps(old_identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     try:
         _dispatch_receipt(store, adapter, command_fingerprints={capability: old_digest})
@@ -1103,3 +1106,131 @@ def test_smoke_does_not_bind_a_command_that_changes_during_the_check(monkeypatch
 
     monkeypatch.setattr(provider_acceptance, "_run_live_provider_smoke", run)
     assert run_live_provider_smoke(adapter).command_fingerprints == {}
+
+
+@pytest.mark.parametrize('provider', ['first', 'second', 'independent'])
+def test_dispatch_qualification_checks_complete_recorded_lineage(tmp_path, monkeypatch, provider):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from test_distinct_review_roles import recorded_repair_lineage
+    from test_provider_operations import inputs, reserve
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        intent = reserve(store, inputs('REVIEW_NORMAL', candidate_sha='e' * 40), provider=provider)
+        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'synthetic': True})
+        adapter = SimpleNamespace(command=[provider, '--synthetic'])
+        if provider != 'independent':
+            with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+                acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
+            assert not store.conn.execute("SELECT 1 FROM audit_events WHERE event_type='provider.dispatch_qualification'").fetchone()
+        else:
+            proof = acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
+            assert proof['implementation_identity']['providers'] == ['first', 'repair', 'second']
+            assert len(proof['implementation_identity']['lineage_origins']) == 3
+
+
+def test_legacy_identity_survives_sequential_normal_adverse_qualifications(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from test_provider_operations import inputs, reserve
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.persistence import Store
+    from stagemesh.provider_operations import finish_attempt
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity
+
+    with closing(Store(tmp_path / 'legacy.db')) as store:
+        store.migrate()
+        store.upsert_task('work', source='github', source_id='1')
+        candidate = 'd' * 40
+        execution = store.start_execution(task_id='1', claim_id=None, kind=ExecutionKind.IMPLEMENTATION, candidate_sha=candidate, actor='legacy')
+        store.finish_execution(execution, ExecutionStatus.SUCCEEDED, candidate)
+        store.add_candidate('1', candidate, 'legacy', True)
+        record_implementation_identity(store, '1', candidate, execution, command_snapshot('legacy', ['legacy']))
+        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'synthetic': True})
+        for role, provider in [('REVIEW_NORMAL', 'normal'), ('REVIEW_ADVERSE', 'adverse')]:
+            intent = reserve(store, inputs(role, candidate_sha=candidate), provider=provider)
+            adapter = SimpleNamespace(command=[provider, '--synthetic'])
+            proof = acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
+            assert proof['implementation_identity']['providers'] == ['legacy']
+            finish_attempt(store, intent, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
+
+
+@pytest.mark.parametrize('boundary', ['readiness', 'dispatch'])
+def test_same_path_executable_replacement_requires_requalification(tmp_path, monkeypatch, boundary):
+    import os
+
+    from test_provider_operations import inputs
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+
+    executable = tmp_path / 'synthetic.exe'
+    executable.write_bytes(b'first executable bytes')
+    monkeypatch.setattr(acceptance, '_dispatch_executable', lambda *_: str(executable))
+    adapter = RuntimeCommandAdapter('synthetic', (str(executable), '--synthetic'))
+    with contextlib.closing(Store(tmp_path / 'bytes.db')) as store:
+        store.migrate()
+        store.upsert_task('work', source='github', source_id='1')
+        _dispatch_receipt(store, adapter)
+        intent = reserve_attempt(store, inputs(), claim_id=None, command=command_snapshot(adapter.name, adapter.command)) if boundary == 'dispatch' else None
+        original = executable.stat()
+        executable.write_bytes(b'other executable bytes')
+        os.utime(executable, ns=(original.st_atime_ns, original.st_mtime_ns))
+        before = list(store.conn.iterdump())
+        with pytest.raises(OperationRefusal, match='provider_qualification_command_changed'):
+            if intent is None:
+                acceptance.require_dispatch_readiness(store, adapter.name, 'code', adapter=adapter)
+            else:
+                acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='code')
+        assert list(store.conn.iterdump()) == before
+        _dispatch_receipt(store, adapter)
+        assert acceptance.require_dispatch_readiness(store, adapter.name, 'code', adapter=adapter)['status'] == 'PASS'
+        if intent is not None:
+            assert acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='code')['status'] == 'PASS'
+
+
+@pytest.mark.parametrize('defect', ['missing', 'directory', 'unreadable', 'changed_while_hashing'])
+def test_executable_byte_snapshot_fails_closed(tmp_path, monkeypatch, defect):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh import providers
+
+    executable = tmp_path / 'synthetic.exe'
+    executable.write_bytes(b'original bytes')
+    monkeypatch.setattr(acceptance, '_dispatch_executable', lambda *_: str(executable))
+    adapter = RuntimeCommandAdapter('synthetic', (str(executable),))
+    assert acceptance.provider_command_fingerprint(adapter, 'code') is not None
+    if defect == 'missing':
+        executable.unlink()
+    elif defect == 'directory':
+        executable.unlink()
+        executable.mkdir()
+    elif defect == 'unreadable':
+        original_open = Path.open
+
+        def denied(path, *args, **kwargs):
+            if path == executable:
+                raise PermissionError('synthetic unreadable executable')
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'open', denied)
+    else:
+        original_fstat = providers.os.fstat
+        calls = []
+
+        def changed(fd):
+            value = original_fstat(fd)
+            calls.append(fd)
+            if len(calls) == 1:
+                executable.write_bytes(b'changed executable bytes')
+            return value
+
+        monkeypatch.setattr(providers.os, 'fstat', changed)
+    assert acceptance.provider_command_fingerprint(adapter, 'code') is None

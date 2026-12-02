@@ -139,6 +139,117 @@ def pr_url_repository(url: str | None) -> str | None:
     match = _PULL_URL.match(url or "")
     return None if match is None else f"{match.group(1)}/{match.group(2)}".casefold()
 
+PR_CREATION_INTENT = "delivery.pr_creation_intent"
+PR_CREATION_NOT_STARTED = "delivery.pr_creation_not_started"
+_CREATION_FIELDS = {"task_id", "repository", "base", "head_ref", "candidate_sha", "policy_digest"}
+_NOT_STARTED_REASONS = {"deadline_before_spawn", "executable_not_found"}
+
+
+def _release_unstarted_intent(active: dict[str, dict[str, Any]], receipt: Any) -> str:
+    if (not isinstance(receipt, dict) or set(receipt) != {"version", "task_id", "intent_id", "intent_digest", "reason"}
+            or type(receipt["version"]) is not int or receipt["version"] != 1
+            or receipt["reason"] not in _NOT_STARTED_REASONS):
+        raise ValueError("invalid no-start receipt")
+    intent = active.get(receipt["intent_id"])
+    if (intent is None or receipt["task_id"] != intent["task_id"]
+            or receipt["intent_digest"] != intent["intent_digest"]):
+        raise ValueError("no-start receipt does not bind an active intent")
+    del active[receipt["intent_id"]]
+    return intent["intent_digest"]
+
+
+def _creation_intents(store: Store, task_id: str) -> dict[str, dict[str, Any]]:
+    from .exact_delivery import _unique_object, digest
+    active: dict[str, dict[str, Any]] = {}
+    active_digests: set[str] = set()
+    events = store.conn.execute("SELECT id,event_type,payload FROM audit_events WHERE event_type IN (?,?) ORDER BY rowid",
+                                (PR_CREATION_INTENT, PR_CREATION_NOT_STARTED))
+    for row in events:
+        try:
+            value = json.loads(row["payload"], object_pairs_hook=_unique_object)
+            if row["event_type"] == PR_CREATION_NOT_STARTED:
+                active_digests.remove(_release_unstarted_intent(active, value))
+                continue
+            if (not isinstance(value, dict) or set(value) != _CREATION_FIELDS | {"version", "intent_digest"}
+                    or type(value["version"]) is not int or value["version"] != 1
+                    or any(not isinstance(value[key], str) or not value[key] for key in
+                           ("task_id", "repository", "base", "head_ref", "candidate_sha"))
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value["candidate_sha"])
+                    or (value["policy_digest"] is not None and
+                        (not isinstance(value["policy_digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["policy_digest"])))
+                    or value["intent_digest"] != digest({key: item for key, item in value.items() if key != "intent_digest"})
+                    or value["intent_digest"] in active_digests):
+                raise ValueError("creation identity")
+            original = f"wave/task-{value['task_id']}"
+            if value["head_ref"] not in {original, f"{original}-{value['candidate_sha'][:7]}"}:
+                raise ValueError("creation branch")
+            active_digests.add(value["intent_digest"])
+            active[row["id"]] = value
+        except (ValueError, TypeError, KeyError) as exc:
+            raise RuntimeError("pr_creation_history_invalid") from exc
+    return {intent_id: value for intent_id, value in active.items() if value["task_id"] == task_id}
+
+
+def _creation_published(store: Store, intent: dict[str, Any]) -> bool:
+    from .exact_delivery import digest, publication_number
+    published = publication_record(store, intent["task_id"], intent["candidate_sha"], intent["repository"])
+    if published is None:
+        return False
+    try:
+        publication_number(published)
+    except ValueError:
+        return False
+    policy = published.get("delivery_policy")
+    return (
+        published.get("candidate_sha") == intent["candidate_sha"]
+        and published.get("repository") == intent["repository"]
+        and published.get("head_sha") == intent["candidate_sha"]
+        and published.get("base") == intent["base"]
+        and (digest(policy) if policy is not None else None) == intent["policy_digest"]
+    )
+
+
+def reserved_pr_branch(store: Store, identity: dict[str, Any]) -> str | None:
+    """Recover the exact reserved branch, or hold if another authority owns an unresolved write."""
+    branch = None
+    for value in _creation_intents(store, str(identity["task_id"])).values():
+        if all(value[key] == item for key, item in identity.items()):
+            if branch is not None:
+                raise RuntimeError("pr_creation_history_invalid: multiple intents match the same authority")
+            branch = value["head_ref"]
+        elif not _creation_published(store, value):
+            raise RuntimeError("pr_creation_authority_changed: reconcile the retained creation intent first")
+    return branch
+
+
+def pr_creation_consumed(store: Store, identity: dict[str, Any]) -> bool:
+    return reserved_pr_branch(store, identity) is not None
+
+
+def reserve_pr_creation(store: Store, identity: dict[str, Any]) -> str:
+    """Consume one external-write reservation in the existing ledger before starting any process."""
+    from .exact_delivery import digest
+    if set(identity) != _CREATION_FIELDS or store.get_task(str(identity.get("task_id"))) is None:
+        raise RuntimeError("pr_creation_identity_invalid")
+    with store.conn.atomic():
+        if pr_creation_consumed(store, identity):
+            raise RuntimeError("pr_creation_outcome_unknown: exact hosted metadata must reconcile the retained intent")
+        value = {"version": 1, **identity}
+        value["intent_digest"] = digest(value)
+        intent_id = record_audit(store, PR_CREATION_INTENT, value)
+        _creation_intents(store, str(identity["task_id"]))
+    return intent_id
+
+
+def record_pr_creation_not_started(store: Store, task_id: str, intent_id: str, reason: str) -> None:
+    """Preserve a code-owned proof that a particular reserved process never launched."""
+    with store.conn.atomic():
+        intent = _creation_intents(store, task_id).get(intent_id)
+        if reason not in _NOT_STARTED_REASONS or intent is None or _creation_published(store, intent):
+            raise RuntimeError("pr_creation_no_start_invalid")
+        record_audit(store, PR_CREATION_NOT_STARTED, {"version": 1, "task_id": task_id, "intent_id": intent_id,
+                                                    "intent_digest": intent["intent_digest"], "reason": reason})
+        _creation_intents(store, task_id)
 
 def record_publication(
     store: Store, task_id: str, pr_url: str, head_sha: str, base: str, *, repository: str | None = None,

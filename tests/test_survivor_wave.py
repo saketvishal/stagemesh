@@ -32,7 +32,7 @@ OLD, NEW = "a" * 40, "b" * 40
 
 
 def make_store(tmp_path: Path, ids: list[str]) -> tuple[Store, Path]:
-    project = _project(tmp_path, ids)
+    project = _project(tmp_path, ids, config={"github": {"owner": "fixture", "repo": "repo"}})
     store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
     store.migrate()
     cli_module._sync_all_sources(store, project, cli_module.load_config(project), None)
@@ -132,13 +132,13 @@ def test_publication_commands_are_bounded_and_stop_at_deadline(tmp_path: Path, m
         calls.append((argv, kwargs["timeout"]))
         output = sha
         if argv[0] == "gh":
-            output = json.dumps([{"url": "https://example.invalid/pr/1", "state": "OPEN", "headRefOid": sha, "baseRefName": "main"}])
+            output = json.dumps([_hosted_publication(sha, "main")])
         return subprocess.CompletedProcess(argv, 0, output, "")
     monkeypatch.setattr(survivor_wave.subprocess, "run", execute)
     opener = survivor_wave.git_gh_pr_opener(tmp_path, clock=lambda: now[0])
     opener.set_deadline(105.0)
     record = survivor_wave.TaskRecord("1", integrated_candidate=sha)
-    assert opener(record) == "https://example.invalid/pr/1"
+    assert opener(record) == "https://github.com/fixture/repo/pull/1"
     assert calls and all(0 < timeout <= 5 for _, timeout in calls)
     before = len(calls)
     now[0] = 106.0
@@ -625,31 +625,36 @@ def test_the_pr_branch_contains_the_candidate_commit_and_nothing_is_merged(tmp_p
 
     _store, project = make_store(tmp_path, ["T-1"])
     origin = _with_origin(tmp_path, project)
+    _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     main_ref = _main_ref(project)
     main_before = _git(project, "rev-parse", main_ref)
     prepare_staging_ref(project, main_ref)
     candidate = _commit_on(project, STAGING_REF, "feature")
     gh_calls: list[list[str]] = []
     real_run = sp.run
+    created = False
 
     def fake_run(argv, **kwargs):
+        nonlocal created
         if argv[0] == "gh":
             gh_calls.append(list(argv))
             if list(argv[1:3]) == ["pr", "list"]:
-                return sp.CompletedProcess(argv, 0, "[]", "")
-            return sp.CompletedProcess(argv, 0, "https://example.invalid/pr/1\n", "")
-        return real_run(argv, **kwargs)
+                prior = [_hosted_publication(candidate, main_ref.removeprefix("refs/heads/"))] if created else []
+                return sp.CompletedProcess(argv, 0, json.dumps(prior), "")
+            created = True
+            return sp.CompletedProcess(argv, 0, "https://github.com/fixture/repo/pull/1\n", "")
+        return _publication_transport(argv, kwargs, real_run, origin)
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     record = TaskRecord("T-1", title="the task", integrated_candidate=candidate)
 
     url = git_gh_pr_opener(project, base=main_ref.removeprefix("refs/heads/"))(record)
 
-    assert url == "https://example.invalid/pr/1"
+    assert url == "https://github.com/fixture/repo/pull/1"
     assert _git(project, "rev-parse", "refs/heads/wave/task-T-1") == candidate  # the PR branch is exactly the candidate
     assert _git(origin, "rev-parse", "refs/heads/wave/task-T-1") == candidate  # and it was pushed
     assert _git(project, "rev-parse", main_ref) == main_before and _git(origin, "rev-parse", main_ref) == main_before
-    assert [call[:3] for call in gh_calls] == [["gh", "pr", "list"], ["gh", "pr", "create"]]  # lookup and create; no merge call exists
+    assert [call[2] for call in gh_calls] == ["list", "list", "create", "list"]
     assert not any(call[1:3] == ["pr", "merge"] or "--auto" in call for call in gh_calls)
 
 
@@ -835,14 +840,14 @@ def test_pr_publication_retry_reuses_exact_existing_pr_without_mutations(tmp_pat
     def fake_run(argv, **kwargs):
         calls.append(list(argv))
         if list(argv[:3]) == ["gh", "pr", "list"]:
-            return sp.CompletedProcess(argv, 0, json.dumps([{"url": "https://example.invalid/pr/1", "state": state, "headRefOid": sha, "baseRefName": base}]), "")
+            return sp.CompletedProcess(argv, 0, json.dumps([_hosted_publication(sha, base, state=state)]), "")
         assert argv[0] != "gh" and argv[1] not in {"branch", "push", "merge", "update-ref"}
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     record = TaskRecord("T-1", title="the task", integrated_candidate=sha)
-    assert git_gh_pr_opener(project, base=base)(record) == "https://example.invalid/pr/1"
-    assert git_gh_pr_opener(project, base=base)(record) == "https://example.invalid/pr/1"
+    assert git_gh_pr_opener(project, base=base)(record) == "https://github.com/fixture/repo/pull/1"
+    assert git_gh_pr_opener(project, base=base)(record) == "https://github.com/fixture/repo/pull/1"
     assert sum(list(argv[:3]) == ["gh", "pr", "list"] for argv in calls) == 2
     assert _git(project, "rev-parse", "HEAD") == sha
 
@@ -857,7 +862,7 @@ def test_pr_publication_retry_refuses_conflicting_or_closed_pr(tmp_path: Path, m
     _store, project = make_store(tmp_path, ["T-1"])
     sha = _git(project, "rev-parse", "HEAD")
     base = _main_ref(project).removeprefix("refs/heads/")
-    prior = {"url": "https://example.invalid/pr/1", "state": "OPEN", "headRefOid": sha, "baseRefName": base}
+    prior = _hosted_publication(sha, base)
     prior.update({"closed": {"state": "CLOSED"}, "head": {"headRefOid": "f" * 40}, "base": {"baseRefName": "other"}}.get(mismatch, {}))
     prs = [prior, dict(prior)] if mismatch == "ambiguous" else [prior]
     real_run = sp.run
@@ -883,6 +888,7 @@ def test_retry_after_ambiguous_create_does_not_push_or_create_twice(tmp_path: Pa
 
     _store, project = make_store(tmp_path, ["T-1"])
     origin = _with_origin(tmp_path, project)
+    _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
     base = base_ref.removeprefix("refs/heads/")
     before = _git(project, "rev-parse", base_ref)
@@ -896,20 +902,20 @@ def test_retry_after_ambiguous_create_does_not_push_or_create_twice(tmp_path: Pa
     def fake_run(argv, **kwargs):
         calls.append(list(argv))
         if list(argv[:3]) == ["gh", "pr", "list"]:
-            prs = [{"url": "https://example.invalid/pr/1", "state": "OPEN", "headRefOid": sha, "baseRefName": base}] if created["value"] else []
+            prs = [_hosted_publication(sha, base)] if created["value"] else []
             return sp.CompletedProcess(argv, 0, json.dumps(prs), "")
         if list(argv[:3]) == ["gh", "pr", "create"]:
             created["value"] = True
             return sp.CompletedProcess(argv, 1, "", "connection lost after server created PR")
         assert argv[0] != "gh"
-        return real_run(argv, **kwargs)
+        return _publication_transport(argv, kwargs, real_run, origin)
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     record = TaskRecord("T-1", integrated_candidate=sha)
     opener = git_gh_pr_opener(project, base=base)
     with pytest.raises(RuntimeError, match="connection lost"):
         opener(record)
-    assert opener(record) == "https://example.invalid/pr/1"
+    assert opener(record) == "https://github.com/fixture/repo/pull/1"
     assert sum(argv[:3] == ["gh", "pr", "create"] for argv in calls) == 1
     assert sum(argv[:2] == ["git", "push"] for argv in calls) == 1
     assert _git(origin, "rev-parse", "refs/heads/wave/task-T-1") == sha
@@ -996,6 +1002,7 @@ def test_fallback_branch_retry_reuses_exact_ref_or_refuses_conflict(tmp_path: Pa
 
     _store, project = make_store(tmp_path, ["T-1"])
     origin = _with_origin(tmp_path, project)
+    _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
     base = base_ref.removeprefix("refs/heads/")
     before = _git(project, "rev-parse", base_ref)
@@ -1016,10 +1023,9 @@ def test_fallback_branch_retry_reuses_exact_ref_or_refuses_conflict(tmp_path: Pa
             return sp.CompletedProcess(argv, 0, "[]", "")
         if list(argv[:3]) == ["gh", "pr", "create"]:
             creates += 1
-            return sp.CompletedProcess(argv, 1 if creates == 1 else 0,
-                                       "" if creates == 1 else "https://example.invalid/pr/1", "creation unavailable")
+            return sp.CompletedProcess(argv, 1, "", "creation unavailable")
         assert argv[0] != "gh"
-        return real_run(argv, **kwargs)
+        return _publication_transport(argv, kwargs, real_run, origin)
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     opener = git_gh_pr_opener(project, base=base)
@@ -1033,9 +1039,11 @@ def test_fallback_branch_retry_reuses_exact_ref_or_refuses_conflict(tmp_path: Pa
     else:
         with pytest.raises(RuntimeError, match="creation unavailable"):
             opener(record)
-        assert opener(record) == "https://example.invalid/pr/1"
+        # A nonzero CLI result does not prove that the hosting side effect never happened.
+        with pytest.raises(RuntimeError, match="pr_creation_outcome_unknown"):
+            opener(record)
         assert sum(argv[:3] == ["git", "branch", fallback] for argv in calls) == 1
-        assert creates == 2
+        assert creates == 1
         assert _git(origin, "rev-parse", f"refs/heads/{fallback}") == sha
     assert _git(project, "rev-parse", base_ref) == before
 
@@ -1103,7 +1111,7 @@ def test_survivor_wave_serializes_exclusive_resource_conflicts(tmp_path: Path) -
     assert all(task.outcome == "done" for task in report.tasks)
 
 
-@pytest.mark.parametrize("observation", ["visible", "unavailable", "missing"])
+@pytest.mark.parametrize("observation", ["visible", "unavailable", "missing", "ambiguous", "fork", "wrong-branch", "wrong-url"])
 def test_ambiguous_pr_create_reopens_before_reconciling_host_state(tmp_path, monkeypatch, observation):
     import subprocess as sp
 
@@ -1111,6 +1119,7 @@ def test_ambiguous_pr_create_reopens_before_reconciling_host_state(tmp_path, mon
     from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
     store, project = make_store(tmp_path, ["T-1"])
     origin = _with_origin(tmp_path, project)
+    _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
     base = base_ref.removeprefix("refs/heads/")
     before = _git(project, "rev-parse", base_ref)
@@ -1128,14 +1137,18 @@ def test_ambiguous_pr_create_reopens_before_reconciling_host_state(tmp_path, mon
         if list(argv[:3]) == ["gh", "pr", "list"]:
             if state["created"] and state["observation"] == "unavailable":
                 return sp.CompletedProcess(argv, 1, "", "host lookup unavailable")
-            prs = [{"url": url, "state": "OPEN", "headRefOid": sha, "baseRefName": base}]
-            return sp.CompletedProcess(argv, 0, json.dumps(prs if state["created"] and state["observation"] == "visible" else []), "")
+            pr = _hosted_publication(sha, base)
+            observed = state["observation"]
+            pr.update({"fork": {"isCrossRepository": True}, "wrong-branch": {"headRefName": "foreign"},
+                       "wrong-url": {"url": "https://github.com/other/repo/pull/1"}}.get(observed, {}))
+            prs = [pr, {**pr, "state": "MERGED"}] if observed == "ambiguous" else [pr]
+            return sp.CompletedProcess(argv, 0, json.dumps(prs if state["created"] and observed != "missing" else []), "")
         if list(argv[:3]) == ["gh", "pr", "create"]:
             state["created"] = True
             host_state.write_text(json.dumps(state), encoding="utf-8")
             return sp.CompletedProcess(argv, 1, "", "lost acknowledgement after PR creation")
         assert argv[0] != "gh"
-        return real_run(argv, **kwargs)
+        return _publication_transport(argv, kwargs, real_run, origin)
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", host_edge)
     record = TaskRecord("T-1", integrated_candidate=sha)
@@ -1158,5 +1171,295 @@ def test_ambiguous_pr_create_reopens_before_reconciling_host_state(tmp_path, mon
         assert git_gh_pr_opener(project, base=base)(record) == url
         assert _git(origin, "rev-parse", "refs/heads/wave/task-T-1") == sha
         assert _git(project, "rev-parse", base_ref) == before
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("failure", ["push-denied", "deadline", "missing-executable", "timeout", "interrupted"])
+def test_pr_creation_recovery_distinguishes_proven_no_start_from_unknown(tmp_path, monkeypatch, failure):
+    import subprocess
+
+    from stagemesh import delivery_state, survivor_wave
+    from stagemesh.delivery_state import PR_CREATION_INTENT, PR_CREATION_NOT_STARTED
+
+    store, project = make_store(tmp_path, ["T-1"])
+    base = _main_ref(project).removeprefix("refs/heads/")
+    sha = _git(project, "rev-parse", "HEAD")
+    _git(project, "remote", "add", "origin", "https://github.com/fixture/repo.git")
+    _git(project, "update-ref", f"refs/remotes/origin/{base}", sha)
+    branch = "wave/task-T-1"
+    pushed = attempted = created = 0
+    now = 0.0
+    real_run = subprocess.run
+
+    if failure == "deadline":
+        real_reserve = delivery_state.reserve_pr_creation
+
+        def reserve_then_expire(*args):
+            nonlocal now
+            intent_id = real_reserve(*args)
+            now = 10.0
+            return intent_id
+
+        monkeypatch.setattr(delivery_state, "reserve_pr_creation", reserve_then_expire)
+
+    def host_edge(argv, **kwargs):
+        nonlocal pushed, attempted, created
+        if tuple(argv[:2]) == ("git", "push"):
+            assert argv[2:] == ("https://github.com/fixture/repo.git", f"{sha}:refs/heads/{branch}")
+            pushed += 1
+            if failure == "push-denied" and pushed == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "remote permission denied")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if tuple(argv[:3]) == ("gh", "pr", "create"):
+            attempted += 1
+            assert list(store.task_audit_events(PR_CREATION_INTENT, "T-1"))
+            if attempted == 1:
+                if failure == "missing-executable":
+                    return real_run((str(project / "no-such-gh-executable"),), **kwargs)
+                if failure == "timeout":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                if failure == "interrupted":
+                    raise KeyboardInterrupt
+            created += 1
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/fixture/repo/pull/1", "")
+        if tuple(argv[:3]) == ("gh", "pr", "list"):
+            prior = [_hosted_publication(sha, base)] if created and argv[argv.index("--head") + 1] == branch else []
+            return subprocess.CompletedProcess(argv, 0, json.dumps(prior), "")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(survivor_wave.subprocess, "run", host_edge)
+    record = survivor_wave.TaskRecord("T-1", integrated_candidate=sha)
+    opener = survivor_wave.git_gh_pr_opener(project, base=base, clock=lambda: now)
+    opener.set_deadline(10.0)
+    exception_type = {"missing-executable": FileNotFoundError, "timeout": subprocess.TimeoutExpired,
+                      "interrupted": KeyboardInterrupt}.get(failure, RuntimeError)
+    reason = {"deadline": "deadline_before_spawn", "missing-executable": "executable_not_found"}.get(failure)
+    try:
+        with pytest.raises(exception_type):
+            opener(record)
+        assert created == 0
+        intents = list(store.task_audit_events(PR_CREATION_INTENT, "T-1"))
+        assert len(intents) == (failure != "push-denied")
+        no_starts = [json.loads(row["payload"]) for row in store.task_audit_events(PR_CREATION_NOT_STARTED, "T-1")]
+        if reason is not None:
+            assert len(no_starts) == 1
+            assert no_starts[0]["reason"] == reason
+            assert no_starts[0]["intent_id"] == intents[0]["id"]
+            assert no_starts[0]["intent_digest"] == json.loads(intents[0]["payload"])["intent_digest"]
+        else:
+            assert not no_starts
+        store.close()
+        store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+        retry = survivor_wave.git_gh_pr_opener(project, base=base)
+        if failure in {"timeout", "interrupted"}:
+            with pytest.raises(RuntimeError, match="pr_creation_outcome_unknown"):
+                retry(record)
+            assert (pushed, attempted, created) == (1, 1, 0)
+            return
+        assert retry(record) == "https://github.com/fixture/repo/pull/1"
+        tree = _git(project, "rev-parse", f"{sha}^{{tree}}")
+        drifted = _git(project, "commit-tree", tree, "-p", sha, "-m", "unrelated local branch change")
+        _git(project, "update-ref", f"refs/heads/{branch}", drifted)
+        assert survivor_wave.git_gh_pr_opener(project, base=base)(record) == "https://github.com/fixture/repo/pull/1"
+        assert _git(project, "rev-parse", f"refs/heads/{branch}") == drifted
+        assert (pushed, created) == (2, 1)
+        assert len(list(store.task_audit_events(PR_CREATION_INTENT, "T-1"))) == (2 if reason else 1)
+    finally:
+        store.close()
+
+
+@pytest.fixture
+def pr_creation_ledger(tmp_path):
+    store = Store(tmp_path / "creation.db")
+    store.migrate()
+    store.upsert_task("publication", source="github", source_id="T-1")
+    identity = {"task_id": "T-1", "repository": "fixture/repo", "base": "main",
+                "head_ref": "wave/task-T-1", "candidate_sha": "a" * 40, "policy_digest": None}
+    try:
+        yield store, identity
+    finally:
+        store.close()
+
+
+def test_pr_creation_intent_reopens_without_second_reservation(pr_creation_ledger):
+    from stagemesh.delivery_state import PR_CREATION_INTENT, pr_creation_consumed, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    reserve_pr_creation(store, identity)
+    reopened = Store(store.db_path)
+    try:
+        assert pr_creation_consumed(reopened, identity)
+        with pytest.raises(RuntimeError, match="pr_creation_outcome_unknown"):
+            reserve_pr_creation(reopened, identity)
+        assert len(list(reopened.task_audit_events(PR_CREATION_INTENT, "T-1"))) == 1
+    finally:
+        reopened.close()
+
+
+def test_pr_creation_no_start_cannot_release_a_later_reservation(pr_creation_ledger):
+    from stagemesh.delivery_state import pr_creation_consumed, record_pr_creation_not_started, reserve_pr_creation
+
+    store, identity = pr_creation_ledger
+    first = reserve_pr_creation(store, identity)
+    with pytest.raises(RuntimeError, match="pr_creation_no_start_invalid"):
+        record_pr_creation_not_started(store, "T-1", first, "timeout")
+    assert pr_creation_consumed(store, identity)
+    record_pr_creation_not_started(store, "T-1", first, "deadline_before_spawn")
+    assert not pr_creation_consumed(store, identity)
+    second = reserve_pr_creation(store, identity)
+    assert second != first
+    with pytest.raises(RuntimeError, match="pr_creation_no_start_invalid"):
+        record_pr_creation_not_started(store, "T-1", first, "deadline_before_spawn")
+    assert pr_creation_consumed(store, identity)
+
+
+@pytest.mark.parametrize("field", ["task_id", "intent_id", "intent_digest"])
+def test_pr_creation_mismatched_no_start_receipt_fails_closed(pr_creation_ledger, field):
+    from stagemesh.delivery_state import PR_CREATION_INTENT, PR_CREATION_NOT_STARTED, pr_creation_consumed, reserve_pr_creation
+
+    store, identity = pr_creation_ledger
+    intent_id = reserve_pr_creation(store, identity)
+    original = next(iter(store.task_audit_events(PR_CREATION_INTENT, "T-1")))
+    receipt = {"version": 1, "task_id": "T-1", "intent_id": intent_id, "reason": "executable_not_found",
+               "intent_digest": json.loads(original["payload"])["intent_digest"]}
+    receipt[field] = "different"
+    store.add_audit_event(PR_CREATION_NOT_STARTED, receipt)
+    with pytest.raises(RuntimeError, match="pr_creation_history_invalid"):
+        pr_creation_consumed(store, identity)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("repository", "other/repo"), ("base", "other"), ("head_ref", "wave/other"),
+    ("candidate_sha", "b" * 40), ("policy_digest", "c" * 64),
+])
+def test_pr_creation_unknown_authority_cannot_reset_intent(pr_creation_ledger, field, value):
+    from stagemesh.delivery_state import PR_CREATION_INTENT, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    reserve_pr_creation(store, identity)
+    with pytest.raises(RuntimeError, match="pr_creation_authority_changed"):
+        reserve_pr_creation(store, {**identity, field: value})
+    assert len(list(store.task_audit_events(PR_CREATION_INTENT, "T-1"))) == 1
+
+
+@pytest.mark.parametrize("mutation", ["duplicate", "digest", "version", "extra"])
+def test_pr_creation_malformed_history_fails_closed(pr_creation_ledger, mutation):
+    from stagemesh.delivery_state import PR_CREATION_INTENT, pr_creation_consumed, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    reserve_pr_creation(store, identity)
+    row = next(iter(store.task_audit_events(PR_CREATION_INTENT, "T-1")))
+    payload = json.loads(row["payload"])
+    if mutation == "duplicate":
+        store.add_audit_event(PR_CREATION_INTENT, payload)
+    else:
+        payload.update({"intent_digest": "f" * 64} if mutation == "digest" else
+                       {"version": True} if mutation == "version" else {"extra": True})
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
+        store.conn.commit()
+    with pytest.raises(RuntimeError, match="pr_creation_history_invalid"):
+        pr_creation_consumed(store, identity)
+
+
+def test_pr_creation_published_predecessor_allows_new_candidate_only(pr_creation_ledger):
+    from stagemesh.delivery_state import pr_creation_consumed, record_publication, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    reserve_pr_creation(store, identity)
+    record_publication(store, "T-1", "https://github.com/fixture/repo/pull/1", identity["candidate_sha"], "main")
+    reserve_pr_creation(store, {**identity, "candidate_sha": "b" * 40, "head_ref": "wave/task-T-1-bbbbbbb"})
+    assert pr_creation_consumed(store, {**identity, "candidate_sha": "b" * 40, "head_ref": "wave/task-T-1-bbbbbbb"})
+
+
+def test_pr_creation_concurrent_reservations_allow_one_writer(pr_creation_ledger):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from stagemesh.delivery_state import PR_CREATION_INTENT, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    barrier = threading.Barrier(2)
+    def reserve():
+        own = Store(store.db_path)
+        try:
+            barrier.wait(timeout=5)
+            try:
+                reserve_pr_creation(own, identity)
+                return "reserved"
+            except RuntimeError as exc:
+                return str(exc).split(":", 1)[0]
+        finally:
+            own.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: reserve(), range(2)))
+    assert sorted(outcomes) == ["pr_creation_outcome_unknown", "reserved"]
+    assert len(list(store.task_audit_events(PR_CREATION_INTENT, "T-1"))) == 1
+
+
+@pytest.mark.parametrize("missing", ["candidate_sha", "repository", "pr_url"])
+def test_pr_creation_incomplete_publication_cannot_release_intent(pr_creation_ledger, missing):
+    from stagemesh.delivery_state import PR_PUBLISHED, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    reserve_pr_creation(store, identity)
+    publication = {"task_id": "T-1", "candidate_sha": identity["candidate_sha"],
+                   "head_sha": identity["candidate_sha"], "base": "main", "repository": "fixture/repo",
+                   "pr_url": "https://github.com/fixture/repo/pull/1"}
+    del publication[missing]
+    store.add_audit_event(PR_PUBLISHED, publication)
+    with pytest.raises(RuntimeError, match="pr_creation_authority_changed"):
+        reserve_pr_creation(store, {**identity, "candidate_sha": "b" * 40})
+
+
+@pytest.mark.parametrize("payload", ["{", "null", "[]", '{"version": 1}'])
+def test_pr_creation_unreadable_identity_cannot_disappear(pr_creation_ledger, payload):
+    from stagemesh.delivery_state import PR_CREATION_INTENT, reserve_pr_creation
+    store, identity = pr_creation_ledger
+    reserve_pr_creation(store, identity)
+    store.conn.execute("UPDATE audit_events SET payload=? WHERE event_type=?", (payload, PR_CREATION_INTENT))
+    store.conn.commit()
+    with pytest.raises(RuntimeError, match="pr_creation_history_invalid"):
+        reserve_pr_creation(store, identity)
+    assert store.conn.execute("SELECT count(*) FROM audit_events WHERE event_type=?", (PR_CREATION_INTENT,)).fetchone()[0] == 1
+
+
+def _hosted_publication(sha, base, *, branch="wave/task-T-1", number=1, state="OPEN"):
+    return {"url": f"https://github.com/fixture/repo/pull/{number}", "state": state,
+            "headRefOid": sha, "baseRefName": base, "headRefName": branch, "isCrossRepository": False}
+
+
+def _publication_transport(argv, kwargs, real_run, origin):
+    # Only the external transport edge is redirected. Production destination binding,
+    # immutable refspec, and the actual Git push into a disposable remote all run.
+    if list(argv[:2]) == ["git", "push"]:
+        assert argv[2] == "https://github.com/fixture/repo.git"
+        argv = [*argv[:2], str(origin), *argv[3:]]
+    return real_run(argv, **kwargs)
+
+
+@pytest.mark.parametrize("mutation", ["none", "fetch", "push", "multiple", "rewrite", "url-alias", "push-alias", "local"])
+def test_pr_creation_destination_binds_real_git_configuration(tmp_path, mutation):
+    import subprocess
+    from stagemesh.survivor_wave import _publication_push_destination
+    store, project = make_store(tmp_path, ["T-1"])
+    try:
+        _git(project, "remote", "add", "origin", "https://github.com/fixture/repo.git")
+        if mutation == "fetch":
+            _git(project, "remote", "set-url", "origin", "https://github.com/other/repo.git")
+        elif mutation == "push":
+            _git(project, "remote", "set-url", "--push", "origin", "https://github.com/other/repo.git")
+        elif mutation == "multiple":
+            _git(project, "config", "--add", "remote.origin.pushurl", "https://github.com/fixture/repo.git")
+            _git(project, "config", "--add", "remote.origin.pushurl", "https://github.com/other/repo.git")
+        elif mutation == "rewrite":
+            _git(project, "config", "url.https://github.com/other/.insteadOf", "https://github.com/fixture/")
+        elif mutation in {"url-alias", "push-alias"}:
+            option = "pushurl" if mutation == "push-alias" else "url"
+            _git(project, "config", f"remote.https://github.com/fixture/repo.git.{option}", "https://github.com/other/repo.git")
+            assert _git(project, "remote", "get-url", "--push", "--all", "origin") == "https://github.com/fixture/repo.git"
+            assert _git(project, "remote", "get-url", "--push", "--all", "https://github.com/fixture/repo.git") == "https://github.com/other/repo.git"
+        elif mutation == "local":
+            _git(project, "remote", "set-url", "origin", str(tmp_path / "bare.git"))
+        def execute(*argv, check=True):
+            return subprocess.run(argv, cwd=project, capture_output=True, text=True, check=check, timeout=10)
+        if mutation == "none":
+            assert _publication_push_destination("fixture/repo", execute) == "https://github.com/fixture/repo.git"
+        else:
+            with pytest.raises(RuntimeError, match="pr_creation_remote_invalid"):
+                _publication_push_destination("fixture/repo", execute)
     finally:
         store.close()

@@ -7,7 +7,7 @@ import pytest
 
 from stagemesh import survivor_wave
 from stagemesh.survivor_wave import TaskRecord
-from test_survivor_wave import _commit_on, _git, _main_ref, _with_origin, make_store
+from test_survivor_wave import _commit_on, _git, _hosted_publication, _main_ref, _publication_transport, _with_origin, make_store
 
 
 @pytest.mark.parametrize("local_original", ["missing", "current"])
@@ -15,6 +15,7 @@ from test_survivor_wave import _commit_on, _git, _main_ref, _with_origin, make_s
 def test_merged_original_uses_exact_retry_without_rewriting_old_work(tmp_path, monkeypatch, local_original, fallback):
     _store, project = make_store(tmp_path, ["T-1"])
     origin = _with_origin(tmp_path, project)
+    _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
     base = base_ref.removeprefix("refs/heads/")
     old = _git(project, "rev-parse", base_ref)
@@ -41,20 +42,20 @@ def test_merged_original_uses_exact_retry_without_rewriting_old_work(tmp_path, m
         if list(argv[:3]) == ["gh", "pr", "list"]:
             branch = argv[argv.index("--head") + 1]
             if branch == original:
-                prs = [{"url": "https://example.invalid/pr/old", "state": "MERGED", "headRefOid": old, "baseRefName": base}]
+                prs = [_hosted_publication(old, base, branch=original, state="MERGED")]
             elif fallback in {"open", "merged", "pr_conflict"} or created:
-                prs = [{"url": "https://example.invalid/pr/new", "state": "MERGED" if fallback == "merged" else "OPEN",
-                        "headRefOid": old if fallback == "pr_conflict" else sha, "baseRefName": base}]
+                prs = [_hosted_publication(old if fallback == "pr_conflict" else sha, base, branch=retry,
+                                           number=2, state="MERGED" if fallback == "merged" else "OPEN")]
             else:
                 prs = []
             return subprocess.CompletedProcess(argv, 0, json.dumps(prs), "")
         if list(argv[:3]) == ["gh", "pr", "create"]:
             assert argv[argv.index("--head") + 1] == retry
             created = True
-            return subprocess.CompletedProcess(argv, 0, "https://example.invalid/pr/new", "")
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/fixture/repo/pull/2", "")
         assert argv[0] != "gh"
         assert "--force" not in argv and "--force-with-lease" not in argv
-        return real_run(argv, **kwargs)
+        return _publication_transport(argv, kwargs, real_run, origin)
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     opener = survivor_wave.git_gh_pr_opener(project, base=base)
@@ -64,8 +65,8 @@ def test_merged_original_uses_exact_retry_without_rewriting_old_work(tmp_path, m
             opener(record)
         assert not created
     else:
-        assert opener(record) == "https://example.invalid/pr/new"
-        assert opener(record) == "https://example.invalid/pr/new"
+        assert opener(record) == "https://github.com/fixture/repo/pull/2"
+        assert opener(record) == "https://github.com/fixture/repo/pull/2"
         assert sum(argv[:3] == ["gh", "pr", "create"] for argv in calls) == (fallback == "new")
         if fallback == "new":
             assert _git(origin, "rev-parse", f"refs/heads/{retry}") == sha
@@ -79,7 +80,7 @@ def test_obsolete_pr_metadata_must_be_unambiguous_and_merged(tmp_path, monkeypat
     _store, project = make_store(tmp_path, ["T-1"])
     sha = _git(project, "rev-parse", "HEAD")
     base = _main_ref(project).removeprefix("refs/heads/")
-    pr = {"url": "https://example.invalid/pr/old", "state": "MERGED", "headRefOid": "f" * 40, "baseRefName": base}
+    pr = _hosted_publication("f" * 40, base, state="MERGED")
     pr.update({"base": {"baseRefName": "other"}, "head": {"headRefOid": "invalid"}, "url": {"url": None},
                "closed": {"state": "CLOSED"}, "open": {"state": "OPEN"}}.get(invalid, {}))
     real_run = subprocess.run
