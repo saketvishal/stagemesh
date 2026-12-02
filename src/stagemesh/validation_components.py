@@ -80,6 +80,15 @@ CAPABILITY_DEPENDENT_TESTS = (
     "tests/test_task_recovery.py",
 )
 
+# These files cover the receipt writer and its pool, status, and retry consumers.
+# Each Windows group runs with its own test-worker state.
+PROVIDER_READINESS_TEST_GROUPS = (
+    ("tests/test_provider_acceptance.py", "tests/test_quota_live_retry.py",
+     "tests/test_readiness.py", "tests/test_operator_providers_api.py"),
+    ("tests/test_provider_pool.py",),
+    ("tests/test_run_window.py",),
+)
+
 TASK_SOURCE_DIRECT_TESTS = (
     "tests/test_github_task_sources.py",
     "tests/test_invariants.py",
@@ -124,6 +133,16 @@ def _family_roots(
 
 
 AUDITED_ROOTS = (
+    AuditedRoot(
+        "src/stagemesh/provider_readiness_time.py",
+        "provider_readiness",
+        "provider-readiness",
+        (PROVIDER_READINESS_TEST_GROUPS[0][0],),
+        (*PROVIDER_READINESS_TEST_GROUPS[0][1:], *PROVIDER_READINESS_TEST_GROUPS[1],
+         *PROVIDER_READINESS_TEST_GROUPS[2]),
+        fast_path=True,
+        exclusive_family=True,
+    ),
     AuditedRoot(
         "src/stagemesh/contract_binding.py",
         "candidate_contract_binding",

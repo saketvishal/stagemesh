@@ -6,17 +6,20 @@ import argparse
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from stagemesh.ci_validation_plan import (
+from stagemesh.ci_validation_plan import (  # noqa: E402
     CI_VALIDATION_CONTRACT,
     COMPONENT,
     audited_pytest_targets,
     ci_validation_policy_fingerprint,
 )
+from stagemesh.test_isolation import WorkerPoolIsolation  # noqa: E402
+from stagemesh.validation_components import PROVIDER_READINESS_TEST_GROUPS  # noqa: E402
 
 MAX_PLAN_BYTES = 1024 * 1024
 SUPPORTED_OS = frozenset({"windows", "linux", "portable"})
@@ -70,12 +73,32 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         print(f"component validation not required on {args.os}; no coverage claimed")
         return 0
+    readiness_targets = {target for group in PROVIDER_READINESS_TEST_GROUPS for target in group}
+    if args.os == "windows" and set(targets) == readiness_targets:
+        return run_windows_readiness_groups()
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", *targets],
         cwd=ROOT,
         check=False,
     )
     return int(result.returncode)
+
+
+def run_windows_readiness_groups() -> int:
+    """Run the exact audited groups in separate Windows worker environments."""
+    isolation = WorkerPoolIsolation()
+    try:
+        contexts = [isolation.get_worker_context(index) for index in range(len(PROVIDER_READINESS_TEST_GROUPS))]
+        with ThreadPoolExecutor(max_workers=len(contexts)) as pool:
+            jobs = [
+                pool.submit(subprocess.run, [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *group],
+                            cwd=ROOT, env=context.env, check=False)
+                for group, context in zip(PROVIDER_READINESS_TEST_GROUPS, contexts, strict=True)
+            ]
+            results = [job.result().returncode for job in jobs]
+        return next((int(code) for code in results if code), 0)
+    finally:
+        isolation.cleanup()
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from threading import Barrier
 from pathlib import Path
 
 import pytest
@@ -116,3 +117,24 @@ def test_runner_refuses_symlink_plan(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="non-symlink"):
         runner.load_targets(link, "linux")
+
+
+def test_windows_readiness_groups_run_in_parallel_with_isolation(tmp_path, monkeypatch):
+    path = tmp_path / "readiness.json"
+    write_plan(path, "src/stagemesh/provider_readiness_time.py")
+    targets = runner.load_targets(path, "windows")
+    groups = runner.PROVIDER_READINESS_TEST_GROUPS
+    barrier = Barrier(len(groups), timeout=10)
+    calls = []
+
+    def run(command, *, cwd, env, check):
+        assert command[4:6] == ["-p", "no:cacheprovider"]
+        group = tuple(command[6:])
+        calls.append((group, env["TEMP"], env["GIT_CONFIG_GLOBAL"], env["STAGEMESH_TEST_PORT_BASE"]))
+        barrier.wait()
+        return subprocess.CompletedProcess(command, 1 if group == groups[-1] else 0)
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    assert runner.main(["--plan", str(path), "--os", "windows"]) == 1
+    assert sorted(target for group, *_ in calls for target in group) == sorted(targets)
+    assert all(len({call[index] for call in calls}) == len(groups) for index in (1, 2, 3))

@@ -60,7 +60,7 @@ def current_planning_inputs(
         workload_identity,
     )
 
-    if purpose not in {"planner", "planner_revision", "challenger"}:
+    if purpose not in {"planner", "planner_revision", "challenger", "challenger_migration"}:
         raise OperationRefusal("planning_operation_role_invalid")
     config = load_config(project)
     history = _history(store)
@@ -94,13 +94,25 @@ def current_planning_inputs(
         str(baseline),
         str(bound.digest),
         None if workload is None else _digest({"task_id": task, **workload}),
-        "CHALLENGER" if purpose == "challenger" else "PLANNER",
+        "CHALLENGER" if purpose in {"challenger", "challenger_migration"} else "PLANNER",
         str(baseline),
         plan,
         challenge,
         None,
     )
     result.validate()
+    if purpose == "challenger_migration":
+        originals = [row for row in history if row["event"] == "intent"
+                     and _input(row["inputs"]).scope == result.scope
+                     and _input(row["inputs"]).challenge_digest is None
+                     and _input(row["inputs"]).plan_digest == result.plan_digest]
+        if not originals:
+            raise OperationRefusal("planning_migration_predecessor_unproven")
+        prior = _prior_result(store, originals[-1], history)
+        if (not _same_authority(prior.inputs, result)
+                or prior.artifact_digest != result.challenge_digest
+                or freeze_planning_challenge(prior.payload).version != 1):
+            raise OperationRefusal("planning_migration_predecessor_unproven")
     return result
 
 
@@ -120,6 +132,8 @@ def _planning_artifacts(
     challenge = freeze_planning_challenge(load_planning_challenge(project, task))
     if approval is not None or challenge.challenge.planning_spec_hash != plan.digest:
         raise OperationRefusal("planning_operation_revision_unproven")
+    if purpose == "challenger_migration" and challenge.version != 1:
+        raise OperationRefusal("planning_migration_not_authorized")
     return plan.digest, challenge.digest
 
 
@@ -140,6 +154,7 @@ def _artifact(inputs: OperationInputs, command: JsonObject, payload: JsonObject)
         if (
             challenge.planning_spec_hash != inputs.plan_digest
             or challenge.challenger_provider != command["provider"]
+            or (inputs.challenge_digest is not None and frozen.version != 2)
         ):
             raise OperationRefusal("planning_result_authority_changed")
         return "challenge", frozen.digest
@@ -365,7 +380,7 @@ def planning_authorizations(store: Store) -> list[JsonObject]:
             or value["version"] != 1
         ):
             raise OperationRefusal("planning_authorization_invalid")
-        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE"} or value[
+        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE", "MIGRATE_PROTOCOL3"} or value[
             "role"
         ] not in {
             "PLANNER",
@@ -465,6 +480,8 @@ def _transition_payload(
     old = _input(previous["inputs"])
     if old.baseline_sha != current.baseline_sha:
         reason, proof = "BASELINE_REPLAN", _baseline_proof(store, current, previous, history)
+    elif current.role == "CHALLENGER" and current.challenge_digest is not None:
+        reason, proof = "MIGRATE_PROTOCOL3", _migration_proof(store, current, previous, history)
     else:
         reason, proof = _revision_proof(store, current, previous, history)
     value: JsonObject = dict(
@@ -479,6 +496,55 @@ def _transition_payload(
     )
     value["receipt_digest"] = _digest(value)
     return value
+
+
+def _migration_proof(
+    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+) -> JsonObject:
+    old = _input(previous["inputs"])
+    prior = _prior_result(store, previous, history)
+    original = freeze_planning_challenge(prior.payload)
+    planner = _prior_result(store, _latest_role(history, current.task_id, "PLANNER"), history)
+    if (
+        current.role != "CHALLENGER"
+        or original.version != 1
+        or current.challenge_digest != original.digest
+        or old.challenge_digest is not None
+        or replace(old, challenge_digest=current.challenge_digest, authorization_digest=None)
+        != replace(current, authorization_digest=None)
+        or current.approval_digest is not None
+        or not _same_authority(planner.inputs, current)
+        or planner.artifact_digest != current.plan_digest
+        or original.challenge.planner_provider != planner.command["provider"]
+        or set(prior.command["alias_digests"]) & set(planner.command["alias_digests"])
+    ):
+        raise OperationRefusal("planning_migration_not_authorized")
+    authority = _digest({
+        "task_id": current.task_id,
+        "repository": current.repository,
+        "baseline_sha": current.baseline_sha,
+        "contract_digest": current.contract_digest,
+        "workload_digest": current.workload_digest,
+    })
+    new_digest = _digest(_raw_inputs(current))
+    for receipt in planning_authorizations(store):
+        if not isinstance(receipt["proof"], dict):
+            raise OperationRefusal("planning_authorization_invalid")
+        if (
+            receipt["reason"] == "MIGRATE_PROTOCOL3"
+            and receipt["proof"].get("authority_digest") == authority
+            and receipt["new_inputs_digest"] != new_digest
+        ):
+            raise OperationRefusal("planning_migration_exhausted")
+    return {
+        "authority_digest": authority,
+        "challenger_intent": previous["digest"],
+        "original_execution": prior.execution_id,
+        "original_artifact": original.digest,
+        "planning_spec_hash": current.plan_digest,
+        "target_protocol": 3,
+    }
+
 
 
 def _latest_role(history: list[JsonObject], task: str, role: str) -> JsonObject:

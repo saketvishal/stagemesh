@@ -1462,3 +1462,230 @@ def test_governed_window_preview_uses_retained_staging_baseline(tmp_path: Path) 
         assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
     finally:
         store.close()
+
+def _historical_governed_challenge(tmp_path, monkeypatch):
+    from stagemesh import planning_execution
+    project = _project(
+        tmp_path, ["T-1"], config=_governed_config(_script(tmp_path), challenger_mode="human")
+    )
+    current_freeze = planning_execution._freeze_challenge
+    def historical_freeze(*args, **kwargs):
+        kwargs["typed_requests"] = False
+        return current_freeze(*args, **kwargs)
+    with monkeypatch.context() as historical:
+        historical.setattr(planning_execution, "_freeze_challenge", historical_freeze)
+        _, result = _run(project)
+    assert result["stop_reason"] == "REFUSED:planning_gate", result
+    original = load_planning_challenge(project, "T-1")
+    assert original["version"] == 1
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        receipt = planning_execution_receipts(store, "T-1")["challenger"]
+        assert receipt["review_protocol_version"] == 2 and receipt["execution_verified"]
+    finally:
+        store.close()
+    return project, original, receipt
+
+
+def test_governed_historical_protocol_two_migrates_once_after_reopen(tmp_path, monkeypatch):
+    from stagemesh.provider_planning_operations import AUTH_EVENT
+    project, original, old_receipt = _historical_governed_challenge(tmp_path, monkeypatch)
+    for _ in range(2):
+        _, result = _run(project)
+        assert result["stop_reason"] == "REFUSED:planning_gate", result
+    migrated = load_planning_challenge(project, "T-1")
+    assert migrated["version"] == 2
+    assert migrated["required_decisions"] == original["required_decisions"]
+    assert migrated["decision_requests"] == []
+    history = project / ".stagemesh" / "planning" / "history"
+    assert any(json.loads(path.read_text(encoding="utf-8")) == original for path in history.glob("*.json"))
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        receipts = [json.loads(row["payload"]) for row in store.task_audit_events(CHALLENGER_RECEIPT, "T-1")]
+        assert len(receipts) == 2
+        assert receipts[0]["execution_id"] == old_receipt["execution_id"]
+        assert receipts[1]["execution_id"] != old_receipt["execution_id"]
+        assert receipts[1]["review_protocol_version"] == 3
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 3
+        authorities = [json.loads(row["payload"]) for row in store.task_audit_events(AUTH_EVENT, "T-1")]
+        assert [row["reason"] for row in authorities] == ["MIGRATE_PROTOCOL3"]
+    finally:
+        store.close()
+
+def test_protocol_migration_publication_cut_reuses_completed_execution(tmp_path, monkeypatch):
+    from stagemesh import planning_execution
+    project, original, _ = _historical_governed_challenge(tmp_path, monkeypatch)
+    with monkeypatch.context() as interrupted:
+        def cut(*args):
+            raise OSError("migration publication cut")
+        interrupted.setattr(planning_execution, "_publish_migrated_challenge", cut)
+        try:
+            _run(project)
+        except OSError as exc:
+            assert str(exc) == "migration publication cut"
+    assert load_planning_challenge(project, "T-1") == original
+    def unavailable(*args, **kwargs):
+        raise AssertionError("completed migration must replay before provider selection")
+    monkeypatch.setattr(planning_execution, "_planning_candidates", unavailable)
+    _, result = _run(project)
+    assert result["stop_reason"] == "REFUSED:planning_gate", result
+    assert load_planning_challenge(project, "T-1")["version"] == 2
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 3
+    finally:
+        store.close()
+
+
+@pytest.fixture
+def migration_ledger(tmp_path):
+    from dataclasses import replace
+
+    from stagemesh.provider_operations import OperationInputs, reserve_attempt
+    from stagemesh.provider_planning_operations import publish_planning_success
+    from stagemesh.review_identity import command_snapshot
+    plan = {
+        "behavior": ["Bounded work"], "non_goals": [], "affected_paths": ["README.md"],
+        "acceptance_checks": ["Inspect candidate"], "decisions": [], "spec_refs": [],
+        "contract_hash": "b" * 64, "baseline_sha": "a" * 40,
+    }
+    base = OperationInputs("T-1", "fixture/planning", "a" * 40, "b" * 64, None,
+                           "PLANNER", "a" * 40, None, None, None)
+    store = Store(tmp_path / "migration.db")
+    store.migrate()
+    store.upsert_task("task", source="github", source_id="T-1")
+    try:
+        planner = reserve_attempt(store, base, claim_id=None,
+                                  command=command_snapshot("planner", ["planner"]))
+        publish_planning_success(store, planner, plan)
+        challenge_inputs = replace(base, role="CHALLENGER", plan_digest=freeze_planning_spec(plan).digest)
+        original = {
+            "version": 1, "planning_spec_hash": challenge_inputs.plan_digest,
+            "planner_provider": "planner", "challenger_provider": "challenger",
+            "verdict": "needs-human-decision", "findings": [], "required_decisions": ["Which schema?"],
+        }
+        historical = reserve_attempt(store, challenge_inputs, claim_id=None,
+                                     command=command_snapshot("challenger", ["challenger"]))
+        publish_planning_success(store, historical, original)
+        migration_inputs = replace(challenge_inputs, challenge_digest=freeze_planning_challenge(original).digest)
+        yield store, migration_inputs, original
+    finally:
+        store.close()
+
+
+def test_protocol_migration_ledger_reserves_once_and_replays(migration_ledger):
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.provider_planning_operations import (
+        completed_planning_result,
+        planning_authorizations,
+        publish_planning_success,
+    )
+    from stagemesh.review_identity import command_snapshot
+    store, migration_inputs, original = migration_ledger
+    migrated = reserve_attempt(store, migration_inputs, claim_id=None,
+                               command=command_snapshot("challenger", ["challenger"]))
+    replacement = {**original, "version": 2, "decision_requests": []}
+    publish_planning_success(store, migrated, replacement)
+    reopened = Store(store.db_path)
+    try:
+        assert completed_planning_result(reopened, migration_inputs).payload == replacement
+        assert len(planning_authorizations(reopened)) == 1
+        with pytest.raises(OperationRefusal, match="operation_completed"):
+            reserve_attempt(reopened, migration_inputs, claim_id=None,
+                            command=command_snapshot("fallback", ["fallback"]))
+        assert reopened.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 3
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("field", ["plan_digest", "challenge_digest", "contract_digest", "workload_digest"])
+def test_protocol_migration_ledger_rejects_changed_authority(migration_ledger, field):
+    from dataclasses import replace
+
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, _ = migration_ledger
+    with pytest.raises(OperationRefusal):
+        reserve_attempt(store, replace(inputs, **{field: "f" * 64}), claim_id=None,
+                        command=command_snapshot("challenger", ["challenger"]))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("outcome", ["unknown", "failed"])
+def test_protocol_migration_ledger_preserves_unknown_and_two_start_budget(migration_ledger, outcome):
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.provider_operations import OperationRefusal, finish_attempt, reserve_attempt
+    from stagemesh.provider_planning_operations import planning_authorizations
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, _ = migration_ledger
+    first = reserve_attempt(store, inputs, claim_id=None,
+                            command=command_snapshot("challenger", ["challenger"]))
+    if outcome == "failed":
+        finish_attempt(store, first, ExecutionStatus.FAILED, result="synthetic failure")
+        second = reserve_attempt(store, inputs, claim_id=None,
+                                 command=command_snapshot("fallback", ["fallback"]))
+        finish_attempt(store, second, ExecutionStatus.FAILED, result="second failure")
+    reopened = Store(store.db_path)
+    try:
+        with pytest.raises(OperationRefusal, match="operation_unknown" if outcome == "unknown" else "operation_exhausted"):
+            reserve_attempt(reopened, inputs, claim_id=None,
+                            command=command_snapshot("third", ["third"]))
+        assert len(planning_authorizations(reopened)) == 1
+        assert reopened.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == (3 if outcome == "unknown" else 4)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_protocol_migration_publication_reuses_exact_archive(tmp_path, monkeypatch, cut):
+    from stagemesh import planning_execution
+    original = freeze_planning_challenge({
+        "version": 1, "planning_spec_hash": "a" * 64,
+        "planner_provider": "planner", "challenger_provider": "challenger",
+        "verdict": "needs-human-decision", "findings": [], "required_decisions": ["Which schema?"],
+    })
+    migrated = freeze_planning_challenge({
+        **json.loads(original.canonical_json), "version": 2, "decision_requests": [],
+    })
+    path = planning_execution.planning_challenge_path(tmp_path, "T-1")
+    path.parent.mkdir(parents=True)
+    original_bytes = (original.canonical_json + "\n").encode()
+    path.write_bytes(original_bytes)
+    archive = path.parent / "history" / f"{path.stem}.{original.digest}.protocol2.json"
+    archive.parent.mkdir()
+    archive.write_bytes(original_bytes)
+    if cut:
+        with monkeypatch.context() as interrupted:
+            def fail_replace(*args):
+                raise OSError("atomic replace cut")
+            interrupted.setattr(planning_execution.os, "replace", fail_replace)
+            with pytest.raises(OSError, match="atomic replace cut"):
+                planning_execution._publish_migrated_challenge(tmp_path, "T-1", original, migrated)
+        assert path.read_bytes() == original_bytes
+        assert archive.read_bytes() == original_bytes
+    planning_execution._publish_migrated_challenge(tmp_path, "T-1", original, migrated)
+    assert freeze_planning_challenge(load_planning_challenge(tmp_path, "T-1")).digest == migrated.digest
+    assert archive.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("linked", ["active", "archive"])
+def test_protocol_migration_publication_refuses_reported_symlink(tmp_path, monkeypatch, linked):
+    from stagemesh import planning_execution
+    original = freeze_planning_challenge({
+        "version": 1, "planning_spec_hash": "a" * 64,
+        "planner_provider": "planner", "challenger_provider": "challenger",
+        "verdict": "needs-human-decision", "findings": [], "required_decisions": ["Which schema?"],
+    })
+    migrated = freeze_planning_challenge({
+        **json.loads(original.canonical_json), "version": 2, "decision_requests": [],
+    })
+    path = planning_execution.planning_challenge_path(tmp_path, "T-1")
+    path.parent.mkdir(parents=True)
+    path.write_text(original.canonical_json, encoding="utf-8")
+    archive = path.parent / "history" / f"{path.stem}.{original.digest}.protocol2.json"
+    target = path if linked == "active" else archive
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == target or original_is_symlink(self))
+    with pytest.raises(PlanningExecutionError, match="invalid migration artifact path"):
+        planning_execution._publish_migrated_challenge(tmp_path, "T-1", original, migrated)
+    assert path.read_text(encoding="utf-8") == original.canonical_json

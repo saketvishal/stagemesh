@@ -453,13 +453,14 @@ def _ensure_executed_planning_owned(
             store, config, pool, CHALLENGER_RECEIPT, task_id, frozen_existing.digest,
             config.challenger_provider, baseline_sha, contract_hash, spec_hash=frozen_spec.digest,
         )
-        if pool is not None and (
-            frozen_existing.challenge.planner_provider != planner["provider"]
-            or frozen_existing.challenge.challenger_provider != challenger["provider"]
-            or planner["provider"] == challenger["provider"]
-            or _identities_overlap(planner, challenger)
+        if _migrate_legacy_challenge(
+            store, project, task_id, baseline_sha, contract_hash, contract_json,
+            config, pool, planner, frozen_existing, challenger, frozen_spec,
         ):
-            raise PlanningExecutionError("planning_roles_not_independent", "planning receipts are not independent")
+            _ensure_executed_planning_owned(
+                store, project, task_id, contract_hash, contract_json, baseline_sha, config, pool,
+            )
+            return
         revision_count = automatic_planning_revision_count(
             store, task_id, frozen_spec.digest
         )
@@ -564,6 +565,96 @@ def _ensure_executed_planning_owned(
             config,
             pool,
         )
+
+
+def _migrate_legacy_challenge(
+    store, project, task_id, baseline_sha, contract_hash, contract_json,
+    config, pool, planner, original, original_receipt, frozen_spec,
+):
+    """Retain the historical evidence until the independently executed replacement is durable."""
+    if pool is None:
+        return False
+    if (
+        original.challenge.planner_provider != planner["provider"]
+        or original.challenge.challenger_provider != original_receipt["provider"]
+        or planner["provider"] == original_receipt["provider"]
+        or _identities_overlap(planner, original_receipt)
+    ):
+        raise PlanningExecutionError("planning_roles_not_independent", "planning receipts are not independent")
+    if original.version != 1:
+        return False
+    # Preserve approved artifacts and let the normal approval gate judge their bindings.
+    if load_planning_artifacts(project, task_id)[1] is not None:
+        return False
+    if original_receipt.get("review_protocol_version") != 2:
+        raise PlanningExecutionError(
+            "planning_migration_protocol_unproven", "Migration requires a successful protocol-2 receipt"
+        )
+    try:
+        inputs = provider_planning_operations.current_planning_inputs(
+            store, project, task_id, "challenger_migration"
+        )
+        retained = provider_planning_operations.completed_planning_result(store, inputs)
+    except provider_operations.OperationRefusal as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+    if retained is None:
+        providers = _planning_candidates(
+            store, pool, task_id, config.challenger_provider,
+            independent_of=planner, project=project,
+        )
+        migrated, execution = _run_planning_candidates(
+            store, project, task_id, baseline_sha, providers, "challenger_migration",
+            _challenger_prompt(
+                task_id, frozen_spec.canonical_json, contract_json,
+                automatic_planning_revision_count(store, task_id, frozen_spec.digest),
+                typed_requests=True,
+            ),
+            lambda adapter, payload: _freeze_challenge(
+                payload, frozen_spec.digest, str(planner["provider"]), adapter.name,
+                typed_requests=True,
+            ),
+            protocol_role="challenger", pool=pool,
+        )
+    else:
+        migrated = freeze_planning_challenge(retained.payload)
+        execution = {**retained.command, "execution_id": retained.execution_id}
+    if migrated.version != 2:
+        raise PlanningExecutionError("planning_migration_result_invalid", "Migration requires a version-2 artifact")
+    _record_receipt(
+        store, CHALLENGER_RECEIPT, task_id, baseline_sha, contract_hash, migrated.digest,
+        execution, planning_spec_hash=frozen_spec.digest, review_protocol_version=3,
+    )
+    _publish_migrated_challenge(project, task_id, original, migrated)
+    return True
+
+
+def _publish_migrated_challenge(project, task_id, original, migrated):
+    path = planning_challenge_path(project, task_id)
+    history = _validated_planning_history(project, path, create=True)
+    archive = history / f"{path.stem}.{original.digest}.protocol2.json"
+    if not path.is_file() or path.is_symlink() or archive.is_symlink():
+        raise PlanningExecutionError("planning_history_unavailable", "invalid migration artifact path")
+    original_bytes = path.read_bytes()
+    if freeze_planning_challenge(json.loads(original_bytes)).digest != original.digest:
+        raise PlanningExecutionError("planning_migration_artifact_changed", "Original challenge changed")
+    if archive.exists():
+        if not archive.is_file() or archive.read_bytes() != original_bytes:
+            raise PlanningExecutionError("planning_migration_archive_changed", "Original migration archive changed")
+    else:
+        _write_new_bytes(archive, original_bytes)
+    if freeze_planning_challenge(load_planning_challenge(project, task_id)).digest != original.digest:
+        raise PlanningExecutionError("planning_migration_artifact_changed", "Original challenge changed")
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.migration.", suffix=".tmp")
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write((migrated.canonical_json + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
 
 
 def planning_execution_receipts(store: Store, task_id: str) -> dict[str, dict[str, Any] | None]:
@@ -814,7 +905,7 @@ def _run_role_once(
     except provider_operations.OperationRefusal as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
     if replay is not None:
-        restored = freeze_planning_challenge(replay.payload) if purpose == 'challenger' else (freeze_planning_spec(replay.payload), dict(replay.payload))
+        restored = freeze_planning_challenge(replay.payload) if purpose in {'challenger', 'challenger_migration'} else (freeze_planning_spec(replay.payload), dict(replay.payload))
         return restored, {**replay.command, 'execution_id': replay.execution_id}
     temp_dir = Path(tempfile.mkdtemp(prefix=f"stagemesh-{purpose}-"))
     checkout = temp_dir / "snapshot"
@@ -917,7 +1008,7 @@ def _run_role_once(
         payload = _provider_json_object(text, purpose)
         accepted = accept(payload)
         if operation is not None:
-            accepted_payload = json.loads(accepted.canonical_json) if purpose == 'challenger' else accepted[1]
+            accepted_payload = json.loads(accepted.canonical_json) if purpose in {'challenger', 'challenger_migration'} else accepted[1]
         status, failure = ExecutionStatus.SUCCEEDED, None
         return accepted, {**identity, "execution_id": execution_id}
     except BaseException as exc:
