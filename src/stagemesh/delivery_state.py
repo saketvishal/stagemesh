@@ -158,12 +158,16 @@ def record_publication(
         **({"delivery_policy": delivery_policy} if delivery_policy is not None else {}),
     }
     if exact_delivery.required(store, task_id):
-        existing = publication_record(store, task_id, candidate)
-        if existing is not None:
-            exact_delivery.verify_publication(store, task_id, candidate, existing)
-            if existing != payload:
-                raise exact_delivery.ExactDeliveryError("delivery_publication_history_conflict")
-            return
+        with exact_delivery.receipt_transaction(store):
+            exact_delivery.verify_policy(store, task_id, candidate, base, delivery_policy)
+            existing = publication_record(store, task_id, candidate)
+            if existing is not None:
+                exact_delivery.verify_publication(store, task_id, candidate, existing)
+                if existing != payload:
+                    raise exact_delivery.ExactDeliveryError("delivery_publication_history_conflict")
+                return
+            record_audit(store, PR_PUBLISHED, payload)
+        return
     record_audit(store, PR_PUBLISHED, payload)
 
 
@@ -210,8 +214,12 @@ def record_observed_merge(
         **({"hosted_checks": hosted_checks} if hosted_checks is not None else {}),
         "at": time.time(),
     }
-    if strict and exact_delivery.validate_merge_observation(store, task_id, candidate_sha, payload):
-        return False
+    if strict:
+        with exact_delivery.receipt_transaction(store):
+            if exact_delivery.validate_merge_observation(store, task_id, candidate_sha, payload):
+                return False
+            record_audit(store, PR_MERGED_OBSERVED, payload)
+        return True
     record_audit(store, PR_MERGED_OBSERVED, payload)
     return True
 

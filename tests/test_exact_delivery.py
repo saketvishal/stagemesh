@@ -217,6 +217,46 @@ def test_conflicting_publication_blocks_before_hosting(governed):
         exact_delivery.prepare_publication(store, task, candidate, "main")
 
 
+@pytest.mark.parametrize("publication", [False, True])
+def test_concurrent_receipt_writers_reuse_one_verified_observation(governed, publication):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from stagemesh.persistence import Store
+
+    store, task, candidate, policy, _, _ = governed
+    barrier = Barrier(2)
+    if publication:
+        with store.conn:
+            store.conn.execute("DELETE FROM audit_events WHERE event_type='delivery.pr_published'")
+
+    class ConcurrentTransport(ExactTransport):
+        def request(self, method, path, body=None):
+            response = super().request(method, path, body)
+            if "check-runs" in path:
+                barrier.wait(timeout=10)
+            return response
+
+    def write():
+        own = Store(store.db_path)
+        try:
+            if publication:
+                barrier.wait(timeout=10)
+                record_publication(own, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
+                return True
+            sync = GitHubOutboundSync(own, GitHubClient("o", "r", ConcurrentTransport(candidate)), approver_id="github:owner")
+            return sync.reconcile_merged(task)
+        finally:
+            own.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: write(), range(2)))
+    assert results == [True, True]
+    event = "delivery.pr_published" if publication else "delivery.pr_merged_observed"
+    assert store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type=?", (event,)).fetchone()[0] == 1
+    assert task_delivery(store, task).state == ("PUBLISHED" if publication else "MERGED")
+
+
 def test_unconfigured_legacy_publication_stays_available(tmp_path):
     store, task, candidate = _published_done_task(tmp_path)
     assert exact_delivery.prepare_publication(store, task, candidate, "main") is None

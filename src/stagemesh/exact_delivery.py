@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,6 +23,16 @@ class ExactDeliveryError(ValueError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+@contextmanager
+def receipt_transaction(store: Store) -> Iterator[None]:
+    """Serialize receipt validation and append, never external hosting calls."""
+    if store.conn.in_transaction:
+        raise ExactDeliveryError("delivery_authority_not_committed")
+    with store.conn:
+        store.conn.execute("BEGIN IMMEDIATE")
+        yield
 
 
 def digest(value: object) -> str:
@@ -143,10 +154,7 @@ def prepare_publication(store: Store, task: str, candidate: str, base: str, proj
     existing = list(_events(store, "delivery.pr_published", task, candidate))
     if existing:
         verify_publication(store, task, candidate, existing[0], project)
-    if store.conn.in_transaction:
-        raise ExactDeliveryError("delivery_authority_not_committed")
-    with store.conn:
-        store.conn.execute("BEGIN IMMEDIATE")
+    with receipt_transaction(store):
         if not _frozen(store, task, candidate, policy):
             record_audit(store, POLICY_EVENT, {"task_id": task, "candidate_sha": candidate, "policy": policy})
     _frozen(store, task, candidate, policy)
