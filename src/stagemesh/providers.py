@@ -662,6 +662,8 @@ class RuntimeCommandAdapter:
                                 protected_setup = provider_operations.current_implementation_inputs(store, project, task_id) is not None
                             except provider_operations.OperationRefusal as exc:
                                 raise ToolRecoveryRefused(exc.code) from exc
+                            if protected_setup:
+                                argv = distinct_setup_command(project, argv, self.all_commands())
                             setup_execution_id = store.start_execution(
                                 task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION,
                                 actor=f"{self.name}:tool-recovery-setup", **owner_execution_fields(),
@@ -1855,6 +1857,30 @@ def _execution_result(exc: Exception) -> str:
 
 def _bounded_process_output(result: subprocess.CompletedProcess[str]) -> str:
     return " ".join((result.stderr or result.stdout or "").split())[:MAX_EXECUTION_RESULT_CHARS]
+
+
+def distinct_setup_command(
+    project: Path, argv: Sequence[str], provider_commands: Sequence[Sequence[str]],
+) -> tuple[str, ...]:
+    """Prevent known provider executables from spending the separate setup allowance."""
+    from .config import load_config
+
+    executable = resolve_executable(argv[0])
+    if executable is None:
+        raise ToolRecoveryRefused("setup_executable_unavailable")
+    configured = adapters_from_config(load_config(project))
+    commands = (*provider_commands, *(command for adapter in configured for command in adapter.all_commands()))
+    for command in commands:
+        provider_executable = resolve_executable(command[0])
+        if provider_executable is None:
+            continue
+        try:
+            same_executable = Path(executable).samefile(provider_executable)
+        except OSError as exc:
+            raise ToolRecoveryRefused("setup_executable_identity_unverified") from exc
+        if same_executable:
+            raise ToolRecoveryRefused("setup_executable_is_provider")
+    return (executable, *argv[1:])
 
 
 def _authorization_refusal(

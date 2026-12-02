@@ -5,6 +5,7 @@ import pytest
 from test_provider_pool import Rig, TASK
 
 from stagemesh import provider_operations, providers
+from stagemesh.diagnosis import TOOL_RECOVERY_EVENT
 from stagemesh.domain import ExecutionStatus
 from stagemesh.provider_operations import OperationInputs
 
@@ -62,7 +63,9 @@ def test_cut_after_intent_before_launch_keeps_unknown_ownership(tmp_path, monkey
 
 
 @pytest.mark.parametrize('runtime', [False, True])
-def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monkeypatch, runtime):
+@pytest.mark.parametrize('disguised', [False, True])
+def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monkeypatch, runtime, disguised):
+    import shutil
     import sys
     from stagemesh.execution import SubprocessExecutor
 
@@ -70,7 +73,7 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
     bind_inputs(monkeypatch, rig)
     script = tmp_path / 'missing_dependency.py'
     script.write_text("import sys\nprint('No module named setup_fixture', file=sys.stderr)\nsys.exit(1)\n")
-    setup = (sys.executable, '-c', 'pass')
+    setup = (sys.executable, '-c', 'pass') if disguised else (shutil.which('git'), '--version')
     command = (sys.executable, str(script))
     adapter = (
         providers.RuntimeCommandAdapter('first', command, recovery_setup_actions=(('missing_dependency', setup),))
@@ -92,6 +95,15 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
     try:
         rig.tick()
         claim = rig.store.acquire_claim(TASK, 'worker')
+        if disguised:
+            adapter.run(rig.store, TASK, claim, rig.project)
+            assert rig.store.conn.execute(
+                "SELECT COUNT(*) FROM executions WHERE actor='first:tool-recovery-setup'"
+            ).fetchone()[0] == 0
+            receipts = [json.loads(row['payload']) for row in rig.store.task_audit_events(TOOL_RECOVERY_EVENT, TASK)]
+            assert receipts[-1]['status'] == 'REFUSED'
+            assert receipts[-1]['failure'] == 'setup_executable_is_provider'
+            return
         with pytest.raises(KeyboardInterrupt, match='setup launch was interrupted'):
             adapter.run(rig.store, TASK, claim, rig.project)
         with pytest.raises(provider_operations.OperationRefusal, match='legacy_operation_live'):
