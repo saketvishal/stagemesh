@@ -585,6 +585,9 @@ def planning_execution_receipts(store: Store, task_id: str) -> dict[str, dict[st
 
 def _restore_completed_planning(store: Store, project: Path, task: str, baseline: str, contract: str) -> None:
     """Reconcile durable success before asking whether a provider is available again."""
+    if not (list(store.task_audit_events(provider_operations.EVENT, task))
+            or list(store.task_audit_events(provider_planning_operations.RESULT_EVENT, task))):
+        return
     spec_path, _ = planning_artifact_paths(project, task)
     for purpose, path, event in (
         ('planner', spec_path, PLANNER_RECEIPT),

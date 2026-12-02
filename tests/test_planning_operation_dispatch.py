@@ -254,7 +254,6 @@ def test_fallback_and_protocol_correction_share_two_started_attempts(tmp_path):
 
 
 def test_intent_cut_blocks_reopened_planning_before_any_replacement(tmp_path, monkeypatch):
-    import shutil
     from test_planning_execution import _script, _governed_config
     from test_run_ready import _project, _run
     from stagemesh import planning_execution
@@ -292,7 +291,8 @@ def test_intent_cut_blocks_reopened_planning_before_any_replacement(tmp_path, mo
             store.close()
     finally:
         for directory in retained:
-            shutil.rmtree(directory)
+            planning_execution._cleanup_review_workspace(directory)
+            assert not directory.exists()
 
 
 @pytest.mark.parametrize(
