@@ -1956,6 +1956,29 @@ def command_approve_planning(args: argparse.Namespace) -> int:
     return _repair_command(args, run)
 
 
+def command_attach_objective(args: argparse.Namespace) -> int:
+    from .objective_attachment import ObjectiveAttachmentError, attach_objective
+    from .objective_governance import ObjectiveGovernanceError
+    from .workload_preflight import WorkloadPreflightError
+
+    def run(store, project):  # type: ignore[no-untyped-def]
+        try:
+            report = attach_objective(store, project, args.task, args.objective, expected_attachment=args.expected_attachment)
+        except (ObjectiveAttachmentError, WorkloadPreflightError) as exc:
+            raise RecoveryRefusal(exc.code, str(exc)) from exc
+        except ObjectiveGovernanceError as exc:
+            raise RecoveryRefusal("objective_artifact_invalid", str(exc)) from exc
+        except OSError as exc:
+            raise RecoveryRefusal("objective_attachment_io_unavailable", str(exc)) from exc
+        if not args.json:
+            print(f"task {args.task}: attached to objective {args.objective}")
+            print(f"  attachment: {report['attachment_digest']}")
+            print(f"  approved by: {report['approver_id']}")
+        return report
+
+    return _repair_command(args, run)
+
+
 def command_refresh_planning_challenge(args: argparse.Namespace) -> int:
     def run(store, project):  # type: ignore[no-untyped-def]
         try:
@@ -6628,6 +6651,12 @@ def build_parser() -> argparse.ArgumentParser:
     approve_planning.add_argument("--task", required=True)
     approve_planning.add_argument("--json", action="store_true")
     approve_planning.set_defaults(func=command_approve_planning)
+    attach_objective = sub.add_parser("attach-objective", help="Attach a terminal task to its accountable objective plan")
+    attach_objective.add_argument("--task", required=True)
+    attach_objective.add_argument("--objective", required=True)
+    attach_objective.add_argument("--expected-attachment", help="Exact current attachment digest for authorized supersession")
+    attach_objective.add_argument("--json", action="store_true")
+    attach_objective.set_defaults(func=command_attach_objective)
     refresh_planning_challenge = sub.add_parser(
         "refresh-planning-challenge",
         help="Operator-only: preserve and retire a non-accepting planning challenge so the next run challenges the current plan again",

@@ -595,7 +595,7 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 218
+    assert len(FILE_TIER_MAP) == 221
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
     assert FILE_TIER_MAP["tests/test_workload_preflight.py"] is TestTier.INTEGRATION_PROCESS
 
@@ -618,7 +618,7 @@ def test_catalog_completeness_and_canonical_bijection() -> None:
     duplicated_files = {
         file_path for file_path, count in Counter(lane_files).items() if count > 1
     }
-    assert duplicated_files == {"tests/test_workspace_ownership.py", "tests/test_workload_preflight.py"}
+    assert duplicated_files == {"tests/test_workspace_ownership.py", "tests/test_workload_preflight.py", "tests/test_objective_attachment.py"}
 
 
 def test_catalog_rejects_unreviewed_or_invalid_runtime_weights(
@@ -659,7 +659,7 @@ def test_live_canonical_collection_equals_tier_union() -> None:
     mixed_tier_nodeids = {
         nodeid
         for nodeid in orchestrator._canonical_nodeids
-        if nodeid.startswith(("tests/test_workspace_ownership.py::", "tests/test_workload_preflight.py::"))
+        if nodeid.startswith(("tests/test_workspace_ownership.py::", "tests/test_workload_preflight.py::", "tests/test_objective_attachment.py::"))
     }
     assert mixed_tier_nodeids & set(TEST_NODEID_OVERRIDES) == set(TEST_NODEID_OVERRIDES)
     assert {
