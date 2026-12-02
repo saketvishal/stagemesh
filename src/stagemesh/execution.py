@@ -687,6 +687,10 @@ class SubprocessExecutor(Executor):
                         protected_setup = provider_operations.current_implementation_inputs(store, project, task_id) is not None
                     except provider_operations.OperationRefusal as exc:
                         raise ToolRecoveryRefused(exc.code) from exc
+                    if protected_setup:
+                        from .providers import distinct_setup_command
+
+                        argv = distinct_setup_command(project, run_path, argv, (self.command,))
                     setup_execution_id = store.start_execution(
                         task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION,
                         actor=f"{self.name}:tool-recovery-setup", **owner_execution_fields(),

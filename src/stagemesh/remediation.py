@@ -387,6 +387,10 @@ def execute_tool_recovery(
         "action": attempted,
         "status": "STARTED",
     }
+    if setup_command:
+        started["setup_command_sha256"] = hashlib.sha256(
+            json.dumps(setup_command, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
     recovery_event_id = record_audit(store, TOOL_RECOVERY_EVENT, started)
     try:
         succeeded = bool(callback())
