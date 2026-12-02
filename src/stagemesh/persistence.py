@@ -4,7 +4,8 @@ import json
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,11 +40,56 @@ class StoreValidationError(ValueError):
     pass
 
 
+class _StoreConnection(sqlite3.Connection):
+    """An explicit outer transaction owns commits made by nested Store helpers."""
+
+    _atomic = False
+    _rollback_only = False
+
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        if self.in_transaction or self._atomic:
+            raise StoreValidationError('atomic publication requires a committed connection')
+        self.execute('BEGIN IMMEDIATE')
+        self._atomic, self._rollback_only = True, False
+        try:
+            yield
+            if self._rollback_only:
+                raise StoreValidationError('atomic publication contains a rolled-back operation')
+            super().commit()
+        except BaseException:
+            super().rollback()
+            raise
+        finally:
+            self._atomic, self._rollback_only = False, False
+
+    def commit(self) -> None:
+        if not self._atomic:
+            super().commit()
+
+    def rollback(self) -> None:
+        if self._atomic:
+            self._rollback_only = True
+        else:
+            super().rollback()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self._atomic:
+            self._rollback_only |= exc_type is not None
+            return False
+        return super().__exit__(exc_type, exc_value, traceback)
+
+    def executescript(self, sql_script, /):
+        if self._atomic:
+            raise StoreValidationError('scripts cannot implicitly commit an atomic publication')
+        return super().executescript(sql_script)
+
+
 class Store:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        self.conn = sqlite3.connect(self.db_path, factory=_StoreConnection)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
@@ -354,6 +400,10 @@ class Store:
         task = self.get_task(task_id)
         if not task or task["status"] == TaskStatus.DONE or task["stage"] == Stage.DONE:
             return None
+        from .scheduling import Scheduler
+
+        if not Scheduler(self).decision(task_id).eligible:
+            return None  # Avoid waiting for a source writer when the previous complete snapshot already refuses admission.
         now = time.time()
         with self.conn:
             # Acquire SQLite's writer lock before the source fence check, without changing claim ownership. A stale
@@ -364,8 +414,6 @@ class Store:
                 return None
             # Import at execution time: Scheduler depends on Store. Reuse its complete policy under this writer
             # lock so a pre-sync decision cannot claim newly blocked/objective/dependency-constrained work afterward.
-            from .scheduling import Scheduler
-
             if not Scheduler(self).decision(task_id).eligible:
                 return None
             if admission_check is not None and not admission_check():
@@ -975,7 +1023,7 @@ class Store:
         reason: str,
         payload: dict[str, Any] | None = None,
     ) -> str | None:
-        """Make a non-DONE source-backed task non-runnable while preserving all history."""
+        """Block source admission without releasing an existing worker's ownership."""
         source = _validate_text(source, "source")
         source_id = _validate_text(source_id, "source id")
         reason = _validate_text(reason, "source retirement reason", 2000)
@@ -1009,7 +1057,8 @@ class Store:
                 "task.source_retired",
                 now,
             )
-            self.conn.execute("UPDATE claims SET active=0 WHERE task_id=?", (task["id"],))
+            # Source eligibility says nothing about whether a worker is still alive.
+            # Only the ownership/recovery path may release its claim.
             self.conn.execute(
                 "INSERT INTO source_events VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (

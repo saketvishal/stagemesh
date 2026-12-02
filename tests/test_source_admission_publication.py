@@ -6,6 +6,245 @@ from stagemesh.scheduling import Scheduler
 from stagemesh.task_sources import DiscoveredTask, sync_source
 
 
+@pytest.mark.parametrize('state', ['OPEN', 'CLOSED'])
+@pytest.mark.parametrize('abort', [False, True])
+def test_source_retirement_preserves_live_claim_and_execution(tmp_path, monkeypatch, state, abort):
+    from stagemesh.domain import ExecutionKind, Stage
+    store = _store(tmp_path)
+    sync_source(store, [DiscoveredTask('github', '249', 'work')])
+    store.advance_task('249', Stage.IMPLEMENT)
+    claim = store.acquire_claim('249', 'running-worker')
+    execution = store.start_execution(task_id='249', claim_id=claim, kind=ExecutionKind.IMPLEMENTATION, actor='running-worker')
+    previous_claim = tuple(store.conn.execute('SELECT * FROM claims WHERE id=?', (claim,)).fetchone())
+    previous_execution = tuple(store.conn.execute('SELECT * FROM executions WHERE id=?', (execution,)).fetchone())
+    original = store.retire_source_task
+    def retire(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if abort:
+            raise OSError('cut after retirement')
+        return result
+    monkeypatch.setattr(store, 'retire_source_task', retire)
+    try:
+        held = [DiscoveredTask('github', '249', 'work', eligible=False, state=state)]
+        if abort:
+            with pytest.raises(OSError, match='cut after retirement'):
+                sync_source(store, held)
+        else:
+            sync_source(store, held)
+        store.close()
+        store = Store(store.db_path)
+        assert tuple(store.conn.execute('SELECT * FROM claims WHERE id=?', (claim,)).fetchone()) == previous_claim
+        assert tuple(store.conn.execute('SELECT * FROM executions WHERE id=?', (execution,)).fetchone()) == previous_execution
+        assert store.acquire_claim('249', 'replacement') is None
+        if not abort:
+            assert store.get_task('249')['status'] == 'BLOCKED'
+            assert not Scheduler(store).decision('249').eligible
+            sync_source(store, [DiscoveredTask('github', '249', 'restored')])
+            assert store.acquire_claim('249', 'replacement') is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('cut', ['first_cache', 'dependency', 'final_cache'])
+def test_interrupted_refresh_preserves_previous_complete_authority_snapshot(tmp_path, monkeypatch, cut):
+    store = _store(tmp_path)
+    observer = Store(store.db_path)
+    store.upsert_task('old prerequisite', source='github', source_id='248')
+    old = [DiscoveredTask('github', '249', 'old first', body='old approved pin', dependencies=('248',)),
+           DiscoveredTask('github', '250', 'old second', body='old sibling authority')]
+    sync_source(store, old)
+    def snapshot(connection):
+        return {table: [tuple(row) for row in connection.execute(f'SELECT * FROM {table} ORDER BY rowid')]
+                for table in ('tasks', 'task_dependencies', 'source_cache', 'audit_events')}
+    before = snapshot(observer.conn)
+    cache, dependency = store.cache_source, store.add_dependency
+    seen = []
+    def interrupted_cache(source, source_id, payload, status):
+        result = cache(source, source_id, payload, status)
+        seen.append(snapshot(observer.conn))
+        if (cut == 'first_cache' and len(seen) == 1) or (cut == 'final_cache' and 'admission_pending' not in payload):
+            raise OSError('publication cut')
+        return result
+    def interrupted_dependency(*args, **kwargs):
+        result = dependency(*args, **kwargs)
+        if cut == 'dependency':
+            raise OSError('publication cut')
+        return result
+    monkeypatch.setattr(store, 'cache_source', interrupted_cache)
+    monkeypatch.setattr(store, 'add_dependency', interrupted_dependency)
+    new = [DiscoveredTask('github', '249', 'new first', body='new approved pin', dependencies=('250',)),
+           DiscoveredTask('github', '250', 'new second', body='new sibling authority')]
+    try:
+        with pytest.raises(OSError, match='publication cut'):
+            sync_source(store, new)
+        assert all(item == before for item in seen)
+        assert snapshot(observer.conn) == before
+        observer.close()
+        observer = Store(store.db_path)
+        assert snapshot(observer.conn) == before
+        monkeypatch.undo()
+        sync_source(store, new)
+        assert observer.get_task('249')['title'] == 'new first'
+        assert observer.incomplete_dependencies('249') == ['250']
+        assert observer.source_state('github', '250')['objective'] == 'new sibling authority'
+    finally:
+        observer.close()
+        store.close()
+
+
+@pytest.mark.parametrize('abort', ['exception', 'caught_nested_error', 'rollback', 'nested', 'script'])
+def test_outer_publication_owns_helper_commits_and_rolls_back_all_failure_paths(tmp_path, abort):
+    from stagemesh.persistence import StoreValidationError
+    store = _store(tmp_path)
+    observer = Store(store.db_path)
+    try:
+        with pytest.raises((OSError, StoreValidationError)):
+            with store.conn.atomic():
+                store.upsert_task('not visible yet', source='github', source_id='249')
+                store.cache_source('github', '249', {'revision': 'new'}, 'OPEN')
+                store.conn.commit()
+                assert observer.get_task('249') is None and observer.source_state('github', '249') == {}
+                if abort == 'exception':
+                    raise OSError('cut')
+                if abort == 'caught_nested_error':
+                    try:
+                        with store.conn:
+                            raise OSError('nested cut')
+                    except OSError:
+                        pass
+                elif abort == 'rollback':
+                    store.conn.rollback()
+                elif abort == 'nested':
+                    with store.conn.atomic():
+                        pass
+                elif abort == 'script':
+                    store.conn.executescript('SELECT 1;')
+        assert observer.get_task('249') is None and observer.source_state('github', '249') == {}
+        assert not store.conn.in_transaction
+        store.upsert_task('normal commit restored', source='github', source_id='250')
+        assert observer.get_task('250') is not None
+    finally:
+        observer.close()
+        store.close()
+
+
+def test_source_refresh_refuses_an_existing_uncommitted_transaction(tmp_path):
+    from stagemesh.persistence import StoreValidationError
+    store = _store(tmp_path)
+    observer = Store(store.db_path)
+    try:
+        store.conn.execute('BEGIN')
+        store.conn.execute("INSERT INTO audit_events VALUES ('pending','fixture','{}',0)")
+        with pytest.raises(StoreValidationError, match='committed connection'):
+            sync_source(store, [DiscoveredTask('github', '249', 'work')])
+        assert store.conn.in_transaction
+        assert observer.conn.execute("SELECT 1 FROM audit_events WHERE id='pending'").fetchone() is None
+        store.conn.rollback()
+        assert observer.get_task('249') is None
+    finally:
+        observer.close()
+        store.close()
+
+
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_approved_spec_pin_dependency_and_receipt_publish_together(tmp_path, monkeypatch, interrupt):
+    from stagemesh import task_sources
+    store = _store(tmp_path)
+    observer = Store(store.db_path)
+    store.upsert_task('specification', source='github', source_id='248')
+    sync_source(store, [DiscoveredTask('github', '249', 'implementation', dependencies=('248',))])
+    original = task_sources.record_audit
+    observations = []
+    def audit(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[1] == 'task.dependency_satisfied':
+            observations.append(observer.incomplete_dependencies('249'))
+            assert observer.source_state('github', '249').get('satisfied_dependencies') is None
+            assert observer.conn.execute("SELECT 1 FROM audit_events WHERE event_type='task.dependency_satisfied'").fetchone() is None
+            if interrupt:
+                raise OSError('cut before approved pin publication')
+        return result
+    monkeypatch.setattr(task_sources, 'record_audit', audit)
+    tasks = [DiscoveredTask('github', '249', 'implementation', satisfied_dependencies=(('248', 'a' * 40),))]
+    try:
+        if interrupt:
+            with pytest.raises(OSError, match='approved pin'):
+                sync_source(store, tasks)
+            assert observer.incomplete_dependencies('249') == ['248']
+            assert observer.source_state('github', '249').get('satisfied_dependencies') is None
+        else:
+            sync_source(store, tasks)
+            assert observer.incomplete_dependencies('249') == []
+            assert observer.source_state('github', '249')['satisfied_dependencies'][0]['commit'] == 'a' * 40
+            assert observer.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='task.dependency_satisfied'").fetchone()[0] == 1
+        assert observations == [['248']]
+    finally:
+        observer.close()
+        store.close()
+
+
+@pytest.mark.parametrize('rollback', [False, True])
+def test_stale_claim_waits_for_atomic_source_publication_and_rechecks(tmp_path, rollback):
+    from threading import Event, Thread
+    store = _store(tmp_path)
+    store.upsert_task('prerequisite', source='github', source_id='248')
+    sync_source(store, [DiscoveredTask('github', '249', 'previously runnable')])
+    publishing, release, claiming, finished = (Event() for _ in range(4))
+    claims, errors = [], []
+    def writer():
+        worker = Store(store.db_path)
+        cache = worker.cache_source
+        def pause(*args, **kwargs):
+            value = cache(*args, **kwargs)
+            if not publishing.is_set():
+                publishing.set()
+                assert release.wait(5)
+                if rollback:
+                    raise OSError('cut')
+            return value
+        worker.cache_source = pause
+        try:
+            sync_source(worker, [DiscoveredTask('github', '249', 'now depends', dependencies=('248',))])
+        except OSError:
+            if not rollback:
+                errors.append('unexpected publication failure')
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            worker.close()
+    def claimant():
+        worker = Store(store.db_path)
+        try:
+            assert Scheduler(worker).decision('249').eligible
+            claiming.set()
+            claims.append(worker.acquire_claim('249', 'stale-observer'))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+            worker.close()
+    first, second = Thread(target=writer), Thread(target=claimant)
+    first.start()
+    try:
+        assert publishing.wait(5)
+        assert Scheduler(store).decision('249').eligible  # Previous complete snapshot remains readable.
+        second.start()
+        assert claiming.wait(5)
+        assert not finished.wait(0.1)
+        release.set()
+        first.join(5)
+        second.join(5)
+        assert not first.is_alive() and not second.is_alive() and not errors
+        assert len(claims) == 1 and bool(claims[0]) is rollback
+        assert store.has_active_claim('249') is rollback
+    finally:
+        release.set()
+        first.join(5)
+        if second.ident is not None:
+            second.join(5)
+        store.close()
+
+
 @pytest.mark.parametrize("source,retired", [("github", False), ("github", True), ("local-json", False)])
 def test_observer_cannot_admit_a_source_task_before_dependencies_or_retirement(tmp_path, monkeypatch, source, retired):
     store = _store(tmp_path)
@@ -73,15 +312,15 @@ def test_failed_sync_and_unrelated_scan_cannot_publish_partial_dependencies(tmp_
     try:
         with pytest.raises(OSError, match="fixture interrupted"):
             sync_source(store, tasks)
-        assert Scheduler(observer).decision("249").reason == "source synchronization incomplete"
+        assert Scheduler(observer).decision("249").reason == "missing"
         assert observer.acquire_claim("249", "observer") is None
         sync_source(store, [])
         sync_source(store, [DiscoveredTask("other-source", "unrelated", "unrelated")])
-        assert ("admission_pending" in store.source_state("github", "249"))
+        assert store.source_state("github", "249") == {}
         assert observer.acquire_claim("249", "observer") is None
         monkeypatch.setattr(store, "add_dependency", add_dependency)
         sync_source(store, tasks)
-        assert not ("admission_pending" in store.source_state("github", "249"))
+        assert "admission_pending" not in store.source_state("github", "249")
         assert Scheduler(observer).decision("249").reason == "waiting for 248"
         store.advance_task("248", Stage.DONE)
         assert Scheduler(observer).decision("249").eligible
@@ -91,7 +330,8 @@ def test_failed_sync_and_unrelated_scan_cannot_publish_partial_dependencies(tmp_
         store.close()
 
 
-def test_real_parent_exit_leaves_admission_fenced_and_releases_sync_lock(tmp_path):
+@pytest.mark.parametrize('existing', [False, True])
+def test_real_parent_exit_rolls_back_snapshot_and_releases_sync_lock(tmp_path, existing):
     import os
     import subprocess
     import sys
@@ -101,6 +341,11 @@ def test_real_parent_exit_leaves_admission_fenced_and_releases_sync_lock(tmp_pat
 
     store = _store(tmp_path)
     store.upsert_task("prerequisite", source="github", source_id="248")
+    claim = None
+    if existing:
+        store.upsert_task('previous complete task', source='github', source_id='249')
+        store.cache_source('github', '249', {'eligible': True, 'state': 'OPEN', 'revision': 'old'}, 'OPEN')
+        claim = store.acquire_claim('249', 'original-worker')
     script = """
 import os, sys
 from pathlib import Path
@@ -120,10 +365,16 @@ sync_source(store, [DiscoveredTask('github', '249', 'dependent', dependencies=('
     try:
         child = subprocess.run([sys.executable, "-c", script, str(store.db_path)], env=env, capture_output=True, text=True, timeout=15, check=False)
         assert child.returncode == 73, child.stderr
-        assert Scheduler(store).decision("249").reason == "source synchronization incomplete"
+        if existing:
+            assert store.get_task('249')['title'] == 'previous complete task'
+            assert store.source_state('github', '249')['revision'] == 'old'
+            assert store.conn.execute('SELECT active FROM claims WHERE id=?', (claim,)).fetchone()[0] == 1
+        else:
+            assert Scheduler(store).decision("249").reason == "missing"
+            assert store.source_state("github", "249") == {}
         assert store.acquire_claim("249", "observer") is None
         sync_source(store, [DiscoveredTask("github", "249", "dependent", dependencies=("248",))])
-        assert not ("admission_pending" in store.source_state("github", "249"))
+        assert "admission_pending" not in store.source_state("github", "249")
         assert Scheduler(store).decision("249").reason == "waiting for 248"
     finally:
         store.close()
@@ -169,14 +420,14 @@ def test_concurrent_source_writers_cannot_publish_another_writers_partial_state(
         second.start()
         assert second_started.wait(5)
         assert not second_mutation.wait(0.2), "source writer bypassed database-scoped publication lock"
-        assert Scheduler(store).decision("249").reason == "source synchronization incomplete"
+        assert Scheduler(store).decision("249").reason == "missing"
         assert store.acquire_claim("249", "observer") is None
         release_first.set()
         first.join(5)
         second.join(5)
         assert not first.is_alive() and not second.is_alive() and not errors
         assert second_mutation.is_set()
-        assert not ("admission_pending" in store.source_state("github", "249"))
+        assert "admission_pending" not in store.source_state("github", "249")
         assert store.incomplete_dependencies("249") == ["250"]
     finally:
         release_first.set()
@@ -194,7 +445,7 @@ def test_memory_source_sync_does_not_create_an_invalid_lock_filename():
     try:
         assert sync_source(store, [DiscoveredTask("github", "249", "work")]) == ["249"]
         assert Scheduler(store).decision("249").eligible
-        assert not ("admission_pending" in store.source_state("github", "249"))
+        assert "admission_pending" not in store.source_state("github", "249")
     finally:
         store.close()
 
@@ -213,7 +464,7 @@ def test_stale_decision_cannot_claim_after_changed_source_state_is_fully_publish
     )
     try:
         sync_source(store, [task])
-        assert not ("admission_pending" in store.source_state("github", "249"))  # publication finished, so pending alone is insufficient
+        assert "admission_pending" not in store.source_state("github", "249")  # publication finished, so pending alone is insufficient
         assert not Scheduler(observer).decision("249").eligible
         assert observer.acquire_claim("249", "stale-worker") is None
         assert not observer.has_active_claim("249")
@@ -242,7 +493,7 @@ def test_restoring_a_source_retired_task_keeps_admission_fenced_until_dependenci
     monkeypatch.setattr(store, "restore_source_task", paused_restore)
     try:
         sync_source(store, [DiscoveredTask("github", "249", "restored", dependencies=("248",))])
-        assert observed and not ("admission_pending" in store.source_state("github", "249"))
+        assert observed and "admission_pending" not in store.source_state("github", "249")
         assert Scheduler(observer).decision("249").reason == "waiting for 248"
     finally:
         observer.close()

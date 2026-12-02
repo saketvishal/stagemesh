@@ -481,10 +481,11 @@ def _description(item: dict[str, object]) -> str:
 def sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool = False) -> list[str]:
     """Publish source eligibility only after its dependency/retirement updates are complete."""
     if str(store.db_path) == ":memory:":  # a private SQLite connection cannot share a cross-process file lock
-        return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
+        with store.conn.atomic():
+            return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
     database = store.db_path.resolve()
     lock = IntegrationLock(database.with_name(database.name + ".source-sync.lock"), timeout_seconds=30)
-    with lock.hold("source-sync"):
+    with lock.hold("source-sync"), store.conn.atomic():
         return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
 
 
@@ -574,8 +575,8 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
                 for dependency_id, commit in task.satisfied_dependencies
             ]
         publications.append((task.source, task.source_id, dict(cached), state))
-        # Every Store helper can commit independently. Fence readers BEFORE materialization/restoration, and leave
-        # the fence durable on failure. Only processed rows are published after the complete dependency phase.
+        # Retain the admission marker within the transaction. Other connections observe the prior complete
+        # snapshot until all materialization, retirement, dependencies and final cache rows commit together.
         cached["admission_pending"] = True
         store.cache_source(task.source, task.source_id, cached, state)
         if materialize_blocked_github_task:

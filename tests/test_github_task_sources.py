@@ -422,7 +422,7 @@ def test_syncing_closed_github_issue_retires_local_task_from_auto_selection(tmp_
             "SELECT 1 FROM claims WHERE task_id=? AND active=1",
             (task_id,),
         ).fetchone()
-        assert active_claim is None
+        assert active_claim is not None
         assert task_details(store, task_id)["source_reason"] == "source closed"
     finally:
         store.close()
