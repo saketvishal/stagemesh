@@ -102,6 +102,12 @@ class PlanningChallengeFinding:
 
 
 @dataclass(frozen=True)
+class PlanningDecisionRequest:
+    key: str
+    requirement_id: str
+
+
+@dataclass(frozen=True)
 class PlanningChallenge:
     planning_spec_hash: str
     planner_provider: str
@@ -109,6 +115,8 @@ class PlanningChallenge:
     verdict: str
     findings: tuple[PlanningChallengeFinding, ...]
     required_decisions: tuple[str, ...]
+    version: int = 1
+    decision_requests: tuple[PlanningDecisionRequest, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,36 @@ class FrozenPlanningChallenge:
     version: int
     digest: str
     canonical_json: str
+
+
+@dataclass(frozen=True)
+class EffectivePlanningDecision:
+    original_challenge_hash: str
+    verdict: str
+    approved_answers: tuple[dict[str, object], ...]
+    unresolved_requests: tuple[dict[str, str], ...]
+
+
+def effective_planning_decision(
+    project: Path, store: Store, task_id: str, frozen: FrozenPlanningChallenge,
+    *, change: str, task_type: str,
+) -> EffectivePlanningDecision:
+    """Derive an answer without rewriting evidence or authorizing any new dispatch."""
+    from .approved_decisions import ApprovedDecisionError, resolve_approved_decision
+
+    challenge = frozen.challenge
+    answers: list[dict[str, object]] = []
+    unresolved: list[dict[str, str]] = []
+    for request in challenge.decision_requests:
+        try:
+            answers.append(resolve_approved_decision(project, store, task_id, request.key,
+                request.requirement_id, change=change, task_type=task_type))
+        except ApprovedDecisionError as exc:
+            unresolved.append(dict(key=request.key, requirement_id=request.requirement_id, reason=exc.code))
+    verdict = challenge.verdict
+    if challenge.version == 2 and challenge.decision_requests:
+        verdict = 'needs-human-decision' if unresolved or challenge.required_decisions else 'revise'
+    return EffectivePlanningDecision(frozen.digest, verdict, tuple(answers), tuple(unresolved))
 
 
 def _parse_planning_spec(payload: Any) -> tuple[PlanningSpec | None, tuple[str, ...]]:
@@ -231,9 +269,13 @@ def _parse_planning_challenge(
         "findings",
         "required_decisions",
     }
+    version = payload.get('version')
+    if type(version) is int and version == 2:
+        allowed.add('decision_requests')
     problems = [f"unknown challenge field: {key}" for key in sorted(map(str, set(payload) - allowed))]
-    if payload.get("version") != PLANNING_CHALLENGE_VERSION:
-        problems.append(f"planning challenge version must be {PLANNING_CHALLENGE_VERSION}")
+    if type(version) is not int or version not in (1, 2):
+        problems.append('planning challenge version must be 1 or 2')
+    requests = _decision_requests(payload.get('decision_requests'), problems) if version == 2 else ()
     spec_hash = _identity(payload.get("planning_spec_hash"), "planning_spec_hash", _CONTRACT_HASH, problems)
     planner = _provider_name(payload.get("planner_provider"), "planner_provider", problems)
     challenger = _provider_name(payload.get("challenger_provider"), "challenger_provider", problems)
@@ -276,10 +318,14 @@ def _parse_planning_challenge(
                 findings.append(PlanningChallengeFinding(str(kind), summary))
     if verdict == "revise" and not findings:
         problems.append("revise challenge verdict requires at least one finding")
-    if verdict == "needs-human-decision" and not required_decisions:
+    if verdict == "needs-human-decision" and not required_decisions and not requests:
         problems.append("needs-human-decision verdict requires required_decisions")
     if verdict == "accept" and required_decisions:
         problems.append("accept challenge verdict cannot retain required decisions")
+    if version == 2 and verdict == 'accept' and (findings or requests):
+        problems.append('accept challenge verdict cannot retain findings or decision requests')
+    if version == 2 and verdict == 'revise' and (required_decisions or requests):
+        problems.append('revise challenge verdict cannot retain decisions or requests')
     if problems:
         return None, tuple(problems)
     challenge = PlanningChallenge(
@@ -289,8 +335,30 @@ def _parse_planning_challenge(
         str(verdict),
         tuple(findings),
         required_decisions,
+        version,
+        requests,
     )
     return challenge, ()
+
+
+def _decision_requests(value: object, problems: list[str]) -> tuple[PlanningDecisionRequest, ...]:
+    if not isinstance(value, list) or len(value) > 100:
+        problems.append('decision_requests must be a list with at most 100 entries')
+        return ()
+    result: list[PlanningDecisionRequest] = []
+    identifiers = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {'key', 'requirement_id'}:
+            problems.append('decision request must contain exactly key and requirement_id')
+            continue
+        if any(not isinstance(item[name], str) or identifiers.fullmatch(item[name]) is None for name in ('key', 'requirement_id')):
+            problems.append('decision request identifiers are invalid')
+            continue
+        request = PlanningDecisionRequest(item['key'], item['requirement_id'])
+        if any(prior.key == request.key for prior in result):
+            problems.append('decision request keys must be unique')
+        result.append(request)
+    return tuple(result)
 
 
 def validate_planning_challenge(
@@ -315,7 +383,7 @@ def freeze_planning_challenge(payload: Any) -> FrozenPlanningChallenge:
     canonical = _challenge_canonical_json(challenge)
     return FrozenPlanningChallenge(
         challenge,
-        PLANNING_CHALLENGE_VERSION,
+        challenge.version,
         hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
         canonical,
     )
@@ -349,6 +417,8 @@ def fit_provider_planning_challenge(payload: Any) -> FrozenPlanningChallenge:
                 for item, summary in zip(challenge.findings, summaries, strict=True)
             ),
             required_decisions=challenge.required_decisions,
+            version=challenge.version,
+            decision_requests=challenge.decision_requests,
         )
 
     compact = _largest_fitting(fitted, _challenge_canonical_json)
@@ -368,7 +438,7 @@ def _freeze_parsed_challenge(challenge: PlanningChallenge) -> FrozenPlanningChal
     canonical = _challenge_canonical_json(challenge)
     return FrozenPlanningChallenge(
         challenge,
-        PLANNING_CHALLENGE_VERSION,
+        challenge.version,
         hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
         canonical,
     )
@@ -419,7 +489,7 @@ def _truncate_distinct(items: tuple[str, ...], limit: int) -> tuple[str, ...]:
 def _challenge_canonical_json(challenge: PlanningChallenge) -> str:
     return json.dumps(
         {
-            "version": PLANNING_CHALLENGE_VERSION,
+            "version": challenge.version,
             "planning_spec_hash": challenge.planning_spec_hash,
             "planner_provider": challenge.planner_provider,
             "challenger_provider": challenge.challenger_provider,
@@ -429,6 +499,8 @@ def _challenge_canonical_json(challenge: PlanningChallenge) -> str:
                 for item in challenge.findings
             ],
             "required_decisions": list(challenge.required_decisions),
+            **({'decision_requests': [dict(key=item.key, requirement_id=item.requirement_id)
+                                     for item in challenge.decision_requests]} if challenge.version == 2 else {}),
         },
         sort_keys=True,
         separators=(",", ":"),

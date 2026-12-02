@@ -261,3 +261,77 @@ def test_freeze_raises_with_every_problem():
     with pytest.raises(PlanningSpecError) as caught:
         freeze_planning_spec({})
     assert len(caught.value.problems) > 3
+
+
+def typed_challenge(**changes):
+    payload = dict(version=2, planning_spec_hash='c' * 64, planner_provider='planner',
+        challenger_provider='challenger', verdict='needs-human-decision', findings=[],
+        required_decisions=[], decision_requests=[dict(key='role.schema', requirement_id='REQ-5')])
+    return dict(payload, **changes)
+
+
+def test_typed_only_challenge_retains_original_version_and_identity():
+    payload = typed_challenge()
+    frozen = freeze_planning_challenge(payload)
+    assert frozen.version == 2 and frozen.challenge.version == 2
+    assert frozen.challenge.required_decisions == ()
+    assert frozen.challenge.decision_requests[0].key == 'role.schema'
+    assert freeze_planning_challenge(json.loads(frozen.canonical_json)) == frozen
+    assert fit_provider_planning_challenge(payload) == frozen
+
+
+@pytest.mark.parametrize('changes', [
+    {'verdict': 'accept'}, {'verdict': 'accept', 'decision_requests': [], 'findings': [{'kind': 'missing-test', 'summary': 'Missing test'}]},
+    {'verdict': 'revise', 'findings': [{'kind': 'scope-risk', 'summary': 'Revise'}]},
+    {'verdict': 'revise', 'decision_requests': [], 'required_decisions': ['choose'], 'findings': [{'kind': 'scope-risk', 'summary': 'Revise'}]},
+    {'decision_requests': []}, {'decision_requests': None}, {'version': True}, {'version': 3},
+    {'decision_requests': [{'key': 'role.schema', 'requirement_id': 'REQ-5', 'value': True}]},
+    {'decision_requests': [{'key': 'bad/key', 'requirement_id': 'REQ-5'}]},
+    {'decision_requests': [{'key': 'a', 'requirement_id': 'REQ-5'}, {'key': 'a', 'requirement_id': 'REQ-6'}]},
+    {'decision_requests': [{'key': f'key-{i}', 'requirement_id': 'REQ-5'} for i in range(101)]},
+])
+def test_typed_challenge_rejects_contradictions_and_invalid_requests(changes):
+    with pytest.raises(PlanningSpecError):
+        freeze_planning_challenge(typed_challenge(**changes))
+
+
+def test_v2_requires_explicit_request_list_and_v1_cannot_carry_typed_authority():
+    payload = typed_challenge()
+    del payload['decision_requests']
+    with pytest.raises(PlanningSpecError):
+        freeze_planning_challenge(payload)
+    with pytest.raises(PlanningSpecError):
+        freeze_planning_challenge(typed_challenge(version=1))
+
+
+@pytest.mark.parametrize(('missing', 'free_text', 'expected'), [
+    (False, False, 'revise'), (True, False, 'needs-human-decision'),
+    (False, True, 'needs-human-decision'), (True, True, 'needs-human-decision'),
+])
+def test_effective_answer_preserves_challenge_and_holds_any_unresolved_choice(tmp_path, monkeypatch, missing, free_text, expected):
+    from stagemesh import approved_decisions
+    from stagemesh.persistence import Store
+    from stagemesh.spec_planning import effective_planning_decision
+
+    requests = [dict(key='role.schema', requirement_id='REQ-5'), dict(key='second', requirement_id='REQ-6')]
+    frozen = freeze_planning_challenge(typed_challenge(decision_requests=requests, required_decisions=['Product choice'] if free_text else []))
+    original = frozen.canonical_json
+
+    def answer(project, store, task, key, requirement, **kwargs):
+        if missing and key == 'second':
+            raise approved_decisions.ApprovedDecisionError('decision_unanswered')
+        return dict(fact=dict(key=key, requirement_id=requirement, value=True), fact_digest='a' * 64)
+
+    monkeypatch.setattr(approved_decisions, 'resolve_approved_decision', answer)
+    store = Store(tmp_path / 'state.db')
+    store.migrate()
+    try:
+        effective = effective_planning_decision(tmp_path, store, '5', frozen, change='caller-schema', task_type='python-api')
+        assert effective.verdict == expected
+        assert effective.original_challenge_hash == frozen.digest
+        assert len(effective.approved_answers) == (1 if missing else 2)
+        assert bool(effective.unresolved_requests) == missing
+        assert frozen.canonical_json == original and frozen.challenge.verdict == 'needs-human-decision'
+        assert store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0] == 0
+    finally:
+        store.close()
