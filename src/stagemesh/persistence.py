@@ -418,6 +418,9 @@ class Store:
                 return None
             if admission_check is not None and not admission_check():
                 return None
+            from .provider_operations import recovery_problem
+            if recovery_problem(self, task_id=task_id) is not None:
+                return None  # lease expiry cannot prove a dispatch's outcome
             if any(execution_tree_unresolved(row) for row in self.conn.execute(
                 "SELECT * FROM executions WHERE task_id=? AND status='RUNNING'", (task_id,),
             )):
@@ -523,6 +526,7 @@ class Store:
         *,
         actor: str | None = None,
         result: str | None = None,
+        _operation_receipt_digest: str | None = None,
     ) -> None:
         """Close an execution; `updated_at` is its finish time (see timing.py). `result` is a short failure reason."""
         execution_id = _validate_text(execution_id, "execution id")
@@ -532,6 +536,10 @@ class Store:
         result = _validate_optional_text(result, "execution result")
         now = time.time()
         with self.conn:
+            from .provider_operations import may_terminalize_execution
+            self.conn.execute("UPDATE executions SET updated_at=updated_at WHERE id=?", (execution_id,))
+            if not may_terminalize_execution(self, execution_id, _operation_receipt_digest):
+                return
             self.conn.execute(
                 "UPDATE executions SET status=?, candidate_sha=COALESCE(?, candidate_sha), actor=COALESCE(?, actor), "
                 "result=COALESCE(?, result), updated_at=? WHERE id=?",
@@ -547,6 +555,10 @@ class Store:
         if row is None:
             return
         with self.conn:
+            self.conn.execute("UPDATE executions SET updated_at=updated_at WHERE id=?", (execution_id,))
+            row = self.conn.execute("SELECT * FROM executions WHERE id=? AND status='RUNNING'", (execution_id,)).fetchone()
+            if row is None or row["result"] == "cleanup_incomplete":
+                return
             self.conn.execute(
                 "UPDATE executions SET process_create_time=NULL, result='cleanup_incomplete', updated_at=? WHERE id=?",
                 (time.time(), execution_id),
@@ -807,6 +819,10 @@ class Store:
         task_id = str(row["task_id"])
         now = time.time()
         with self.conn:
+            from .provider_operations import recovery_problem
+            self.conn.execute("UPDATE claims SET active=active WHERE id=?", (claim_id,))
+            if recovery_problem(self, task_id=task_id) is not None:
+                return
             self.conn.execute("UPDATE claims SET active=0 WHERE id=?", (claim_id,))
             self.conn.execute(
                 "UPDATE retry_attempts SET state='QUEUED', claim_id=NULL, updated_at=? "
@@ -974,7 +990,9 @@ class Store:
                 "UPDATE tasks SET status=?, updated_at=? WHERE id=?",
                 (TaskStatus.BLOCKED, now, task_id),
             )
-            self.conn.execute("UPDATE claims SET active=0 WHERE task_id=?", (task_id,))
+            from .provider_operations import recovery_problem
+            if recovery_problem(self, task_id=task_id) is None:
+                self.conn.execute("UPDATE claims SET active=0 WHERE task_id=?", (task_id,))
             if task is not None:
                 self._record_task_status_transition(
                     task_id,
@@ -1196,6 +1214,10 @@ class Store:
         reason = _validate_text(reason, "recovery reason")
         now = time.time()
         with self.conn:
+            from .provider_operations import recovery_problem
+            self.conn.execute("UPDATE executions SET updated_at=updated_at WHERE id=?", (execution_id,))
+            if recovery_problem(self, execution_id=execution_id) is not None:
+                return False
             execution = self.conn.execute(
                 "SELECT * FROM executions WHERE id=? AND status=?",
                 (execution_id, ExecutionStatus.RUNNING),
@@ -1302,6 +1324,10 @@ class Store:
         reason = _validate_text(reason, "recovery reason")
         now = time.time()
         with self.conn:
+            from .provider_operations import recovery_problem
+            self.conn.execute("UPDATE executions SET updated_at=updated_at WHERE id=?", (execution_id,))
+            if recovery_problem(self, execution_id=execution_id) is not None:
+                return False
             execution = self.conn.execute(
                 "SELECT * FROM executions WHERE id=? AND status=?",
                 (execution_id, ExecutionStatus.RUNNING),
