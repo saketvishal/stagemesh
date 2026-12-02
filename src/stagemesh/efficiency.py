@@ -20,23 +20,37 @@ task's own counters; the window budget is scoped to the window by time.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from .audit import record_audit
 from .persistence import Store
+from .redaction import redact_mapping
 
 PROVIDER_CALL = "provider.call"
 STAGE_TRANSITION = "stage.transition"
 PURPOSES = ("diagnosis", "implementation", "remediation", "review", "research")
 BUDGET_EXHAUSTED = "task.budget_exhausted"
+OPERATOR_OBSERVATION = "efficiency.operator_observation"
+_OBSERVATION_CHECKPOINT = "efficiency.operator_observation_checkpoint"
+_OBSERVATION_LIMIT = 1000
+_OBSERVATION_BYTES = 8192
+_OBSERVATION_RECEIPT_BYTES = 3 * _OBSERVATION_BYTES + 128
+_ENTRY_ID = re.compile(r"[0-9a-f]{32}")
+_CITATION = re.compile(r"[0-9a-f]{64}")
+_OBSERVATION_DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?")
+_OBSERVATION_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+_OBSERVATION_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 _SPACE = re.compile(r"\s+")
 _DIGITS = re.compile(r"\d+")
@@ -696,7 +710,231 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
     }
 
 
-def efficiency_report(store: Store, task_ids: list[str] | None = None, since: float = 0.0, until: float | None = None) -> dict[str, Any]:
+class ObservationError(ValueError):
+    """A fixed error code safe to show without exposing observation input."""
+
+
+def _observation_fields(value: object, fields: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict) or value.keys() != fields:
+        raise ObservationError("INVALID_FIELDS")
+    return value
+
+
+def _matching_text(value: object, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ObservationError("INVALID_VALUE")
+    return value
+
+
+def _observation_time(value: object) -> datetime:
+    return datetime.fromisoformat(_matching_text(value, _OBSERVATION_TIME))
+
+
+def _observation_amount(value: object) -> str:
+    return _matching_text(value, _OBSERVATION_DECIMAL)
+
+
+def _spend_scope(raw: object) -> tuple[str, str, str]:
+    value = _observation_fields(raw, {"amount", "currency", "period_start", "period_end"})
+    _observation_amount(value["amount"])
+    currency = _matching_text(value["currency"], re.compile(r"[A-Z]{3}"))
+    start, end = (_matching_text(value[key], _OBSERVATION_DAY) for key in ("period_start", "period_end"))
+    if not 0 < (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366:
+        raise ObservationError("INVALID_PERIOD")
+    return currency, start, end
+
+
+def _quota_scope(raw: object, observed: datetime) -> tuple[str]:
+    if isinstance(raw, dict) and "reset_at" in raw:
+        value = _observation_fields(raw, {"remaining", "unit", "expires_at", "reset_at"})
+        if value["reset_at"] is not None and _observation_time(value["reset_at"]) <= observed:
+            raise ObservationError("INVALID_RESET")
+    else:
+        value = _observation_fields(raw, {"remaining", "unit", "expires_at"})
+    expires = _observation_time(value["expires_at"])
+    if not timedelta(0) < expires - observed <= timedelta(days=7):
+        raise ObservationError("INVALID_EXPIRY")
+    remaining = _observation_amount(value["remaining"])
+    unit = value["unit"]
+    if unit not in ("requests", "tokens", "credits", "percent"):
+        raise ObservationError("INVALID_UNIT")
+    if unit in ("requests", "tokens", "credits") and "." in remaining:
+        raise ObservationError("INVALID_VALUE")
+    if unit == "percent" and Decimal(remaining) > 100:
+        raise ObservationError("INVALID_VALUE")
+    return (unit,)
+
+
+def _observation_scope(record: object) -> tuple[str, ...]:
+    row = _observation_fields(record, {
+        "version", "kind", "provider", "entry_id", "observed_at", "citation_digest", "supersedes", "value",
+    })
+    if type(row["version"]) is not int or row["version"] != 1:
+        raise ObservationError("INVALID_VERSION")
+    _matching_text(row["entry_id"], _ENTRY_ID)
+    _matching_text(row["citation_digest"], _CITATION)
+    if row["supersedes"] is not None:
+        _matching_text(row["supersedes"], _ENTRY_ID)
+    provider = row["provider"]
+    if not isinstance(provider, str) or not provider or not provider.isprintable() or any(char.isspace() for char in provider):
+        raise ObservationError("INVALID_VALUE")
+    observed = _observation_time(row["observed_at"])
+    kind = row["kind"]
+    if kind == "subscription_spend":
+        scope = _spend_scope(row["value"])
+    elif kind == "quota_snapshot":
+        scope = _quota_scope(row["value"], observed)
+    else:
+        raise ObservationError("INVALID_KIND")
+    if redact_mapping(row) != row:
+        raise ObservationError("REDACTION_REQUIRED")
+    return (kind, provider, *scope)
+
+
+def _unique_observation_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ObservationError("DUPLICATE_FIELD")
+    return result
+
+
+def _decode_observation(raw: bytes | str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_observation_object)
+    except ObservationError:
+        raise
+    except (ValueError, RecursionError):
+        raise ObservationError("INVALID_JSON") from None
+
+
+def _advance_observation(
+    row: dict[str, Any], heads: dict[tuple[str, ...], dict[str, Any]], entries: dict[str, dict[str, Any]],
+) -> bool:
+    scope = _observation_scope(row)
+    entry_id = row["entry_id"]
+    if entry_id in entries:
+        if entries[entry_id] != row:
+            raise ObservationError("ENTRY_CONFLICT")
+        return False
+    head = heads.get(scope)
+    if row["supersedes"] != (None if head is None else head["entry_id"]):
+        raise ObservationError("INVALID_SUPERSESSION")
+    if head is not None and _observation_time(row["observed_at"]) < _observation_time(head["observed_at"]):
+        raise ObservationError("INVALID_SUPERSESSION")
+    if scope[0] == "subscription_spend" and head is None:
+        start, end = scope[3:]
+        if any(key[:3] == scope[:3] and key[3] < end and start < key[4] for key in heads):
+            raise ObservationError("OVERLAPPING_PERIOD")
+    heads[scope], entries[entry_id] = row, row
+    return True
+
+
+def _observation_digest(previous: str, receipt: dict[str, Any]) -> str:
+    encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(bytes.fromhex(previous) + encoded).hexdigest()
+
+
+def _read_observations(
+    store: Store,
+) -> tuple[dict[tuple[str, ...], dict[str, Any]], dict[str, dict[str, Any]], str, str | None]:
+    rows = store.conn.execute(
+        "SELECT id, event_type, CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload END "
+        "FROM audit_events WHERE event_type IN (?, ?) ORDER BY rowid LIMIT ?",
+        (_OBSERVATION_RECEIPT_BYTES, OPERATOR_OBSERVATION, _OBSERVATION_CHECKPOINT, _OBSERVATION_LIMIT + 2),
+    ).fetchall()
+    if len(rows) > _OBSERVATION_LIMIT + 1:
+        raise ObservationError("HISTORY_LIMIT")
+    heads: dict[tuple[str, ...], dict[str, Any]] = {}
+    entries: dict[str, dict[str, Any]] = {}
+    if not rows:
+        return heads, entries, "", None
+    checkpoint_id, event_type, raw = rows[0]
+    if event_type != _OBSERVATION_CHECKPOINT or not isinstance(raw, str):
+        raise ObservationError("INVALID_HISTORY")
+    mark = _observation_fields(_decode_observation(raw), {"count", "digest"})
+    digest = ""
+    for _receipt_id, event_type, raw in rows[1:]:
+        if event_type != OPERATOR_OBSERVATION or not isinstance(raw, str):
+            raise ObservationError("INVALID_HISTORY")
+        envelope = _observation_fields(_decode_observation(raw), {"provenance", "observation"})
+        if envelope["provenance"] != "OPERATOR_INPUT" or not _advance_observation(envelope["observation"], heads, entries):
+            raise ObservationError("INVALID_HISTORY")
+        digest = _observation_digest(digest, envelope)
+    if type(mark["count"]) is not int or mark["count"] != len(entries) or not entries or mark["digest"] != digest:
+        raise ObservationError("INVALID_HISTORY")
+    return heads, entries, digest, checkpoint_id
+
+
+def _write_observation_checkpoint(store: Store, checkpoint_id: str | None, count: int, digest: str) -> None:
+    # Keep the head marker outside the append-only observation tail so losing a suffix cannot restore old values.
+    payload = {"count": count, "digest": digest}
+    if checkpoint_id is None:
+        record_audit(store, _OBSERVATION_CHECKPOINT, payload)
+    else:
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(payload, sort_keys=True), checkpoint_id))
+
+
+def import_operator_observation(store: Store, path: Path, providers: set[str]) -> str:
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_OBSERVATION_BYTES + 1)
+    except (OSError, ValueError):
+        raise ObservationError("INPUT_UNREADABLE") from None
+    if len(raw) > _OBSERVATION_BYTES:
+        raise ObservationError("INPUT_LIMIT")
+    try:
+        row = _decode_observation(raw.decode("utf-8"))
+        _observation_scope(row)
+    except ObservationError:
+        raise
+    except ValueError:
+        raise ObservationError("INVALID_VALUE") from None
+    if row["provider"] not in providers:
+        raise ObservationError("UNKNOWN_PROVIDER")
+    return _store_observation(store, row)
+
+
+def _store_observation(store: Store, row: dict[str, Any]) -> str:
+    try:
+        with store.conn.atomic():
+            heads, entries, digest, checkpoint_id = _read_observations(store)
+            if not _advance_observation(row, heads, entries):
+                return "ALREADY_IMPORTED"
+            if len(entries) > _OBSERVATION_LIMIT:
+                raise ObservationError("HISTORY_LIMIT")
+            receipt = {"provenance": "OPERATOR_INPUT", "observation": row}
+            if len(json.dumps(receipt, sort_keys=True).encode()) > _OBSERVATION_RECEIPT_BYTES:
+                raise ObservationError("INPUT_LIMIT")
+            _write_observation_checkpoint(store, checkpoint_id, len(entries), _observation_digest(digest, receipt))
+            record_audit(store, OPERATOR_OBSERVATION, receipt)
+        return "IMPORTED"
+    except ObservationError:
+        raise
+    except (sqlite3.Error, ValueError):
+        raise ObservationError("HISTORY_UNAVAILABLE") from None
+
+
+def _operator_observation_report(store: Store, providers: set[str], now: datetime) -> dict[str, Any]:
+    try:
+        heads, _entries, _digest, _checkpoint = _read_observations(store)
+    except (ValueError, sqlite3.Error):
+        return {"state": "UNKNOWN", "entries": []}
+    entries = []
+    for scope, row in sorted(heads.items()):
+        expired = scope[0] == "quota_snapshot" and _observation_time(row["value"]["expires_at"]) <= now
+        available = row["provider"] in providers and _observation_time(row["observed_at"]) <= now and not expired
+        entries.append({
+            "kind": scope[0], "provider": row["provider"], "scope": list(scope[2:]),
+            "state": "RECORDED" if available else "UNKNOWN",
+            "observation": {**row, "provenance": "OPERATOR_INPUT"} if available else None,
+        })
+    return {"state": "RECORDED" if any(item["state"] == "RECORDED" for item in entries) else "UNKNOWN", "entries": entries}
+
+
+def efficiency_report(
+    store: Store, task_ids: list[str] | None = None, since: float = 0.0, until: float | None = None,
+    *, observation_providers: set[str] | None = None,
+) -> dict[str, Any]:
     ids = list(dict.fromkeys(task_ids)) if task_ids is not None else [str(r["id"]) for r in store.tasks()]
     all_tasks = [task_efficiency(store, task_id, since, until) for task_id in ids]
     tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"] or t["current_merge_verification"]["observation_count"]]
@@ -731,6 +969,8 @@ def efficiency_report(store: Store, task_ids: list[str] | None = None, since: fl
         "by_outcome": _grouped_usage(calls, "outcome", "outcome"),
         "window": {"since": since, "until": until},
         "project_scope": "current_store",
+        **({"operator_observations": _operator_observation_report(store, observation_providers, datetime.now(UTC))}
+           if task_ids is None and observation_providers is not None else {}),
         "totals": {
             "provider_attempts": sum(t["provider_attempts"] for t in tasks),
             "equivalent_failure_retries": sum(t["equivalent_failure_retries"] for t in tasks),
@@ -760,6 +1000,22 @@ def _format_elapsed(summary: dict[str, Any]) -> str:
             f"p50 {seconds('p50_seconds')} (min 2), p95 {seconds('p95_seconds')} (nearest rank, min 20)")
 
 
+def _format_observations(summary: dict[str, Any]) -> list[str]:
+    lines = [f"operator observations (OPERATOR_INPUT): {summary['state']}"]
+    for item in summary["entries"]:
+        row = item["observation"]
+        if row is None:
+            detail = "UNKNOWN"
+        elif row["kind"] == "subscription_spend":
+            value = row["value"]
+            detail = f"{value['amount']} {value['currency']} [{value['period_start']}, {value['period_end']})"
+        else:
+            value = row["value"]
+            detail = f"{value['remaining']} {value['unit']} remaining, expires {value['expires_at']}"
+        lines.append(f"  {item['provider']} {item['kind']} {' '.join(item['scope'])}: {detail}")
+    return lines
+
+
 def format_efficiency(report: dict[str, Any]) -> list[str]:
     totals = report["totals"]
     usage = totals["usage"]
@@ -784,6 +1040,8 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
                      "current local authority, merge receipt recorded-time window; not historical acceptance or live hosting status")
     if "invocation_elapsed" in totals:
         lines.append(_format_elapsed(totals["invocation_elapsed"]) + "; window: receipt recorded time")
+    if "operator_observations" in report:
+        lines.extend(_format_observations(report["operator_observations"]))
     for grouping, label in (("by_provider", "provider"), ("by_role", "role"), ("by_model", "model"), ("by_outcome", "outcome")):
         for group in report.get(grouping, []):
             if "invocation_elapsed" in group:
