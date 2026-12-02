@@ -119,6 +119,7 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
 
 
 def test_setup_path_resolution_preserves_launch_directory_and_explicit_paths(tmp_path, monkeypatch):
+    import os
     import shutil
     import sys
     from pathlib import Path
@@ -133,7 +134,7 @@ def test_setup_path_resolution_preserves_launch_directory_and_explicit_paths(tmp
         providers.distinct_setup_command(tmp_path, launch, (str(fixture), '--version'), ((relative, 'run'),))
     with pytest.raises(providers.ToolRecoveryRefused, match='setup_executable_unavailable'):
         providers.distinct_setup_command(tmp_path, launch, (str(launch / executable.name), '--version'), ())
-    monkeypatch.setenv('PATH', '.')
+    monkeypatch.setenv('PATH', '.', prepend=os.pathsep)
     with pytest.raises(providers.ToolRecoveryRefused, match='setup_executable_is_provider'):
         providers.distinct_setup_command(tmp_path, launch, (str(fixture), '--version'), ((fixture.name, 'run'),))
 
