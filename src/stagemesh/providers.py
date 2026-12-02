@@ -663,7 +663,7 @@ class RuntimeCommandAdapter:
                             except provider_operations.OperationRefusal as exc:
                                 raise ToolRecoveryRefused(exc.code) from exc
                             if protected_setup:
-                                argv = distinct_setup_command(project, argv, self.all_commands())
+                                argv = distinct_setup_command(project, run_path, argv, self.all_commands())
                             setup_execution_id = store.start_execution(
                                 task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION,
                                 actor=f"{self.name}:tool-recovery-setup", **owner_execution_fields(),
@@ -1860,27 +1860,37 @@ def _bounded_process_output(result: subprocess.CompletedProcess[str]) -> str:
 
 
 def distinct_setup_command(
-    project: Path, argv: Sequence[str], provider_commands: Sequence[Sequence[str]],
+    project: Path, launch_directory: Path, argv: Sequence[str], provider_commands: Sequence[Sequence[str]],
 ) -> tuple[str, ...]:
     """Prevent known provider executables from spending the separate setup allowance."""
     from .config import load_config
 
-    executable = resolve_executable(argv[0])
-    if executable is None:
+    executable = _setup_executables(argv[0], launch_directory)
+    if not executable:
         raise ToolRecoveryRefused("setup_executable_unavailable")
     configured = adapters_from_config(load_config(project))
     commands = (*provider_commands, *(command for adapter in configured for command in adapter.all_commands()))
     for command in commands:
-        provider_executable = resolve_executable(command[0])
-        if provider_executable is None:
-            continue
-        try:
-            same_executable = Path(executable).samefile(provider_executable)
-        except OSError as exc:
-            raise ToolRecoveryRefused("setup_executable_identity_unverified") from exc
-        if same_executable:
-            raise ToolRecoveryRefused("setup_executable_is_provider")
-    return (executable, *argv[1:])
+        candidates = _setup_executables(command[0], launch_directory, project, Path.cwd())
+        for candidate in candidates:
+            try:
+                same_executable = executable[0].samefile(candidate)
+            except OSError as exc:
+                raise ToolRecoveryRefused("setup_executable_identity_unverified") from exc
+            if same_executable:
+                raise ToolRecoveryRefused("setup_executable_is_provider")
+    return (str(executable[0]), *argv[1:])
+
+
+def _setup_executables(token: str, *directories: Path) -> tuple[Path, ...]:
+    if not os.path.dirname(token):
+        resolved = shutil.which(token)
+        return (Path(resolved).resolve(),) if resolved else ()
+    path = Path(token)
+    return tuple(dict.fromkeys(
+        Path(resolved).resolve() for directory in directories
+        if (resolved := shutil.which(str(directory / path)))
+    ))
 
 
 def _authorization_refusal(

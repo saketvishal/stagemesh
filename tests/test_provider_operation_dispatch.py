@@ -73,7 +73,9 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
     bind_inputs(monkeypatch, rig)
     script = tmp_path / 'missing_dependency.py'
     script.write_text("import sys\nprint('No module named setup_fixture', file=sys.stderr)\nsys.exit(1)\n")
-    setup = (sys.executable, '-c', 'pass') if disguised else (shutil.which('git'), '--version')
+    from pathlib import Path
+
+    setup = (sys.executable, '-c', 'pass') if disguised else (str(Path(shutil.which('git')).resolve()), '--version')
     command = (sys.executable, str(script))
     adapter = (
         providers.RuntimeCommandAdapter('first', command, recovery_setup_actions=(('missing_dependency', setup),))
@@ -114,6 +116,23 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
         assert rig.store.conn.execute('SELECT active FROM claims WHERE id=?', (claim,)).fetchone()[0] == 1
     finally:
         rig.store.close()
+
+
+def test_setup_path_resolution_preserves_launch_directory_and_explicit_paths(tmp_path):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    executable = Path(shutil.which('git'))
+    launch = tmp_path / 'worktree'
+    launch.mkdir()
+    fixture = launch / Path(sys.executable).name
+    shutil.copy2(sys.executable, fixture)
+    relative = f'./{fixture.name}'
+    with pytest.raises(providers.ToolRecoveryRefused, match='setup_executable_is_provider'):
+        providers.distinct_setup_command(tmp_path, launch, (str(fixture), '--version'), ((relative, 'run'),))
+    with pytest.raises(providers.ToolRecoveryRefused, match='setup_executable_unavailable'):
+        providers.distinct_setup_command(tmp_path, launch, (str(launch / executable.name), '--version'), ())
 
 
 def test_successful_implementation_records_exact_candidate_in_terminal_receipt(tmp_path, monkeypatch):
