@@ -684,6 +684,22 @@ def test_live_provider_readiness_treats_old_passing_acceptance_as_stale(tmp_path
     assert "provider-acceptance --live --provider smoke" in reason
 
 
+@pytest.mark.parametrize("invalid_time", [True, 0, -1, "invalid", 10**400, 4_102_444_800])
+def test_live_provider_receipt_requires_valid_check_time(tmp_path: Path, invalid_time) -> None:
+    store = Store(tmp_path / "stagemesh.sqlite3")
+    store.migrate()
+    try:
+        payload = LiveProviderSmokeResult(
+            "PASS", "smoke", ExecutionStatus.SUCCEEDED, "candidate-sha",
+            True, True, True, True, True, True, None,
+        ).to_payload()
+        payload["checked_at"] = invalid_time
+        store.add_audit_event("provider.live_acceptance", payload)
+        assert live_provider_readiness(store, "smoke", "code")[0] is False
+    finally:
+        store.close()
+
+
 def test_capacity_strict_mode_fails_closed_on_stale_live_acceptance(tmp_path: Path) -> None:
     project = _smoke_project(tmp_path)
     store = Store(project / ".stagemesh" / "stagemesh.sqlite3")

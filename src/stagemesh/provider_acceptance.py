@@ -528,11 +528,16 @@ def _live_command_error(payload: dict[str, Any], adapter: object, provider: str,
 
 
 def _live_acceptance_is_stale(payload: dict[str, Any], *, now: float | None = None, ttl_seconds: float | None = None) -> bool:
-    checked_at = payload.get("checked_at")
-    if not isinstance(checked_at, (int, float)):
-        return True
     current = time.time() if now is None else now
-    return current - float(checked_at) > (DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS if ttl_seconds is None else ttl_seconds)
+    checked_at = _valid_acceptance_time(payload.get("checked_at"), current)
+    ttl = DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    return checked_at is None or current - checked_at > ttl
+
+
+def _valid_acceptance_time(value: object, now: float) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= now:
+        return None
+    return float(value)
 
 
 LIVE_MISSING, LIVE_FAILED, LIVE_STALE, LIVE_PASSING = "missing", "failed", "stale", "passing"
@@ -554,9 +559,9 @@ def live_acceptance_status(
         state = LIVE_MISSING
     elif reason.startswith("live_acceptance_command_changed"):
         state = LIVE_STALE
-    checked_at = None if payload is None else payload.get("checked_at")
     current = time.time() if now is None else now
-    age = None if not isinstance(checked_at, (int, float)) else max(0.0, current - float(checked_at))
+    checked_at = None if payload is None else _valid_acceptance_time(payload.get("checked_at"), current)
+    age = None if checked_at is None else current - checked_at
     return {"state": state, "reason": reason, "checked_at": checked_at, "age_seconds": age, "ttl_seconds": ttl}
 
 
