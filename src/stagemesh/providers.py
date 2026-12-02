@@ -1904,7 +1904,9 @@ def distinct_setup_command(
         candidates = _setup_executables(command[0], launch_directory, project, Path.cwd())
         for candidate in candidates:
             try:
-                same_executable = executable[0].samefile(candidate)
+                same_executable = executable[0].samefile(candidate) or (
+                    _setup_executable_digest(executable[0]) == _setup_executable_digest(candidate)
+                )
             except OSError as exc:
                 raise ToolRecoveryRefused("setup_executable_identity_unverified") from exc
             if same_executable:
@@ -1925,6 +1927,27 @@ def distinct_setup_command(
     if is_script:
         raise ToolRecoveryRefused("setup_script_not_authorized")
     return (str(setup), *argv[1:])
+
+
+def _setup_executable_digest(path: Path) -> bytes:
+    """Identify copies of known executables without running either command."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("setup executable is not a regular file")
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    identity = tuple(getattr(before, field) for field in fields)
+    # Windows reports different ctime meanings for an open handle and a path.
+    # Compare ctime only through the same handle; still verify path identity.
+    current = path.stat()
+    if (tuple(getattr(after, field) for field in fields) != identity
+            or tuple(getattr(current, field) for field in fields[:-1]) != identity[:-1]):
+        raise OSError("setup executable changed during identity verification")
+    return digest.digest()
 
 
 def _setup_interpreter(token: str) -> bool:

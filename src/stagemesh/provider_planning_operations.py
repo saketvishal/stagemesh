@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .domain import ExecutionStatus
@@ -186,6 +186,178 @@ def answered_revision_result_matches(store: Store, project: Path, task: str, pla
     except OperationRefusal:
         return False
 
+
+LEGACY_EVENT = "planning.legacy_migration_proof"
+
+
+def _legacy_receipt(store, current, event, artifact, plan_hash):
+    from .review_identity import valid_command_snapshot
+    matches = []
+    for row in store.task_audit_events(event, current.task_id):
+        data = json.loads(row["payload"], object_pairs_hook=_unique)
+        if data.get("artifact_digest") == artifact:
+            matches.append((row, data))
+    if len(matches) != 1:
+        raise OperationRefusal("planning_legacy_receipt_unproven")
+    row, data = matches[0]
+    fields = {"task_id", "baseline_sha", "contract_digest", "artifact_digest", "planning_spec_hash",
+              "provider", "command_digest", "alias_digests", "execution_id", "provider_invoked",
+              "review_protocol_version"}
+    if (set(data) != fields or not valid_command_snapshot(data)
+            or len(set(data["alias_digests"])) != len(data["alias_digests"])
+            or data["task_id"] != current.task_id or data["baseline_sha"] != current.baseline_sha
+            or data["contract_digest"] != current.contract_digest or data["provider_invoked"] is not True
+            or data["planning_spec_hash"] != plan_hash or not isinstance(data["execution_id"], str)
+            or (event == "planning.challenge_produced" and
+                (type(data["review_protocol_version"]) is not int or data["review_protocol_version"] != 2))
+            or (event == "planning.spec_produced" and data["review_protocol_version"] is not None)):
+        raise OperationRefusal("planning_legacy_receipt_unproven")
+    execution = store.conn.execute("SELECT * FROM executions WHERE id=?", (data["execution_id"],)).fetchone()
+    if (execution is None or execution["task_id"] != current.task_id or execution["kind"] != "REVIEW"
+            or execution["status"] != "SUCCEEDED" or execution["actor"] != data["provider"]
+            or execution["candidate_sha"] != current.baseline_sha
+            or str(execution["result"]).startswith("planning_result:")
+            or not execution["started_at"] <= execution["updated_at"] <= row["created_at"]):
+        raise OperationRefusal("planning_legacy_execution_unproven")
+    # A real ledger-owned execution must never be reclassified as historical evidence.
+    linked = 0
+    for recorded in store.conn.execute("SELECT payload FROM audit_events WHERE event_type IN (?,?,?)",
+                                       ("provider.operation", "planning.spec_produced", "planning.challenge_produced")):
+        other = json.loads(recorded["payload"], object_pairs_hook=_unique)
+        if other.get("execution_id") == data["execution_id"]:
+            linked += 1
+            if other != data:
+                raise OperationRefusal("planning_legacy_execution_conflict")
+    if linked != 1:
+        raise OperationRefusal("planning_legacy_execution_conflict")
+    return {"event_id": row["id"], "receipt": data, "execution": dict(execution)}
+
+
+def _legacy_value(store, current, plan, challenge):
+    frozen_plan, frozen_challenge = freeze_planning_spec(plan), freeze_planning_challenge(challenge)
+    if (current.role != "CHALLENGER" or current.approval_digest is not None
+            or current.candidate_sha != current.baseline_sha
+            or frozen_plan.digest != current.plan_digest or frozen_challenge.digest != current.challenge_digest
+            or frozen_plan.spec.baseline_sha != current.baseline_sha
+            or frozen_plan.spec.contract_hash != current.contract_digest or frozen_challenge.version != 1
+            or frozen_challenge.challenge.planning_spec_hash != current.plan_digest):
+        raise OperationRefusal("planning_legacy_authority_changed")
+    planner = _legacy_receipt(store, current, "planning.spec_produced", current.plan_digest, None)
+    challenger = _legacy_receipt(store, current, "planning.challenge_produced", current.challenge_digest, current.plan_digest)
+    left, right = planner["receipt"], challenger["receipt"]
+    if (left["provider"] != frozen_challenge.challenge.planner_provider
+            or right["provider"] != frozen_challenge.challenge.challenger_provider
+            or left["provider"] == right["provider"]
+            or set(left["alias_digests"]) & set(right["alias_digests"])
+            or planner["execution"]["updated_at"] > challenger["execution"]["started_at"]):
+        raise OperationRefusal("planning_roles_not_independent")
+    selections = []
+    for row in store.task_audit_events("workload_preflight.selection", current.task_id):
+        data = json.loads(row["payload"], object_pairs_hook=_unique)
+        if (_digest(data) != current.workload_digest
+                or row["created_at"] > planner["execution"]["started_at"]):
+            raise OperationRefusal("planning_legacy_workload_unproven")
+        selections.append({"event_id": row["id"], "payload": data})
+    if current.workload_digest is not None and not selections:
+        raise OperationRefusal("planning_legacy_workload_unproven")
+    value = {"version": 1, "task_id": current.task_id, "inputs": _raw_inputs(current),
+             "plan": {k: v for k, v in json.loads(frozen_plan.canonical_json).items() if k != "version"},
+             "challenge": json.loads(frozen_challenge.canonical_json),
+             "planner": planner, "challenger": challenger, "selections": selections}
+    value["receipt_digest"] = _digest(value)
+    return value
+
+
+def _legacy_imports(store, task):
+    values = []
+    for row in store.task_audit_events(LEGACY_EVENT, task):
+        try:
+            value = json.loads(row["payload"], object_pairs_hook=_unique)
+            if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
+                raise ValueError("legacy version")
+            current = _input(value["inputs"])
+            if value != _legacy_value(store, current, value["plan"], value["challenge"]):
+                raise ValueError("legacy evidence changed")
+            if current.task_id != task or any(_same_authority(_input(v["inputs"]), current) for v in values):
+                raise ValueError("duplicate authority")
+            values.append(value)
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
+            raise OperationRefusal("planning_legacy_proof_invalid") from exc
+    return values
+
+
+def prepare_legacy_migration(store, current, plan, challenge):
+    """Retain genuine historical evidence, never synthesize a historical operation intent."""
+    with store.conn.atomic():
+        try:
+            value = _legacy_value(store, current, plan, challenge)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            raise OperationRefusal("planning_legacy_proof_invalid") from exc
+        history = _history(store)
+        old = [item for item in _legacy_imports(store, current.task_id)
+               if _same_authority(_input(item["inputs"]), current)]
+        if old:
+            if old != [value]:
+                raise OperationRefusal("planning_migration_exhausted")
+            return old[0]
+        if any(row["event"] == "intent" and row["task_id"] == current.task_id
+               and _input(row["inputs"]).role in {"PLANNER", "CHALLENGER"} for row in history):
+            raise OperationRefusal("planning_legacy_predecessor_conflict")
+        if store.conn.execute("SELECT 1 FROM executions WHERE task_id=? AND status IN ('RUNNING','UNKNOWN')",
+                              (current.task_id,)).fetchone():
+            raise OperationRefusal("legacy_operation_unknown")
+        store.add_audit_event(LEGACY_EVENT, value)
+        return value
+
+
+def _legacy_for_inputs(store, current):
+    matches = [value for value in _legacy_imports(store, current.task_id)
+               if _same_authority(_input(value["inputs"]), current)]
+    if len(matches) != 1:
+        raise OperationRefusal("planning_legacy_proof_missing")
+    return matches[0]
+
+
+def _legacy_planner(value, current):
+    receipt = value["planner"]["receipt"]
+    command = {key: receipt[key] for key in ("provider", "command_digest", "alias_digests")}
+    inputs = replace(current, role="PLANNER", plan_digest=None, challenge_digest=None, authorization_digest=None)
+    return PlanningResult(value["plan"], value["inputs"]["plan_digest"], command, receipt["execution_id"], inputs)
+
+
+def _initial_transition_payload(store, current, history):
+    value = _legacy_for_inputs(store, current)
+    original = _input(value["inputs"])
+    if current.role == "CHALLENGER":
+        if _raw_inputs(current) != _raw_inputs(original):
+            raise OperationRefusal("planning_migration_exhausted")
+        reason, proof = "MIGRATE_PROTOCOL3", {"authority_digest": _answer_authority(current)}
+    elif current.role == "PLANNER":
+        reason, proof = _planner_revision_proof(store, current, None, _legacy_planner(value, current), history)
+    else:
+        raise OperationRefusal("planning_legacy_role_invalid")
+    payload = {"version": 1, "reason": reason, "task_id": current.task_id, "role": current.role,
+               "predecessor_operation": None, "old_inputs_digest": None,
+               "new_inputs_digest": _digest(_raw_inputs(current)),
+               "proof": {**proof, "legacy_proof": value["receipt_digest"]}}
+    payload["receipt_digest"] = _digest(payload)
+    return payload
+
+
+def authorize_initial_planning(store, current, history):
+    if current.plan_digest is None or (current.role == "CHALLENGER" and current.challenge_digest is None):
+        return current
+    if store.conn.execute("SELECT 1 FROM executions WHERE task_id=? AND status IN ('RUNNING','UNKNOWN')",
+                          (current.task_id,)).fetchone():
+        raise OperationRefusal("legacy_operation_unknown")
+    payload = _initial_transition_payload(store, current, history)
+    existing = [row for row in planning_authorizations(store) if row["new_inputs_digest"] == payload["new_inputs_digest"]]
+    if existing and existing != [payload]:
+        raise OperationRefusal("planning_authorization_conflict")
+    if not existing:
+        store.add_audit_event(AUTH_EVENT, payload)
+    return replace(current, authorization_digest=payload["receipt_digest"])
+
 _FIELDS = {
     "version",
     "task_id",
@@ -268,7 +440,10 @@ def current_planning_inputs(
                      and _input(row["inputs"]).challenge_digest is None
                      and _input(row["inputs"]).plan_digest == result.plan_digest]
         if not originals:
-            raise OperationRefusal("planning_migration_predecessor_unproven")
+            from .spec_planning import load_planning_artifacts, load_planning_challenge
+            prepare_legacy_migration(store, result, load_planning_artifacts(project, task)[0],
+                                     load_planning_challenge(project, task))
+            return result
         prior = _prior_result(store, originals[-1], history)
         if (not _same_authority(prior.inputs, result)
                 or prior.artifact_digest != result.challenge_digest
@@ -784,7 +959,7 @@ def _planner_revision_proof(
     if len(rounds) >= MAX_AUTOMATIC_PLANNING_REVISIONS:
         raise OperationRefusal("planning_revision_exhausted")
     return ("ANSWERED_REVISION" if answered is not None else "PLAN_REVISION"), {
-        "planner_intent": previous["digest"],
+        **({"planner_intent": previous["digest"]} if previous is not None else {}),
         "challenger_intent": challenger["digest"],
         "revision_round": len(rounds) + 1,
         **(answered or {}),
@@ -891,8 +1066,24 @@ def validate_planning_transition(
         for row in history
         if row["event"] == "intent" and _input(row["inputs"]).scope == current.scope
     ]
-    if (
-        not predecessors
-        or _transition_payload(store, current, predecessors[-1], history) != matches[0]
-    ):
+    expected = (_transition_payload(store, current, predecessors[-1], history) if predecessors
+                else _initial_transition_payload(store, current, history))
+    if expected != matches[0]:
         raise OperationRefusal("planning_authorization_invalid")
+    if not predecessors and current.role == "CHALLENGER":
+        planner = _legacy_for_inputs(store, current)["planner"]["receipt"]
+        if (value["command"]["provider"] == planner["provider"]
+                or set(value["command"]["alias_digests"]) & set(planner["alias_digests"])):
+            raise OperationRefusal("planning_roles_not_independent")
+
+
+def validate_legacy_dispatch(store, inputs, command):
+    if inputs.role != "CHALLENGER" or inputs.challenge_digest is None:
+        return
+    receipts = [row for row in planning_authorizations(store)
+                if row["receipt_digest"] == inputs.authorization_digest]
+    if len(receipts) == 1 and receipts[0]["proof"].get("legacy_proof"):
+        planner = _legacy_for_inputs(store, inputs)["planner"]["receipt"]
+        if (command["provider"] == planner["provider"]
+                or set(command["alias_digests"]) & set(planner["alias_digests"])):
+            raise OperationRefusal("planning_roles_not_independent")

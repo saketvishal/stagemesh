@@ -335,3 +335,158 @@ def test_effective_answer_preserves_challenge_and_holds_any_unresolved_choice(tm
         assert store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0] == 0
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("mutation", [None, "decision", "unknown", "receipt", "authority", "challenge"])
+def test_operation_planning_uses_strict_accountable_approval(tmp_path, mutation):
+    from test_accountable_planning_approval import BASELINE, CONTRACT, Lifecycle
+
+    from stagemesh.provider_operations import OperationRefusal, _digest, _implementation_planning
+    from stagemesh.spec_planning import (
+        BOUNDARY_PICKUP,
+        planning_artifact_paths,
+        planning_challenge_path,
+    )
+    fixture = Lifecycle(tmp_path)
+    try:
+        fixture.approve()
+        approval_path = planning_artifact_paths(fixture.root, fixture.task_id)[1]
+        artifact = json.loads(approval_path.read_text(encoding="utf-8"))
+        assert artifact["version"] == 2 and artifact["decision"] == "approve" and "approved" not in artifact
+        if mutation in {"decision", "unknown", "authority"}:
+            changed = dict(artifact)
+            changed.update({"decision": "reject"} if mutation == "decision" else
+                           {"approved": True} if mutation == "unknown" else {"authority_id": "owner:other"})
+            approval_path.write_text(json.dumps(changed), encoding="utf-8")
+        elif mutation == "receipt":
+            fixture.store.conn.execute("DELETE FROM audit_events WHERE event_type='planning_approval_recorded'")
+            fixture.store.conn.commit()
+        elif mutation == "challenge":
+            path = planning_challenge_path(fixture.root, fixture.task_id)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload.update(verdict="needs-human-decision", required_decisions=["Unresolved"])
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        if mutation is None:
+            result = _implementation_planning(fixture.store, fixture.root, fixture.task_id, BASELINE, CONTRACT,
+                                              boundary=BOUNDARY_PICKUP)
+            assert result == (artifact["planning_spec_hash"], artifact["planning_challenge_hash"], _digest(artifact))
+        else:
+            with pytest.raises(OperationRefusal):
+                _implementation_planning(fixture.store, fixture.root, fixture.task_id, BASELINE, CONTRACT,
+                                         boundary=BOUNDARY_PICKUP)
+    finally:
+        fixture.store.close()
+
+
+@pytest.fixture
+def operation_approved_project(tmp_path):
+    from test_accountable_planning_approval import Lifecycle
+    from test_planning_execution import _governed_config, _script
+    from test_run_ready import _project
+
+    from stagemesh.contract_binding import bind_task_contract
+    from stagemesh.git import GitWorkspace
+    from stagemesh.persistence import Store
+    project = _project(tmp_path, ["T-1"], config=_governed_config(_script(tmp_path)))
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    store.migrate()
+    task = store.upsert_task("bounded task", source="github", source_id="T-1")
+    baseline = GitWorkspace(project).head()
+    store.set_task_baseline(task, baseline)
+    bind_task_contract(store, project, task, baseline)
+    contract = dict(store.task_contract(task))
+    lifecycle = Lifecycle.__new__(Lifecycle)
+    lifecycle.root, lifecycle.store, lifecycle.task_id = project, store, task
+    (project / ".stagemesh" / "planning").mkdir(exist_ok=True)
+    lifecycle.write_plan({"behavior": ["Bounded change"], "affected_paths": ["stagemesh-task-x.txt"],
+                          "acceptance_checks": ["smoke"], "baseline_sha": baseline,
+                          "contract_hash": contract["digest"]})
+    lifecycle.approve()
+    try:
+        yield lifecycle, baseline, contract
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("role", "mutation"), [
+    (role, mutation)
+    for role in ("IMPLEMENT", "REVIEW_NORMAL", "REVIEW_ADVERSE")
+    for mutation in (None, "actor_conflict", "missing_planner", "receipt", "authority", "artifact_drift", "input_digest")
+] + [(role, "missing_implementer") for role in ("REVIEW_NORMAL", "REVIEW_ADVERSE")])
+def test_operation_reservation_checks_actual_selected_actor_and_current_approval(operation_approved_project, role, mutation):
+    from stagemesh.config import load_config
+    from stagemesh.domain import ExecutionKind
+    from stagemesh.provider_operations import (
+        OperationRefusal,
+        current_implementation_inputs,
+        current_review_inputs,
+        reserve_attempt,
+    )
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import planning_artifact_paths
+    fixture, baseline, contract = operation_approved_project
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    if role == "IMPLEMENT":
+        assert store.conn.execute("SELECT COUNT(*) FROM executions WHERE kind='IMPLEMENTATION'").fetchone()[0] == 0
+        inputs = current_implementation_inputs(store, project, task)
+    else:
+        candidate = "d" * 40
+        store.add_candidate(task, candidate, "fixture-builder", True)
+        store.bind_contract(task, candidate, baseline, 1, contract["digest"], contract["canonical_json"])
+        fixture.run(ExecutionKind.IMPLEMENTATION, "fixture-builder", candidate)
+        inputs = current_review_inputs(store, project, task, candidate, role)
+        assert store.conn.execute("SELECT COUNT(*) FROM executions WHERE actor='fixture-reviewer'").fetchone()[0] == 0
+    provider = "fixture-builder" if role == "IMPLEMENT" else "fixture-reviewer"
+    if mutation == "actor_conflict":
+        provider = load_config(project).approval_authority.approver_id
+    elif mutation == "missing_planner":
+        store.conn.execute("DELETE FROM audit_events WHERE event_type='planning.spec_produced'")
+    elif mutation == "input_digest":
+        from dataclasses import replace
+        inputs = replace(inputs, approval_digest="f" * 64)
+    elif mutation == "missing_implementer":
+        store.conn.execute("UPDATE executions SET status='FAILED' WHERE kind='IMPLEMENTATION'")
+    elif mutation == "receipt":
+        store.conn.execute("DELETE FROM audit_events WHERE event_type='planning_approval_recorded'")
+    elif mutation == "authority":
+        path = project / ".stagemesh" / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["planning_gate"]["approval_authority"]["approver_id"] = "owner:changed"
+        path.write_text(json.dumps(config), encoding="utf-8")
+    elif mutation == "artifact_drift":
+        path = planning_artifact_paths(project, task)[0]
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        plan["behavior"].append("Changed after authority collection")
+        path.write_text(json.dumps(plan), encoding="utf-8")
+    store.conn.commit()
+    before = store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0]
+    command = command_snapshot(provider, ["synthetic", provider])
+    if mutation is None:
+        intent = reserve_attempt(store, inputs, claim_id=None, command=command)
+        assert store.conn.execute("SELECT actor FROM executions WHERE id=?", (intent.execution_id,)).fetchone()[0] == provider
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == before + 1
+    else:
+        with pytest.raises(OperationRefusal):
+            reserve_attempt(store, inputs, claim_id=None, command=command)
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == before
+
+
+def test_operation_approval_cannot_reserve_without_store_bound_project(operation_approved_project, tmp_path):
+    from stagemesh.persistence import Store
+    from stagemesh.provider_operations import (
+        OperationRefusal,
+        current_implementation_inputs,
+        reserve_attempt,
+    )
+    from stagemesh.review_identity import command_snapshot
+    fixture, _, _ = operation_approved_project
+    inputs = current_implementation_inputs(fixture.store, fixture.root, fixture.task_id)
+    detached = Store(tmp_path / "detached.db")
+    detached.migrate()
+    detached.upsert_task("detached", source="github", source_id=fixture.task_id)
+    try:
+        with pytest.raises(OperationRefusal, match="operation_project_invalid"):
+            reserve_attempt(detached, inputs, claim_id=None, command=command_snapshot("builder", ["synthetic"]))
+        assert detached.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+    finally:
+        detached.close()

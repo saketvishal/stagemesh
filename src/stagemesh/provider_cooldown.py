@@ -10,6 +10,7 @@ Only CLI providers are involved; nothing here calls a provider API.
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any
 
@@ -36,13 +37,24 @@ def cleared_at(store: Store, provider: str) -> float:
     """When an operator last cleared this provider's cooldown (failures recorded before that no longer count)."""
     latest = 0.0
     for row in store.conn.execute(
-        "SELECT payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at DESC LIMIT 200", (CLEARED_EVENT,)
+        "SELECT payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at DESC, rowid DESC", (CLEARED_EVENT,)
     ):
         payload = _loads(row["payload"])
         if payload.get("provider") in (provider, "*"):
             latest = max(latest, float(row["created_at"]))
             break
     return latest
+
+
+def retry_deadline(payload: dict[str, Any], observed_at: float, cooldown_seconds: float) -> float:
+    """Use a finite recorded deadline, otherwise retain the established bounded backoff."""
+    value = payload.get("retry_at")
+    try:
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+    except OverflowError:
+        pass
+    return observed_at + cooldown_seconds
 
 
 def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = None) -> list[dict[str, Any]]:
@@ -66,8 +78,7 @@ def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = 
         if not provider or reason not in wide or seen <= cleared_at(store, provider):
             continue
         cooldown = _failure_cooldown_seconds(reason, cooldown_seconds)
-        retry_at = payload.get("retry_at")
-        deadline = float(retry_at) if isinstance(retry_at, (int, float)) else seen + cooldown
+        deadline = retry_deadline(payload, seen, cooldown)
         if cooldown <= 0 or deadline <= now:
             continue
         entry = entries.setdefault(provider, {"provider": provider, "first_seen": seen, "stages": set(), "retry_at": deadline})

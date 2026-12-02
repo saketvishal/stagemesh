@@ -284,6 +284,9 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         history = _history(store)
         _validate_claim(store, claim_id, inputs.task_id, active=True)
         inputs = _repair_inputs(store, inputs, claim_id, history)
+        if inputs.role == 'CHALLENGER' and inputs.challenge_digest is not None:
+            from .provider_planning_operations import validate_legacy_dispatch
+            validate_legacy_dispatch(store, inputs, command)
         if problem := recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
             raise OperationRefusal(problem)
         intents = [r for r in history if r['event'] == 'intent']
@@ -302,6 +305,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
                 raise OperationRefusal('operation_completed')
             if _consumed_attempts(same_scope, history) >= 2:
                 raise OperationRefusal('operation_exhausted')
+        _require_selected_actor_approval(store, inputs, command)
         execution_id = store.start_execution(task_id=inputs.task_id, claim_id=claim_id,
             kind=ExecutionKind.IMPLEMENTATION if inputs.role == 'IMPLEMENT' else ExecutionKind.REVIEW,
             actor=command['provider'], candidate_sha=inputs.candidate_sha)
@@ -403,7 +407,7 @@ def _current_delivery_inputs(store: Store, project: object, task: str, role: str
     if not config.github.owner or not config.github.repo:
         raise OperationRefusal('operation_repository_missing')
     plan, challenge, approval = _implementation_planning(store, project, task, str(baseline), str(bound.digest),
-        boundary='review_dispatch' if role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'} else 'implementation_dispatch')
+        boundary='task_pickup')  # Collect authority; reservation verifies the actual selected actor.
     candidate = store.latest_candidate(task)
     result = OperationInputs(task, f'{config.github.owner}/{config.github.repo}'.casefold(), str(baseline), str(bound.digest),
         None if workload is None else _digest({'task_id': task, **workload}), role,
@@ -424,19 +428,50 @@ def _implementation_planning(store: Store, project: object, task: str, baseline:
     config = load_config(project)
     spec, approval = load_planning_artifacts(project, task)
     challenge = load_planning_challenge(project, task)
-    gate = evaluate_planning_gate(enabled=config.require_approved_spec, spec_payload=spec, approval=approval,
-                                 contract_hash=contract, baseline_sha=baseline,
-                                 require_challenge=config.require_plan_challenge, challenge_payload=challenge)
-    if not gate.allowed:
-        raise OperationRefusal('operation_planning_not_approved')
     accountable = check_accountable_approval(store, project, task, boundary,
                                              contract_hash=contract, baseline_sha=baseline, record_refusal=False)
-    if accountable is not None and not accountable.allowed:
-        raise OperationRefusal('operation_approval_not_current')
+    if accountable is not None:
+        if not accountable.allowed:
+            raise OperationRefusal('operation_approval_not_current')
+    else:
+        gate = evaluate_planning_gate(enabled=config.require_approved_spec, spec_payload=spec, approval=approval,
+                                     contract_hash=contract, baseline_sha=baseline,
+                                     require_challenge=config.require_plan_challenge, challenge_payload=challenge)
+        if not gate.allowed:
+            raise OperationRefusal('operation_planning_not_approved')
     return (None if spec is None else str(freeze_planning_spec(spec).digest),
             None if challenge is None else str(freeze_planning_challenge(challenge).digest),
             None if approval is None else _digest(approval))
 
+
+
+def _require_selected_actor_approval(store: Store, inputs: OperationInputs, command: JsonObject) -> None:
+    """Check current authority and actual selected actor before creating a delivery execution."""
+    from .exact_delivery import project_root
+    from .spec_planning import check_accountable_approval
+
+    if inputs.role not in {'IMPLEMENT', 'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
+        return
+    project = project_root(store)
+    if project is None:
+        if inputs.approval_digest is not None:
+            raise OperationRefusal('operation_project_invalid')
+        return  # Existing ungoverned standalone ledger consumers have no project policy.
+    review = inputs.role != 'IMPLEMENT'
+    decision = check_accountable_approval(
+        store, project, inputs.task_id, 'review_dispatch' if review else 'implementation_dispatch',
+        candidate_sha=inputs.candidate_sha if review else None,
+        implementers=() if review else (str(command['provider']),),
+        reviewers=(str(command['provider']),) if review else (),
+        contract_hash=inputs.contract_digest, baseline_sha=inputs.baseline_sha, record_refusal=False,
+    )
+    if decision is not None and not decision.allowed:
+        raise OperationRefusal('operation_approval_not_current')
+    if decision is None and inputs.approval_digest is None:
+        return
+    current = _current_delivery_inputs(store, project, inputs.task_id, inputs.role)
+    if current is None or _raw_inputs(current) != _raw_inputs(inputs):
+        raise OperationRefusal('operation_approval_inputs_changed')
 
 def finish_execution(store: Store, execution_id: str, status: ExecutionStatus, candidate_sha: str | None = None, *, result: str | None = None) -> None:
     """Use the same terminal receipt for an operation-owned execution; legacy otherwise."""
@@ -510,6 +545,9 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
     if not previous:
         if inputs.authorization_digest is not None:
             raise OperationRefusal('operation_input_authorization_required')
+        if inputs.role in {'PLANNER', 'CHALLENGER'} and inputs.plan_digest is not None:
+            from .provider_planning_operations import authorize_initial_planning
+            return authorize_initial_planning(store, inputs, history)
         return inputs
     latest = previous[-1]
     old = _input(latest['inputs'])

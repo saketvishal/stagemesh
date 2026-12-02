@@ -1470,7 +1470,7 @@ def test_governed_window_preview_uses_retained_staging_baseline(tmp_path: Path) 
     finally:
         store.close()
 
-def _historical_governed_challenge(tmp_path, monkeypatch):
+def _historical_governed_challenge(tmp_path, monkeypatch, *, preledger=False):
     from stagemesh import planning_execution
     project = _project(
         tmp_path, ["T-1"], config=_governed_config(_script(tmp_path), challenger_mode="human")
@@ -1481,6 +1481,10 @@ def _historical_governed_challenge(tmp_path, monkeypatch):
         return current_freeze(*args, **kwargs)
     with monkeypatch.context() as historical:
         historical.setattr(planning_execution, "_freeze_challenge", historical_freeze)
+        if preledger:
+            # Execute the original runtime path and serializer, with real synthetic subprocesses.
+            historical.setattr(planning_execution.provider_planning_operations, "current_planning_inputs",
+                               lambda *args, **kwargs: None)
         _, result = _run(project)
     assert result["stop_reason"] == "REFUSED:planning_gate", result
     original = load_planning_challenge(project, "T-1")
@@ -1494,9 +1498,10 @@ def _historical_governed_challenge(tmp_path, monkeypatch):
     return project, original, receipt
 
 
-def test_governed_historical_protocol_two_migrates_once_after_reopen(tmp_path, monkeypatch):
+@pytest.mark.parametrize("preledger", [False, True])
+def test_governed_historical_protocol_two_migrates_once_after_reopen(tmp_path, monkeypatch, preledger):
     from stagemesh.provider_planning_operations import AUTH_EVENT
-    project, original, old_receipt = _historical_governed_challenge(tmp_path, monkeypatch)
+    project, original, old_receipt = _historical_governed_challenge(tmp_path, monkeypatch, preledger=preledger)
     for _ in range(2):
         _, result = _run(project)
         assert result["stop_reason"] == "REFUSED:planning_gate", result
@@ -1519,9 +1524,10 @@ def test_governed_historical_protocol_two_migrates_once_after_reopen(tmp_path, m
     finally:
         store.close()
 
-def test_protocol_migration_publication_cut_reuses_completed_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("preledger", [False, True])
+def test_protocol_migration_publication_cut_reuses_completed_execution(tmp_path, monkeypatch, preledger):
     from stagemesh import planning_execution
-    project, original, _ = _historical_governed_challenge(tmp_path, monkeypatch)
+    project, original, _ = _historical_governed_challenge(tmp_path, monkeypatch, preledger=preledger)
     with monkeypatch.context() as interrupted:
         def cut(*args):
             raise OSError("migration publication cut")
@@ -1757,3 +1763,232 @@ def test_configured_answered_request_completes_bounded_planning_lifecycle(tmp_pa
     finally:
         store.close()
         fixture.store.close()
+
+
+@pytest.fixture
+def preledger_migration(tmp_path):
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.planning_execution import _record_receipt
+    from stagemesh.provider_operations import OperationInputs
+    from stagemesh.review_identity import command_snapshot
+    store = Store(tmp_path / "legacy.db")
+    store.migrate()
+    store.upsert_task("task", source="github", source_id="T-1")
+    plan = {"behavior": ["Bounded"], "affected_paths": ["README.md"],
+            "acceptance_checks": ["inspect"], "non_goals": [], "decisions": [], "spec_refs": [],
+            "contract_hash": "b" * 64, "baseline_sha": "a" * 40}
+    plan_hash = freeze_planning_spec(plan).digest
+    original = {"version": 1, "planning_spec_hash": plan_hash, "planner_provider": "planner",
+                "challenger_provider": "challenger", "verdict": "needs-human-decision",
+                "findings": [], "required_decisions": ["Which schema?"]}
+    inputs = OperationInputs("T-1", "fixture/planning", "a" * 40, "b" * 64, None,
+                             "CHALLENGER", "a" * 40, plan_hash,
+                             freeze_planning_challenge(original).digest, None)
+    for event, provider, digest in [(PLANNER_RECEIPT, "planner", plan_hash),
+                                    (CHALLENGER_RECEIPT, "challenger", inputs.challenge_digest)]:
+        execution = store.start_execution(task_id="T-1", claim_id=None, kind=ExecutionKind.REVIEW,
+                                          actor=provider, candidate_sha=inputs.baseline_sha)
+        store.finish_execution(execution, ExecutionStatus.SUCCEEDED, inputs.baseline_sha)
+        _record_receipt(store, event, "T-1", inputs.baseline_sha, inputs.contract_digest, digest,
+                        {**command_snapshot(provider, [provider]), "execution_id": execution},
+                        planning_spec_hash=plan_hash if provider == "challenger" else None,
+                        review_protocol_version=2 if provider == "challenger" else None)
+    try:
+        yield store, inputs, plan, original
+    finally:
+        store.close()
+
+
+def test_preledger_protocol_migration_preserves_original_evidence(preledger_migration):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import EVENT, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    receipts = [tuple(row) for row in store.conn.execute("SELECT * FROM audit_events ORDER BY rowid")]
+    operations.prepare_legacy_migration(store, inputs, plan, original)
+    attempt = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    operations.publish_planning_success(store, attempt, {**original, "version": 2, "decision_requests": []})
+    assert operations.completed_planning_result(store, inputs).execution_id == attempt.execution_id
+    assert len(list(store.task_audit_events(EVENT, "T-1"))) == 2
+    assert [tuple(row) for row in store.conn.execute("SELECT * FROM audit_events ORDER BY rowid")][:len(receipts)] == receipts
+    assert [row["reason"] for row in operations.planning_authorizations(store)] == ["MIGRATE_PROTOCOL3"]
+
+
+@pytest.mark.parametrize("mutation", ["duplicate", "protocol_bool", "provider_invoked", "candidate",
+                                      "unknown", "wrong_actor", "altered_artifact", "duplicate_json"])
+def test_preledger_migration_refuses_unproven_history(preledger_migration, mutation):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal
+    store, inputs, plan, original = preledger_migration
+    row = next(iter(store.task_audit_events(CHALLENGER_RECEIPT, "T-1")))
+    data = json.loads(row["payload"])
+    if mutation == "duplicate":
+        store.add_audit_event(CHALLENGER_RECEIPT, data)
+    elif mutation == "duplicate_json":
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?",
+                           (row["payload"].replace('"provider_invoked": true', '"provider_invoked": true, "provider_invoked": true'), row["id"]))
+        store.conn.commit()
+    elif mutation in {"protocol_bool", "provider_invoked"}:
+        data["review_protocol_version" if mutation == "protocol_bool" else "provider_invoked"] = True if mutation == "protocol_bool" else 1
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(data), row["id"]))
+        store.conn.commit()
+    elif mutation == "altered_artifact":
+        original = {**original, "required_decisions": ["different"]}
+    else:
+        field, value = {"candidate": ("candidate_sha", "f" * 40), "unknown": ("status", "UNKNOWN"),
+                        "wrong_actor": ("actor", "other")}[mutation]
+        store.conn.execute(f"UPDATE executions SET {field}=? WHERE id=?", (value, data["execution_id"]))
+        store.conn.commit()
+    with pytest.raises(OperationRefusal):
+        operations.prepare_legacy_migration(store, inputs, plan, original)
+    assert not list(store.task_audit_events(operations.LEGACY_EVENT, "T-1"))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "UNKNOWN"])
+def test_preledger_migration_refuses_active_unowned_execution(preledger_migration, state):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.domain import ExecutionKind
+    from stagemesh.provider_operations import OperationRefusal
+    store, inputs, plan, original = preledger_migration
+    execution = store.start_execution(task_id="T-1", claim_id=None, kind=ExecutionKind.REVIEW, actor="other")
+    store.conn.execute("UPDATE executions SET status=? WHERE id=?", (state, execution))
+    store.conn.commit()
+    with pytest.raises(OperationRefusal, match="legacy_operation_unknown"):
+        operations.prepare_legacy_migration(store, inputs, plan, original)
+
+
+@pytest.mark.parametrize("outcome", ["unknown", "failed", "succeeded"])
+def test_preledger_migration_reopen_preserves_single_allowance(preledger_migration, outcome):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.provider_operations import OperationRefusal, finish_attempt, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    operations.prepare_legacy_migration(store, inputs, plan, original)
+    command = command_snapshot("challenger", ["challenger"])
+    first = reserve_attempt(store, inputs, claim_id=None, command=command)
+    if outcome == "succeeded":
+        operations.publish_planning_success(store, first, {**original, "version": 2, "decision_requests": []})
+    elif outcome == "failed":
+        finish_attempt(store, first, ExecutionStatus.FAILED, result="synthetic failure")
+        second = reserve_attempt(store, inputs, claim_id=None, command=command)
+        finish_attempt(store, second, ExecutionStatus.FAILED, result="synthetic failure")
+    reopened = Store(store.db_path)
+    try:
+        operations.prepare_legacy_migration(reopened, inputs, plan, original)
+        with pytest.raises(OperationRefusal, match={"unknown": "operation_unknown", "failed": "operation_exhausted",
+                                                   "succeeded": "operation_completed"}[outcome]):
+            reserve_attempt(reopened, inputs, claim_id=None, command=command)
+        assert len(operations.planning_authorizations(reopened)) == 1
+        assert len(list(reopened.task_audit_events(operations.LEGACY_EVENT, "T-1"))) == 1
+    finally:
+        reopened.close()
+
+
+def test_preledger_migration_refuses_planner_alias_before_reservation(preledger_migration):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    operations.prepare_legacy_migration(store, inputs, plan, original)
+    with pytest.raises(OperationRefusal, match="planning_roles_not_independent"):
+        reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("renamed", ["planner"]))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("mutation", ["duplicate_import", "receipt_changed", "execution_changed", "import_extra", "import_bool"])
+def test_preledger_import_revalidation_refuses_changed_evidence(preledger_migration, mutation):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    proof = operations.prepare_legacy_migration(store, inputs, plan, original)
+    if mutation == "duplicate_import":
+        store.add_audit_event(operations.LEGACY_EVENT, proof)
+    elif mutation == "receipt_changed":
+        receipt = dict(proof["planner"]["receipt"], provider_invoked=False)
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(receipt), proof["planner"]["event_id"]))
+    elif mutation == "execution_changed":
+        store.conn.execute("UPDATE executions SET result='changed' WHERE id=?", (proof["planner"]["receipt"]["execution_id"],))
+    else:
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE event_type=?",
+                           (json.dumps({**proof, **({"version": True} if mutation == "import_bool" else {"extra": True})}), operations.LEGACY_EVENT))
+    store.conn.commit()
+    with pytest.raises(OperationRefusal):
+        reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("archive_exists", [False, True])
+def test_preledger_publication_replays_retained_result_after_cut(preledger_migration, tmp_path, monkeypatch, archive_exists):
+    from stagemesh import planning_execution
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    original = freeze_planning_challenge(original)
+    path = planning_execution.planning_challenge_path(tmp_path, "T-1")
+    path.parent.mkdir(parents=True)
+    original_bytes = (original.canonical_json + "\n").encode()
+    path.write_bytes(original_bytes)
+    archive = path.parent / "history" / f"{path.stem}.{original.digest}.protocol2.json"
+    if archive_exists:
+        archive.parent.mkdir()
+        archive.write_bytes(original_bytes)
+    operations.prepare_legacy_migration(store, inputs, plan, json.loads(original.canonical_json))
+    intent = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    payload = {**json.loads(original.canonical_json), "version": 2, "decision_requests": []}
+    operations.publish_planning_success(store, intent, payload)
+    with monkeypatch.context() as cut:
+        def fail_replace(*args):
+            raise OSError("publication cut")
+        cut.setattr(planning_execution.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="publication cut"):
+            planning_execution._publish_migrated_challenge(tmp_path, "T-1", original, freeze_planning_challenge(payload))
+    reopened = Store(store.db_path)
+    try:
+        result = operations.completed_planning_result(reopened, inputs)
+        planning_execution._publish_migrated_challenge(tmp_path, "T-1", original, freeze_planning_challenge(result.payload))
+        assert path.read_bytes() != original_bytes
+        archive = path.parent / "history" / f"{path.stem}.{original.digest}.protocol2.json"
+        assert archive.read_bytes() == original_bytes
+        assert reopened.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 3
+        assert len(operations.planning_authorizations(reopened)) == 1
+    finally:
+        reopened.close()
+
+
+def test_preledger_reservation_rechecks_new_unknown_execution(preledger_migration):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.domain import ExecutionKind
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    operations.prepare_legacy_migration(store, inputs, plan, original)
+    store.start_execution(task_id="T-1", claim_id=None, kind=ExecutionKind.REVIEW, actor="other")
+    with pytest.raises(OperationRefusal, match="legacy_operation_unknown"):
+        reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    assert not operations.planning_authorizations(store)
+
+
+@pytest.mark.parametrize("value", [None, []])
+@pytest.mark.parametrize("location", ["retained", "unrelated"])
+def test_preledger_replay_refuses_nonobject_retained_receipt(preledger_migration, value, location):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    store, inputs, plan, original = preledger_migration
+    proof = operations.prepare_legacy_migration(store, inputs, plan, original)
+    if location == "retained":
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?",
+                           (json.dumps(value), proof["planner"]["event_id"]))
+    else:
+        import time
+        import uuid
+        store.conn.execute("INSERT INTO audit_events VALUES (?,?,?,?)",
+                           (str(uuid.uuid4()), PLANNER_RECEIPT, json.dumps(value), time.time()))
+    store.conn.commit()
+    with pytest.raises(OperationRefusal):
+        reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2

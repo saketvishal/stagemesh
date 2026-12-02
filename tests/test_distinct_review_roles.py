@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from stagemesh.config import AdverseReviewPolicy
 from stagemesh.contract_binding import contract_for_candidate
 from stagemesh.coordinator import Coordinator
 from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus, Stage
+from stagemesh.persistence import Store
 from stagemesh.provider_pool import IMPLEMENT, REVIEW, ProviderLog, ProviderPool
 from stagemesh.review import Reviewer, adverse_gate
 from stagemesh.review_identity import (
@@ -922,3 +924,117 @@ def test_recovery_fails_closed_on_bad_evidence(legacy_rig, problem):
     with pytest.raises(OperatorActionError):
         _recover(rig, execution, adapters, **overrides)
     assert store.conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == events
+
+
+def recorded_repair_lineage(tmp_path, *, not_started=False):
+    """Real durable operations, synthetic process identity, no subprocess."""
+    from test_provider_operations import inputs, repair_allowance, reserve
+
+    from stagemesh.provider_operations import bind_process, cancel_unstarted, finish_attempt
+
+    store = Store(tmp_path / 'lineage.db')
+    store.migrate()
+    store.upsert_task('work', source='github', source_id='1')
+    first = reserve(store)
+    if not_started:
+        cancel_unstarted(store, first, result='provider_unavailable')
+    else:
+        bind_process(store, first, pid=123, process_create_time=1.0, boot_id='synthetic', executable='synthetic')
+        finish_attempt(store, first, ExecutionStatus.FAILED, result='synthetic failure after start')
+    second = reserve(store, provider='second')
+    store.add_candidate('1', 'd' * 40, 'second', True)
+    finish_attempt(store, second, ExecutionStatus.SUCCEEDED, candidate_sha='d' * 40)
+    record_implementation_identity(store, '1', 'd' * 40, second.execution_id,
+                                   command_snapshot('second', ['second', '--synthetic']))
+    claim = repair_allowance(store, 'd' * 40)
+    repair = reserve(store, inputs(candidate_sha='d' * 40), provider='repair', claim=claim)
+    store.add_candidate('1', 'e' * 40, 'repair', True)
+    finish_attempt(store, repair, ExecutionStatus.SUCCEEDED, candidate_sha='e' * 40)
+    record_implementation_identity(store, '1', 'e' * 40, repair.execution_id,
+                                   command_snapshot('repair', ['repair', '--synthetic']))
+    return store
+
+
+@pytest.mark.parametrize('provider', ['first', 'second', 'repair', 'FIRST'])
+def test_recorded_lineage_rejects_every_contributor(tmp_path, provider):
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import require_independent_implementation_lineage
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        # Legacy final-producer API cannot alone establish independence.
+        assert implementation_identity(store, '1', 'e' * 40)['provider'] == 'repair'
+        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+            require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot(provider, ['new-command']))
+
+
+def test_recorded_lineage_retains_failed_attempt_and_mechanical_ancestors_after_reopen(tmp_path):
+    from stagemesh.review_identity import (
+        record_implementation_derivation,
+        require_independent_implementation_lineage,
+    )
+    store = recorded_repair_lineage(tmp_path)
+    store.add_candidate('1', 'f' * 40, 'repair', True)
+    assert record_implementation_derivation(store, '1', 'e' * 40, 'f' * 40, 'rebase')
+    reviewer = command_snapshot('independent', ['independent'])
+    proof = require_independent_implementation_lineage(store, '1', 'f' * 40, reviewer)
+    assert proof['providers'] == ['first', 'repair', 'second']
+    assert sorted(o['status'] for o in proof['lineage_origins']) == ['FAILED', 'SUCCEEDED', 'SUCCEEDED']
+    store.close()
+    with closing(Store(tmp_path / 'lineage.db')) as reopened:
+        assert require_independent_implementation_lineage(reopened, '1', 'f' * 40, reviewer) == proof
+
+
+def test_recorded_lineage_excludes_only_proven_unstarted_attempt(tmp_path):
+    from stagemesh.review_identity import require_independent_implementation_lineage
+    with closing(recorded_repair_lineage(tmp_path, not_started=True)) as store:
+        proof = require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot('first', ['first', '--synthetic']))
+        assert proof['providers'] == ['repair', 'second']
+
+
+def test_recorded_lineage_rejects_alias_of_failed_contributor(tmp_path):
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import require_independent_implementation_lineage
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        reviewer = command_snapshot('renamed', ['new'], aliases=[['first', '--synthetic']])
+        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+            require_independent_implementation_lineage(store, '1', 'e' * 40, reviewer)
+
+
+@pytest.mark.parametrize('corruption', ['missing_parent', 'duplicate', 'foreign', 'cycle', 'operation', 'unknown', 'erased_history', 'erased_authorization', 'empty_qualification', 'unknown_qualification'])
+def test_recorded_lineage_corruption_fails_closed(tmp_path, corruption):
+    import json
+
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import (
+        IMPLEMENTATION_DERIVATION,
+        require_independent_implementation_lineage,
+    )
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        row = store.conn.execute('SELECT id,payload FROM audit_events WHERE event_type=? ORDER BY rowid LIMIT 1', (IMPLEMENTATION_IDENTITY,)).fetchone()
+        if corruption == 'missing_parent':
+            store.conn.execute('DELETE FROM audit_events WHERE id=?', (row['id'],))
+        elif corruption == 'duplicate':
+            store.add_audit_event(IMPLEMENTATION_IDENTITY, json.loads(row['payload']))
+        elif corruption == 'foreign':
+            payload = json.loads(row['payload'])
+            store.upsert_task('foreign work', source='github', source_id='foreign')
+            store.conn.execute('UPDATE executions SET task_id=? WHERE id=?', ('foreign', payload['execution_id']))
+        elif corruption == 'cycle':
+            store.add_audit_event(IMPLEMENTATION_DERIVATION, {
+                'task_id': '1', 'candidate_sha': 'e' * 40, 'from_candidate': 'e' * 40,
+                'kind': 'rebase', 'command_digest': command_snapshot('repair', ['repair', '--synthetic'])['command_digest'],
+            })
+        elif corruption in {'empty_qualification', 'unknown_qualification'}:
+            store.conn.execute("DELETE FROM audit_events WHERE event_type IN ('provider.operation', 'provider.operation_authorized')")
+            store.conn.execute("DELETE FROM task_remediations WHERE task_id='1'")
+            store.add_audit_event('provider.dispatch_qualification', {'task_id': '1', 'inputs': {} if corruption == 'empty_qualification' else {'role': 'unknown'}})
+        elif corruption in {'erased_history', 'erased_authorization'}:
+            store.conn.execute("DELETE FROM audit_events WHERE event_type='provider.operation'")
+            if corruption == 'erased_authorization':
+                store.conn.execute("DELETE FROM audit_events WHERE event_type='provider.operation_authorized'")
+        elif corruption == 'unknown':
+            store.conn.execute("DELETE FROM audit_events WHERE event_type='provider.operation' AND json_extract(payload, '$.event')='terminal'")
+        else:
+            store.conn.execute("UPDATE audit_events SET payload='{}' WHERE event_type='provider.operation_authorized'")
+        store.conn.commit()
+        with pytest.raises(OperationRefusal):
+            require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot('independent', ['independent']))

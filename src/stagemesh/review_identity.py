@@ -146,3 +146,161 @@ def implementation_identity(store: Store, task_id: str, candidate_sha: str) -> d
 
     result = resolve(candidate_sha)
     return None if invalid_graph else result
+
+
+class _ImplementationLineage:
+    """Project verified operation ancestry without inferring provider accounts."""
+
+    def __init__(self, store: Store, task: str):
+        from . import provider_operations as operations
+        self.store, self.task, self.operations = store, task, operations
+        self.history = operations._history(store)
+        self.origins: dict[str, dict] = {}
+        self.visiting: set[str] = set()
+        self.visited: set[str] = set()
+
+    def candidate(self, sha: str) -> dict:
+        if sha in self.visiting or len(self.visiting) >= 32:
+            raise ValueError("cyclic implementation lineage")
+        identity = implementation_identity(self.store, self.task, sha)
+        if identity is None:
+            raise ValueError("missing implementation identity")
+        if sha in self.visited:
+            return identity
+        self.visiting.add(sha)
+        self._check_records(sha)
+        for origin in identity["origins"]:
+            self.execution(origin, identity)
+        self.visiting.remove(sha)
+        self.visited.add(sha)
+        return identity
+
+    def _check_records(self, sha: str) -> None:
+        seen = set()
+        for row in self.store.conn.execute(
+            "SELECT event_type,payload FROM audit_events WHERE event_type IN (?,?)",
+            (IMPLEMENTATION_IDENTITY, IMPLEMENTATION_DERIVATION),
+        ):
+            value = json.loads(row["payload"], object_pairs_hook=self.operations._unique)
+            if not isinstance(value, dict):
+                raise TypeError("invalid identity record")
+            if value.get("task_id") != self.task or value.get("candidate_sha") != sha:
+                continue
+            digest = self.operations._digest(value)
+            if digest in seen:
+                raise ValueError("duplicate identity record")
+            seen.add(digest)
+            if row["event_type"] == IMPLEMENTATION_IDENTITY:
+                self._check_direct(value, sha)
+            else:
+                self._check_derivation(value, sha)
+
+    def _check_direct(self, value: dict, sha: str) -> None:
+        expected = {"provider", "command_digest", "alias_digests", "task_id", "candidate_sha", "execution_id"}
+        if set(value) != expected or not valid_command_snapshot(value):
+            raise ValueError("invalid direct identity")
+        candidate = self.store.conn.execute("SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (self.task, sha)).fetchone()
+        if candidate is None or candidate["produced_by"] != value["provider"]:
+            raise ValueError("candidate producer mismatch")
+        execution = self.store.conn.execute("SELECT * FROM executions WHERE id=?", (value["execution_id"],)).fetchone()
+        if execution is None or (
+            execution["task_id"], execution["candidate_sha"], execution["actor"], execution["kind"], execution["status"]
+        ) != (self.task, sha, value["provider"], ExecutionKind.IMPLEMENTATION, ExecutionStatus.SUCCEEDED):
+            raise ValueError("unproven direct identity")
+
+    def _check_derivation(self, value: dict, sha: str) -> None:
+        if (set(value) != {"task_id", "from_candidate", "candidate_sha", "kind", "command_digest"}
+                or value["kind"] not in _DERIVATIONS or not isinstance(value["from_candidate"], str)):
+            raise ValueError("invalid derivation")
+        parent = self.candidate(value["from_candidate"])
+        child = implementation_identity(self.store, self.task, sha)
+        if (child is None or parent["provider"] != child["provider"]
+                or parent["command_digest"] != value["command_digest"]):
+            raise ValueError("unproven derivation")
+
+    def execution(self, origin: dict, identity: dict) -> None:
+        matches = [row for row in self.history if row["event"] == "intent"
+                   and row["execution_id"] == origin["execution_id"]]
+        if not matches:
+            if self._has_governed_or_repair_history():
+                raise ValueError("incomplete governed implementation history")
+            self.origins[origin["execution_id"]] = {
+                **origin, "provider": identity["provider"], "command_digest": identity["command_digest"],
+                "alias_digests": identity["alias_digests"], "operation_digest": None, "status": "SUCCEEDED",
+            }
+            return
+        intent = matches[0]
+        terminal = self._terminal(intent)
+        if (intent["task_id"] != self.task or intent["inputs"]["role"] != "IMPLEMENT"
+                or terminal["status"] != "SUCCEEDED" or terminal["candidate_sha"] != origin["candidate_sha"]
+                or intent["command"]["provider"] != identity["provider"]
+                or intent["command"]["command_digest"] != identity["command_digest"]):
+            raise ValueError("implementation origin mismatch")
+        self._operation(intent)
+
+    def _has_governed_or_repair_history(self) -> bool:
+        if any(row["event"] == "intent" and row["task_id"] == self.task
+               and row["inputs"]["role"] == "IMPLEMENT" for row in self.history):
+            return True
+        for row in self.store.conn.execute(
+            "SELECT event_type,payload FROM audit_events WHERE event_type IN (?,?)",
+            (self.operations.AUTH_EVENT, "provider.dispatch_qualification"),
+        ):
+            value = json.loads(row["payload"], object_pairs_hook=self.operations._unique)
+            if not isinstance(value, dict):
+                raise TypeError("invalid governed identity marker")
+            if value.get("task_id") != self.task:
+                continue
+            if row["event_type"] == self.operations.AUTH_EVENT:
+                return True
+            inputs = value.get("inputs")
+            if not isinstance(inputs, dict) or inputs.get("role") not in {"IMPLEMENT", "REVIEW_NORMAL", "REVIEW_ADVERSE"}:
+                raise TypeError("invalid qualification inputs")
+            if inputs.get("role") == "IMPLEMENT":
+                return True
+        return self.store.conn.execute(
+            "SELECT 1 FROM task_remediations WHERE task_id=? LIMIT 1", (self.task,),
+        ).fetchone() is not None
+
+    def _terminal(self, intent: dict) -> dict:
+        terminal = [row for row in self.history if row["event"] == "terminal"
+                    and row["intent_digest"] == intent["digest"]]
+        if len(terminal) != 1 or terminal[0]["status"] == "UNKNOWN":
+            raise ValueError("unknown implementation outcome")
+        return terminal[0]
+
+    def _operation(self, producer: dict) -> None:
+        attempts = [row for row in self.history if row["event"] == "intent"
+                    and row["operation_digest"] == producer["operation_digest"]]
+        for intent in attempts:
+            terminal = self._terminal(intent)
+            if terminal["status"] == "NOT_STARTED":
+                if any(row["event"] == "process" and row["intent_digest"] == intent["digest"] for row in self.history):
+                    raise ValueError("contradictory no-start proof")
+                continue
+            self.origins[intent["execution_id"]] = {
+                **intent["command"], "execution_id": intent["execution_id"],
+                "candidate_sha": terminal["candidate_sha"], "operation_digest": intent["operation_digest"],
+                "status": terminal["status"],
+            }
+        parent = producer["inputs"]["candidate_sha"]
+        if parent is not None:
+            self.candidate(parent)
+
+
+def require_independent_implementation_lineage(store: Store, task: str, candidate: str, reviewer: dict) -> dict:
+    """Governed review rejects every recorded contributor, including failed attempts."""
+    from .provider_operations import OperationRefusal
+    try:
+        if not valid_command_snapshot(reviewer):
+            raise ValueError("invalid reviewer")
+        lineage = _ImplementationLineage(store, task)
+        identity = lineage.candidate(candidate)
+        origins = sorted(lineage.origins.values(), key=lambda row: row["execution_id"])
+        providers = sorted({row["provider"].casefold() for row in origins})
+        aliases = sorted({alias for row in origins for alias in row["alias_digests"]})
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        raise OperationRefusal("operation_review_identity_unverified") from exc
+    if reviewer["provider"].casefold() in providers or set(reviewer["alias_digests"]) & set(aliases):
+        raise OperationRefusal("operation_review_not_independent")
+    return {**identity, "providers": providers, "alias_digests": aliases, "lineage_origins": origins}
