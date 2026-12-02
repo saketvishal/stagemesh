@@ -474,19 +474,36 @@ class RuntimeCommandAdapter:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=budget_problem)
         _record_capability_attachments(store, task_id, self.name, "IMPLEMENT", capability_audit)
         def launch_attempt():  # type: ignore[no-untyped-def]
+            from .provider_acceptance import (
+                record_dispatch_qualification,
+                require_dispatch_readiness,
+            )
             from .workload_preflight import require_frozen_workload_selection
 
             require_frozen_workload_selection(project, store, task_id)
             operation = None
+            launch_command = command
             try:
                 operation_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
                 if operation_inputs is not None:
+                    from .config import load_config
+
+                    ttl = load_config(project).live_acceptance_ttl_seconds
+                    require_dispatch_readiness(store, self.name, "code", adapter=self, ttl_seconds=ttl, launch_cwd=run_path)
                     operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
+                    proof = record_dispatch_qualification(store, operation, adapter=self, capability="code", ttl_seconds=ttl, launch_cwd=run_path)
+                    launch_command = [proof["launch_executable"], *command[1:]]
             except provider_operations.OperationRefusal as exc:
-                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code)
+                if operation is not None:
+                    store.add_audit_event("provider.dispatch_qualification_refused", {
+                        "task_id": task_id, "intent_digest": operation.intent_digest, "reason": exc.code,
+                    })
+                    provider_operations.cancel_unstarted(store, operation, result="provider_unavailable")
+                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code,
+                    capacity_failure=exc.code.startswith("provider_qualification_"))
             try:
                 attempt_proc, temporary_settings = _launch_provider_process(
-                    command,
+                    launch_command,
                     run_path,
                     cwd=run_path,
                     text=True,
@@ -1139,8 +1156,20 @@ class RuntimeCommandAdapter:
                 _record_capability_attachments(store, task_id, self.name, "REVIEW", capability_audit)
             if store is not None and task_id is not None:
                 try:
-                    operation = provider_review_operations.reserve_review(store, Path(project), task_id, candidate_sha, command_identity)
+                    operation = provider_review_operations.reserve_review(store, Path(project), task_id, candidate_sha, command_identity, adapter=self, launch_cwd=review_path)
+                    if operation is not None:
+                        from .config import load_config
+                        from .provider_acceptance import record_dispatch_qualification
+
+                        proof = record_dispatch_qualification(store, operation, adapter=self, capability="review",
+                            ttl_seconds=load_config(project).live_acceptance_ttl_seconds, launch_cwd=review_path)
+                        command = [proof["launch_executable"], *command[1:]]
                 except provider_operations.OperationRefusal as exc:
+                    if operation is not None:
+                        store.add_audit_event("provider.dispatch_qualification_refused", {
+                            "task_id": task_id, "intent_digest": operation.intent_digest, "reason": exc.code,
+                        })
+                        provider_review_operations.cancel_review_start("provider_unavailable")
                     return _review_infrastructure_failure(exc.code)
             cleanup_confirmed = False  # an interrupted Popen attempt may already have created a child
             try:

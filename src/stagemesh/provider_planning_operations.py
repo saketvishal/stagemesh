@@ -25,6 +25,167 @@ from .spec_planning import freeze_planning_challenge, freeze_planning_spec
 
 RESULT_EVENT = "provider.planning_result"
 AUTH_EVENT = "provider.planning_authorized"
+
+
+ANSWER_EVENT = "planning.approved_answers"
+
+
+def _answer_authority(inputs: OperationInputs) -> str:
+    return _digest({
+        "task_id": inputs.task_id, "repository": inputs.repository,
+        "baseline_sha": inputs.baseline_sha, "contract_digest": inputs.contract_digest,
+        "workload_digest": inputs.workload_digest,
+    })
+
+
+def _answer_receipts(store: Store, task: str) -> list[JsonObject]:
+    from .approved_decisions import match_decision, parse_decision_document
+    from .provider_operations import _hex
+    from .scope_manifest import literal_path
+    receipts = []
+    seen = set()
+    for row in store.task_audit_events(ANSWER_EVENT, task):
+        try:
+            value = json.loads(row["payload"], object_pairs_hook=_unique)
+            if not isinstance(value, dict) or set(value) != {
+                "version", "task_id", "inputs", "challenger_intent", "original_execution",
+                "scope", "answers", "receipt_digest",
+            } or type(value["version"]) is not int or value["version"] != 1:
+                raise ValueError("fields")
+            if value["receipt_digest"] != _digest({k: v for k, v in value.items() if k != "receipt_digest"}):
+                raise ValueError("digest")
+            inputs = _input(value["inputs"])
+            scope = value["scope"]
+            answers = value["answers"]
+            if (inputs.task_id != task or value["task_id"] != task
+                    or not isinstance(scope, dict)
+                    or set(scope) != {"change_id", "task_type", "workload_selection"}
+                    or not isinstance(scope["workload_selection"], dict)
+                    or _digest({"task_id": task, **scope["workload_selection"]}) != inputs.workload_digest
+                    or scope["change_id"] != scope["workload_selection"].get("change_id")
+                    or not isinstance(answers, list) or not 1 <= len(answers) <= 100
+                    or value["receipt_digest"] in seen):
+                raise ValueError("binding")
+            keys = set()
+            for answer in answers:
+                if not isinstance(answer, dict) or set(answer) != {"fact", "schema", "source", "fact_digest"}:
+                    raise ValueError("answer")
+                source = answer["source"]
+                if (not isinstance(source, dict) or set(source) != {"path", "revision", "blob_sha"}
+                        or not literal_path(source["path"]) or not _hex(source["blob_sha"], (40, 64))
+                        or source["revision"] != scope["workload_selection"].get("base_revision")
+                        or answer["fact_digest"] != _digest({k: answer[k] for k in ("fact", "schema", "source")})):
+                    raise ValueError("source")
+                document = parse_decision_document(json.dumps({
+                    "version": 1, "schemas": [answer["schema"]], "facts": [answer["fact"]],
+                }))
+                schema = document.schemas[0]
+                match_decision(document, schema.key, schema.requirement_id, scope["change_id"], scope["task_type"])
+                if schema.key in keys:
+                    raise ValueError("duplicate answer")
+                keys.add(schema.key)
+            seen.add(value["receipt_digest"])
+            receipts.append(value)
+        except (ValueError, TypeError, KeyError, OverflowError, IndexError) as exc:
+            raise OperationRefusal("planning_answer_receipt_invalid") from exc
+    return receipts
+
+
+def prepare_answered_revision(store: Store, project: Path, task: str, frozen) -> JsonObject | None:
+    """Freeze resolved facts as evidence; reservation separately consumes the decision-key allowance."""
+    from .spec_planning import effective_planning_decision
+    from .workload_preflight import preflight_workload, workload_identity
+
+    challenge = frozen.challenge
+    if frozen.version != 2 or not challenge.decision_requests or challenge.required_decisions:
+        return None
+    current = current_planning_inputs(store, project, task, "planner_revision")
+    if current is None:
+        return None
+    report = preflight_workload(project, store)
+    identity = workload_identity(report, task) if report.get("configured") else None
+    row = report.get("admissions", {}).get(task)
+    if identity is None or not isinstance(row, dict) or row.get("status") != "READY":
+        return None  # no authoritative applicability; never infer scope from a fact
+    effective = effective_planning_decision(
+        project, store, task, frozen, change=identity["change_id"], task_type=row["task_type"],
+    )
+    if effective.verdict != "revise" or effective.unresolved_requests:
+        return None
+    history = _history(store)
+    challenger = _latest_role(history, task, "CHALLENGER")
+    prior = _prior_result(store, challenger, history)
+    if (prior.artifact_digest != frozen.digest or current.challenge_digest != frozen.digest
+            or not _same_authority(prior.inputs, current)):
+        raise OperationRefusal("planning_answer_authority_changed")
+    value = {
+        "version": 1, "task_id": task, "inputs": _raw_inputs(current),
+        "challenger_intent": challenger["digest"], "original_execution": prior.execution_id,
+        "scope": {"change_id": identity["change_id"], "task_type": row["task_type"],
+                  "workload_selection": identity},
+        "answers": list(effective.approved_answers),
+    }
+    value["receipt_digest"] = _digest(value)
+    existing = [item for item in _answer_receipts(store, task) if item["inputs"] == value["inputs"]]
+    if existing and existing != [value]:
+        raise OperationRefusal("planning_answer_receipt_conflict")
+    if not existing:
+        store.add_audit_event(ANSWER_EVENT, value)
+    _answered_revision_proof(store, current, challenger, prior)
+    return value
+
+
+def _answered_revision_proof(
+    store: Store, current: OperationInputs, challenger: JsonObject, result: PlanningResult,
+) -> JsonObject:
+    challenge = freeze_planning_challenge(result.payload).challenge
+    receipts = _answer_receipts(store, current.task_id)
+    matches = [row for row in receipts if row["inputs"] == _raw_inputs(current)]
+    if len(matches) != 1 or challenge.version != 2 or challenge.required_decisions or not challenge.decision_requests:
+        raise OperationRefusal("planning_answer_not_authorized")
+    receipt = matches[0]
+    requests = {(item.key, item.requirement_id) for item in challenge.decision_requests}
+    answers = {(item["schema"]["key"], item["schema"]["requirement_id"]) for item in receipt["answers"]}
+    if (requests != answers or receipt["challenger_intent"] != challenger["digest"]
+            or receipt["original_execution"] != result.execution_id):
+        raise OperationRefusal("planning_answer_not_authorized")
+    keys = sorted(key for key, _ in requests)
+    authority = _answer_authority(current)
+    for item in planning_authorizations(store):
+        if item["reason"] != "ANSWERED_REVISION":
+            continue
+        proof = item["proof"]
+        if not isinstance(proof, dict):
+            raise OperationRefusal("planning_authorization_invalid")
+        if (proof.get("answer_authority") == authority
+                and set(proof.get("decision_keys", [])) & set(keys)
+                and item["new_inputs_digest"] != _digest(_raw_inputs(current))):
+            raise OperationRefusal("planning_decision_allowance_exhausted")
+    return {"answer_receipt": receipt["receipt_digest"], "answer_authority": authority,
+            "decision_keys": keys}
+
+
+def answered_revision_result_matches(store: Store, project: Path, task: str, plan: str, challenge: str, revised: str) -> bool:
+    """Publication may use typed authority only after that exact authorized planner succeeded."""
+    try:
+        history = _history(store)
+        intent = _latest_role(history, task, "PLANNER")
+        inputs = _input(intent["inputs"])
+        result = _prior_result(store, intent, history)
+        matched = (
+            inputs.plan_digest == plan and inputs.challenge_digest == challenge
+            and result.artifact_digest == revised
+            and any(row["reason"] == "ANSWERED_REVISION"
+                    and row["receipt_digest"] == inputs.authorization_digest
+                    for row in planning_authorizations(store))
+        )
+        if not matched:
+            return False
+        original = _prior_result(store, _latest_role(history, task, "CHALLENGER"), history)
+        return prepare_answered_revision(store, project, task, freeze_planning_challenge(original.payload)) is not None
+    except OperationRefusal:
+        return False
+
 _FIELDS = {
     "version",
     "task_id",
@@ -380,7 +541,7 @@ def planning_authorizations(store: Store) -> list[JsonObject]:
             or value["version"] != 1
         ):
             raise OperationRefusal("planning_authorization_invalid")
-        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE", "MIGRATE_PROTOCOL3"} or value[
+        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE", "MIGRATE_PROTOCOL3", "ANSWERED_REVISION"} or value[
             "role"
         ] not in {
             "PLANNER",
@@ -575,7 +736,7 @@ def _revision_proof(
         raise OperationRefusal("planning_transition_authority_changed")
     prior = _prior_result(store, previous, history)
     if current.role == "PLANNER":
-        return "PLAN_REVISION", _planner_revision_proof(store, current, previous, prior, history)
+        return _planner_revision_proof(store, current, previous, prior, history)
     return "RECHALLENGE", _rechallenge_proof(store, current, previous, prior, history)
 
 
@@ -585,7 +746,7 @@ def _planner_revision_proof(
     previous: JsonObject,
     prior: PlanningResult,
     history: list[JsonObject],
-) -> JsonObject:
+) -> tuple[str, JsonObject]:
     from .spec_planning import MAX_AUTOMATIC_PLANNING_REVISIONS
 
     challenger = _latest_role(history, current.task_id, "CHALLENGER")
@@ -596,18 +757,19 @@ def _planner_revision_proof(
         or prior.artifact_digest != current.plan_digest
         or result.artifact_digest != current.challenge_digest
         or challenge.planning_spec_hash != current.plan_digest
-        or challenge.verdict != "revise"
         or challenge.required_decisions
-        or challenge.decision_requests
         or challenge.planner_provider != prior.command["provider"]
     ):
         raise OperationRefusal("planning_revision_not_authorized")
     if set(result.command["alias_digests"]) & set(prior.command["alias_digests"]):
         raise OperationRefusal("planning_roles_not_independent")
+    answered = _answered_revision_proof(store, current, challenger, result) if challenge.decision_requests else None
+    if answered is None and challenge.verdict != "revise":
+        raise OperationRefusal("planning_revision_not_authorized")
     authorities = {
         row["receipt_digest"]
         for row in planning_authorizations(store)
-        if row["reason"] == "PLAN_REVISION"
+        if row["reason"] in {"PLAN_REVISION", "ANSWERED_REVISION"}
     }
     rounds = {
         _input(row["inputs"]).authorization_digest
@@ -621,11 +783,12 @@ def _planner_revision_proof(
     }
     if len(rounds) >= MAX_AUTOMATIC_PLANNING_REVISIONS:
         raise OperationRefusal("planning_revision_exhausted")
-    return dict(
-        planner_intent=previous["digest"],
-        challenger_intent=challenger["digest"],
-        revision_round=len(rounds) + 1,
-    )
+    return ("ANSWERED_REVISION" if answered is not None else "PLAN_REVISION"), {
+        "planner_intent": previous["digest"],
+        "challenger_intent": challenger["digest"],
+        "revision_round": len(rounds) + 1,
+        **(answered or {}),
+    }
 
 
 def _rechallenge_proof(
@@ -658,7 +821,7 @@ def _rechallenge_proof(
     ):
         raise OperationRefusal("planning_transition_authority_changed")
     if current.challenge_digest is not None or not any(
-        row["reason"] == "PLAN_REVISION" and row["receipt_digest"] == planned.authorization_digest
+        row["reason"] in {"PLAN_REVISION", "ANSWERED_REVISION"} and row["receipt_digest"] == planned.authorization_digest
         for row in planning_authorizations(store)
     ):
         raise OperationRefusal("planning_revision_not_authorized")

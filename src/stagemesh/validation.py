@@ -252,6 +252,14 @@ class Validator:
                 gate_reuse=gate_reuse,
             )
             findings = list(evaluation.findings)
+            from .workload_preflight import WorkloadPreflightError, candidate_workflow_findings
+
+            try:
+                findings.extend(candidate_workflow_findings(
+                    project, store, task_id, bound.baseline_sha, candidate_sha,
+                ))
+            except (WorkloadPreflightError, GitError, OSError) as exc:
+                raise ContractError(f"candidate workflow authority cannot be verified: {exc}") from exc
             diff_inspection: dict[str, Any] | None = None
             try:
                 if bound.baseline_sha is None:

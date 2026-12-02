@@ -1197,7 +1197,9 @@ def publish_automatic_planning_revision(
         raise PlanningRevisionRefusal(
             "planning_revision_stale", "the challenge does not belong to the current planning spec"
         )
-    if challenge.challenge.verdict != "revise" or challenge.challenge.required_decisions:
+    from .provider_planning_operations import answered_revision_result_matches
+    answered = answered_revision_result_matches(store, project, task_id, current.digest, challenge.digest, revised.digest)
+    if (challenge.challenge.verdict != "revise" and not answered) or challenge.challenge.required_decisions:
         raise PlanningRevisionRefusal(
             "planning_revision_not_allowed",
             "automatic revision requires a revise verdict with no human decisions",

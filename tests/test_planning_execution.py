@@ -168,6 +168,13 @@ elif mode == "revise-twice-until-updated":
 elif mode == "authentication-failed":
     print("login required", file=sys.stderr)
     raise SystemExit(1)
+elif mode == "typed-until-revised":
+    revised = "Incorporate independent review findings" in prompt
+    print(json.dumps({
+        "verdict": "accept" if revised else "needs-human-decision",
+        "findings": [], "required_decisions": [],
+        "decision_requests": [] if revised else [{"key": "role.schema", "requirement_id": "REQ-5"}],
+    }))
 elif mode == "typed-human":
     print(json.dumps({
         "verdict": "needs-human-decision",
@@ -1689,3 +1696,64 @@ def test_protocol_migration_publication_refuses_reported_symlink(tmp_path, monke
     with pytest.raises(PlanningExecutionError, match="invalid migration artifact path"):
         planning_execution._publish_migrated_challenge(tmp_path, "T-1", original, migrated)
     assert path.read_text(encoding="utf-8") == original.canonical_json
+
+
+@pytest.mark.parametrize("repeats", [False, True])
+def test_configured_answered_request_completes_bounded_planning_lifecycle(tmp_path, monkeypatch, repeats):
+    from test_approved_decisions import document
+    from test_run_ready import _register_workload_task
+    from test_workload_preflight import _full_fixture
+
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.workload_preflight import (
+        freeze_workload_selection,
+        preflight_workload,
+        workload_identity,
+    )
+    approved = document("string", "caller-supplied schema")
+    for section in ("schemas", "facts"):
+        approved[section][0]["applies_to"] = {"change_ids": ["change-01"], "task_types": ["python-api"]}
+    commit_all = GitWorkspace.commit_all
+    def commit_with_approved_fact(workspace, message, *args, **kwargs):
+        if message == "fixture base":
+            (workspace.path / "decisions.json").write_text(json.dumps(approved), encoding="utf-8")
+        return commit_all(workspace, message, *args, **kwargs)
+    with monkeypatch.context() as creation:
+        creation.setattr(GitWorkspace, "commit_all", commit_with_approved_fact)
+        fixture = _full_fixture(tmp_path)
+    try:
+        project, store, task = fixture.project, fixture.store, "task-1"
+        # This lifecycle needs one real frozen direct change, not the inventory stress case.
+        fixture.snapshot["changes"] = [row for row in fixture.snapshot["changes"] if row["id"] == "change-01"]
+        fixture.snapshot["children"] = []
+        fixture.snapshot["expected"] = dict.fromkeys(fixture.snapshot["expected"], 0) | {
+            "active_changes": 1, "direct": 1, "scenarios": 5, "task_types": 1,
+        }
+        fixture.write()
+        _register_workload_task(store, task, "1001")
+        contract_path = project / ".stagemesh" / "contracts" / f"{task}.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        contract["spec_refs"] = ["decisions.json"]
+        contract_path.write_text(json.dumps(contract), encoding="utf-8")
+        script = _script(tmp_path)
+        script.write_text(PROVIDER.replace('"affected_paths": ["README.md"]',
+                                          '"affected_paths": ' + json.dumps(contract["allowed_files"])),
+                          encoding="utf-8")
+        config = _governed_config(script, challenger_mode="typed-human" if repeats else "typed-until-revised")
+        (project / ".stagemesh" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        selected = workload_identity(preflight_workload(project, store), task)
+        freeze_workload_selection(project, store, task, selected)
+        store.close()
+        _, result = _run(project)
+        store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+        expected = "planning_decision_allowance_exhausted" if repeats else "obtain_planning_approval"
+        assert result["detail"]["next_action"] == expected, result
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 4
+        assert [row["reason"] for row in operations.planning_authorizations(store)] == ["ANSWERED_REVISION", "RECHALLENGE"]
+        for _ in range(2):
+            _, result = _run(project)
+            assert result["detail"]["next_action"] == expected, result
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 4
+    finally:
+        store.close()
+        fixture.store.close()

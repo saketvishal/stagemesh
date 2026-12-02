@@ -555,19 +555,36 @@ class SubprocessExecutor(Executor):
         from .efficiency import CallRecorder
 
         def launch_attempt():  # type: ignore[no-untyped-def]
+            from .provider_acceptance import (
+                record_dispatch_qualification,
+                require_dispatch_readiness,
+            )
             from .workload_preflight import require_frozen_workload_selection
 
             require_frozen_workload_selection(project, store, task_id)
             operation = None
+            launch_command = configured_command
             try:
                 operation_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
                 if operation_inputs is not None:
+                    from .config import load_config
+
+                    ttl = load_config(project).live_acceptance_ttl_seconds
+                    require_dispatch_readiness(store, self.name, "code", adapter=self, ttl_seconds=ttl, launch_cwd=run_path)
                     operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
+                    proof = record_dispatch_qualification(store, operation, adapter=self, capability="code", ttl_seconds=ttl, launch_cwd=run_path)
+                    launch_command = (proof["launch_executable"], *configured_command[1:])
             except provider_operations.OperationRefusal as exc:
-                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code)
+                if operation is not None:
+                    store.add_audit_event("provider.dispatch_qualification_refused", {
+                        "task_id": task_id, "intent_digest": operation.intent_digest, "reason": exc.code,
+                    })
+                    provider_operations.cancel_unstarted(store, operation, result="provider_unavailable")
+                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code,
+                    capacity_failure=exc.code.startswith("provider_qualification_"))
             try:
                 proc = subprocess.Popen(
-                    configured_command,
+                    launch_command,
                     cwd=run_path,
                     text=True,
                     encoding="utf-8",

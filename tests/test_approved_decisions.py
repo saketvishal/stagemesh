@@ -465,3 +465,231 @@ def test_incomplete_source_refresh_cannot_resolve_an_answer(approved_repo):
     store.cache_source("github", "5", {"admission_pending": False}, "OPEN")
     with pytest.raises(ApprovedDecisionError, match="decision_source_refresh_pending"):
         resolve(approved_repo)
+
+
+@pytest.fixture
+def answered_planning_ledger(approved_repo, monkeypatch):
+    from dataclasses import replace
+
+    from test_planning_execution import _governed_config, _script
+
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh import workload_preflight as wp
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import (
+        freeze_planning_challenge,
+        freeze_planning_spec,
+        planning_artifact_paths,
+        planning_challenge_path,
+    )
+    root, revision, store, task = approved_repo
+    runtime = root / ".stagemesh"
+    runtime.mkdir()
+    (runtime / "config.json").write_text(json.dumps(_governed_config(_script(root))), encoding="utf-8")
+    identity = {"snapshot_digest": "a" * 64, "base_revision": revision, "change_id": "caller-schema", "manifest_blob": "b" * 40}
+    store.add_audit_event("workload_preflight.selection", dict(task_id=task, **identity))
+    report = {"configured": True, "ok": True, "base_revision": revision, "snapshot_digest": "a" * 64,
+                  "manifest_blobs": {"caller-schema": "b" * 40},
+                  "admissions": {task: {"change_id": "caller-schema", "task_type": "python-api", "status": "READY"}}}
+    monkeypatch.setattr(wp, "preflight_workload", lambda project, source_store: report)
+    inputs = operations.current_planning_inputs(store, root, task, "planner")
+    plan = {"behavior": ["Use approved schema"], "non_goals": [], "affected_paths": ["spec.md"],
+                "acceptance_checks": ["Inspect schema"], "decisions": [], "spec_refs": ["decisions.json"],
+                "baseline_sha": revision, "contract_hash": inputs.contract_digest}
+    planner = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
+    operations.publish_planning_success(store, planner, plan)
+    plan_path, _ = planning_artifact_paths(root, task)
+    plan_path.parent.mkdir()
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    challenge = {"version": 2, "planning_spec_hash": freeze_planning_spec(plan).digest,
+                     "planner_provider": "planner", "challenger_provider": "challenger",
+                     "verdict": "needs-human-decision", "findings": [], "required_decisions": [],
+                     "decision_requests": [{"key": "role.schema", "requirement_id": "REQ-5"}]}
+    challenged_inputs = replace(inputs, role="CHALLENGER", plan_digest=challenge["planning_spec_hash"])
+    challenger = reserve_attempt(store, challenged_inputs, claim_id=None,
+                                 command=command_snapshot("challenger", ["challenger"]))
+    operations.publish_planning_success(store, challenger, challenge)
+    planning_challenge_path(root, task).write_text(json.dumps(challenge), encoding="utf-8")
+    yield root, store, task, plan, freeze_planning_challenge(challenge)
+
+
+def test_answered_request_authorizes_revision_from_frozen_fact(answered_planning_ledger):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import effective_planning_decision
+    root, store, task, _, challenge = answered_planning_ledger
+    effective = effective_planning_decision(root, store, task, challenge,
+                                           change="caller-schema", task_type="python-api")
+    assert effective.verdict == "revise"
+    assert operations.prepare_answered_revision(store, root, task, challenge) is not None
+    inputs = operations.current_planning_inputs(store, root, task, "planner_revision")
+    revised = reserve_attempt(store, inputs, claim_id=None,
+                              command=command_snapshot("planner", ["planner"]))
+    assert revised.attempt == 1
+
+
+def _complete_answered_revision(fixture):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import publish_automatic_planning_revision
+    root, store, task, plan, challenge = fixture
+    operations.prepare_answered_revision(store, root, task, challenge)
+    inputs = operations.current_planning_inputs(store, root, task, "planner_revision")
+    intent = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
+    revised = {**plan, "behavior": [*plan["behavior"], "Apply the verified source fact"]}
+    operations.publish_planning_success(store, intent, revised)
+    publish_automatic_planning_revision(store, root, task, current_spec_payload=plan,
+                                       challenge_payload=json.loads(challenge.canonical_json),
+                                       revised_spec_payload=revised)
+    return revised
+
+
+def test_answered_key_cannot_reset_allowance_after_plan_revision(answered_planning_ledger):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import (
+        freeze_planning_challenge,
+        freeze_planning_spec,
+        planning_challenge_path,
+    )
+    root, store, task, _, original = answered_planning_ledger
+    revised = _complete_answered_revision(answered_planning_ledger)
+    inputs = operations.current_planning_inputs(store, root, task, "challenger")
+    intent = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    repeated = {**json.loads(original.canonical_json), "planning_spec_hash": freeze_planning_spec(revised).digest}
+    operations.publish_planning_success(store, intent, repeated)
+    planning_challenge_path(root, task).write_text(json.dumps(repeated), encoding="utf-8")
+    with pytest.raises(OperationRefusal, match="planning_decision_allowance_exhausted"):
+        operations.prepare_answered_revision(store, root, task, freeze_planning_challenge(repeated))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 4
+    assert [row["reason"] for row in operations.planning_authorizations(store)] == ["ANSWERED_REVISION", "RECHALLENGE"]
+    archives = list((root / ".stagemesh" / "planning" / "history").glob("*.challenge.*.json"))
+    assert any(json.loads(path.read_text(encoding="utf-8")) == json.loads(original.canonical_json) for path in archives)
+
+
+@pytest.mark.parametrize("kind", ["free_text", "unknown_key", "wrong_requirement", "missing_fact", "conflicting_pin"])
+def test_unresolved_typed_or_free_text_request_never_authorizes_revision(answered_planning_ledger, kind):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.spec_planning import freeze_planning_challenge
+    root, store, task, _, original = answered_planning_ledger
+    payload = json.loads(original.canonical_json)
+    if kind == "free_text":
+        payload["required_decisions"] = ["A genuinely unresolved separate choice"]
+    elif kind == "unknown_key":
+        payload["decision_requests"].append({"key": "unknown", "requirement_id": "REQ-5"})
+    elif kind == "wrong_requirement":
+        payload["decision_requests"][0]["requirement_id"] = "REQ-OTHER"
+    elif kind == "missing_fact":
+        # An independent request without a matching approved fact keeps the whole challenge held.
+        payload["decision_requests"].append({"key": "missing.fact", "requirement_id": "REQ-6"})
+    else:
+        store.cache_source("github", task, {"satisfied_dependencies": [
+            {"task_id": "4", "kind": "approved_merged_spec", "commit": "f" * 40},
+        ]}, "OPEN")
+    assert operations.prepare_answered_revision(store, root, task, freeze_planning_challenge(payload)) is None
+    assert operations.planning_authorizations(store) == []
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+def test_answered_revision_publication_cut_replays_without_dispatch(answered_planning_ledger, monkeypatch):
+    from stagemesh import planning_execution, spec_planning
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    root, store, task, plan, challenge = answered_planning_ledger
+    operations.prepare_answered_revision(store, root, task, challenge)
+    inputs = operations.current_planning_inputs(store, root, task, "planner_revision")
+    intent = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
+    revised = {**plan, "behavior": [*plan["behavior"], "Apply the approved fact"]}
+    operations.publish_planning_success(store, intent, revised)
+    with monkeypatch.context() as interrupted:
+        def cut(*args):
+            raise OSError("answered artifact cut")
+        interrupted.setattr(spec_planning, "_write_exclusive", cut)
+        with pytest.raises(OSError, match="answered artifact cut"):
+            spec_planning.publish_automatic_planning_revision(
+                store, root, task, current_spec_payload=plan,
+                challenge_payload=json.loads(challenge.canonical_json), revised_spec_payload=revised,
+            )
+    def no_dispatch(*args, **kwargs):
+        raise AssertionError("durable answered revision must not redispatch")
+    monkeypatch.setattr(planning_execution, "_planning_candidates", no_dispatch)
+    from stagemesh.persistence import Store
+    reopened = Store(store.db_path)
+    try:
+        planning_execution._restore_completed_revision(reopened, root, task, inputs.baseline_sha, inputs.contract_digest)
+        assert spec_planning.load_planning_artifacts(root, task)[0] == revised
+        assert spec_planning.load_planning_challenge(root, task) is None
+        assert reopened.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 3
+        assert len(operations.planning_authorizations(reopened)) == 1
+    finally:
+        reopened.close()
+
+
+def test_answered_revision_rejects_source_pin_drift_before_publication(answered_planning_ledger):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh import spec_planning
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    root, store, task, plan, challenge = answered_planning_ledger
+    operations.prepare_answered_revision(store, root, task, challenge)
+    inputs = operations.current_planning_inputs(store, root, task, "planner_revision")
+    intent = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
+    revised = {**plan, "behavior": [*plan["behavior"], "Apply approved fact"]}
+    operations.publish_planning_success(store, intent, revised)
+    store.cache_source("github", task, {"satisfied_dependencies": [
+        {"task_id": "4", "kind": "approved_merged_spec", "commit": "f" * 40},
+    ]}, "OPEN")
+    with pytest.raises(spec_planning.PlanningRevisionRefusal, match="automatic revision requires"):
+        spec_planning.publish_automatic_planning_revision(
+            store, root, task, current_spec_payload=plan,
+            challenge_payload=json.loads(challenge.canonical_json), revised_spec_payload=revised,
+        )
+    assert spec_planning.load_planning_artifacts(root, task)[0] == plan
+    assert spec_planning.load_planning_challenge(root, task) == json.loads(challenge.canonical_json)
+
+
+@pytest.mark.parametrize("mutation", ["digest", "extra", "duplicate", "fact"])
+def test_answered_receipt_corruption_cannot_authorize_dispatch(answered_planning_ledger, mutation):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal, _digest, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    root, store, task, _, challenge = answered_planning_ledger
+    operations.prepare_answered_revision(store, root, task, challenge)
+    row = next(iter(store.task_audit_events(operations.ANSWER_EVENT, task)))
+    value = json.loads(row["payload"])
+    if mutation == "duplicate":
+        store.add_audit_event(operations.ANSWER_EVENT, value)
+    else:
+        if mutation == "digest":
+            value["receipt_digest"] = "0" * 64
+        elif mutation == "extra":
+            value["approved"] = True
+            value["receipt_digest"] = _digest({k: v for k, v in value.items() if k != "receipt_digest"})
+        else:
+            value["answers"][0]["fact"]["value"] = "unapproved substitution"
+            value["receipt_digest"] = _digest({k: v for k, v in value.items() if k != "receipt_digest"})
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(value), row["id"]))
+        store.conn.commit()
+    inputs = operations.current_planning_inputs(store, root, task, "planner_revision")
+    with pytest.raises(OperationRefusal, match="planning_answer_receipt_invalid"):
+        reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+def test_answered_revision_source_drift_refuses_prelaunch_recheck(answered_planning_ledger):
+    from stagemesh import planning_execution, provider_planning_operations as operations
+    root, store, task, _, challenge = answered_planning_ledger
+    operations.prepare_answered_revision(store, root, task, challenge)
+    store.cache_source("github", task, {"satisfied_dependencies": [
+        {"task_id": "4", "kind": "approved_merged_spec", "commit": "f" * 40},
+    ]}, "OPEN")
+    with pytest.raises(planning_execution.PlanningExecutionError) as refused:
+        planning_execution._recheck_planning_decisions(store, root, task, "planner_revision")
+    assert refused.value.code == "planning_answer_not_authorized"
+    assert operations.planning_authorizations(store) == []
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2

@@ -104,25 +104,162 @@ class LiveProviderSmokeResult:
         }
 
 
-def provider_command_fingerprint(adapter: object, capability: str) -> str | None:
+def provider_command_fingerprint(adapter: object, capability: str, *, launch_cwd: Path | None = None) -> str | None:
     """Bind readiness to exact stage argv and executable location without saving either."""
+    identity = _provider_command_identity(adapter, capability, launch_cwd)
+    return None if identity is None else identity[0]
+
+
+def _provider_command_identity(adapter: object, capability: str, launch_cwd: Path | None) -> tuple[str, str, str] | None:
     command_for = getattr(adapter, "command_for", None)
     command = command_for(capability) if callable(command_for) else getattr(adapter, "command", None)
     if not isinstance(command, (tuple, list)) or not command or not command[0] or not all(
         isinstance(part, str) for part in command
     ):
         return None
-    executable = shutil.which(command[0])
+    executable = _dispatch_executable(command[0], launch_cwd)
     if executable is None:
         return None
-    identity = {"version": 1, "capability": capability, "argv": list(command),
-                "executable": str(Path(executable).resolve())}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    launch_path = str(Path(executable).absolute())
+    resolved = str(Path(launch_path).resolve())
+    identity = {"version": 2, "capability": capability, "argv": list(command),
+                "executable": resolved, "launch_executable": launch_path}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), resolved, launch_path
+
+
+def _dispatch_executable(token: str, launch_cwd: Path | None) -> str | None:
+    if launch_cwd is None or Path(token).is_absolute():
+        return shutil.which(token)
+    if Path(token).drive:
+        return None
+    if not launch_cwd.is_absolute() or not launch_cwd.is_dir():
+        return None
+    if os.path.dirname(token):
+        return shutil.which(str(launch_cwd / token))
+    directories = ([launch_cwd] if os.name == "nt" else []) + [
+        Path(entry) if Path(entry).is_absolute() else launch_cwd / entry for entry in os.get_exec_path()
+    ]
+    for directory in directories:
+        found = shutil.which(str(directory / token))
+        if found is not None:
+            return found
+    return None
 
 
 def _smoke_command_fingerprints(adapter: object) -> dict[str, str]:
     return {capability: fingerprint for capability in ("code", "review")
             if (fingerprint := provider_command_fingerprint(adapter, capability)) is not None}
+
+
+def require_dispatch_readiness(
+    store: Store, provider: str, capability: str, *, adapter: object,
+    ttl_seconds: float | None = None, launch_cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Read exact existing stage evidence; never probe or infer live readiness."""
+    from .provider_operations import OperationRefusal
+
+    if capability not in {"code", "review"} or getattr(adapter, "name", None) != provider:
+        raise OperationRefusal("provider_qualification_identity_invalid")
+    payload = _dispatch_acceptance_payload(store, provider)
+    if payload is None:
+        raise OperationRefusal("provider_qualification_missing")
+    boolean_fields = ("file_ok", "implementation_checked", "review_checked", "implementation_ready",
+                      "review_ready", "review_json_ok", "timed_out")
+    if (any(type(payload.get(key)) is not bool for key in boolean_fields)
+            or not isinstance(payload.get("status"), str)
+            or payload.get("status") not in {"PASS", "FAIL"}
+            or not isinstance(payload.get("execution_status"), str)
+            or payload.get("execution_status") not in {"SUCCEEDED", "FAILED"}
+            or not (payload.get("failure_reason") is None or isinstance(payload.get("failure_reason"), str))
+            or payload.get("timed_out") is not False
+            or payload.get("failure_reason") == "provider_smoke_cancelled"):
+        raise OperationRefusal("provider_qualification_invalid")
+    prefix = "implementation" if capability == "code" else "review"
+    if (payload[f"{prefix}_checked"] is not True or payload[f"{prefix}_ready"] is not True
+            or payload["file_ok" if capability == "code" else "review_json_ok"] is not True):
+        raise OperationRefusal("provider_qualification_stage_unproven")
+    ttl = DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    now = time.time()
+    try:
+        valid_ttl = not isinstance(ttl, bool) and isinstance(ttl, (int, float)) and math.isfinite(ttl) and ttl > 0
+    except OverflowError:
+        valid_ttl = False
+    if not valid_ttl or _live_acceptance_is_stale(payload, now=now, ttl_seconds=ttl):
+        raise OperationRefusal("provider_qualification_stale")
+    identity = _provider_command_identity(adapter, capability, launch_cwd)
+    fingerprints = payload.get("command_fingerprints")
+    if identity is None or not isinstance(fingerprints, dict) or fingerprints.get(capability) != identity[0]:
+        raise OperationRefusal("provider_qualification_command_changed")
+    fingerprint, executable, launch_executable = identity
+    try:
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise OperationRefusal("provider_qualification_invalid") from exc
+    return {"version": 1, "provider": provider, "capability": capability,
+            "command_fingerprint": fingerprint, "acceptance_digest": hashlib.sha256(encoded.encode()).hexdigest(),
+            "executable": executable,
+            "launch_executable": launch_executable,
+            "checked_at": payload["checked_at"], "qualified_at": now, "ttl_seconds": ttl,
+            "status": "PASS", "permission": "NOT_VERIFIED", "session": "NOT_VERIFIED", "usage": "NOT_VERIFIED"}
+
+
+def _dispatch_acceptance_payload(store: Store, provider: str) -> dict[str, Any] | None:
+    from .provider_operations import OperationRefusal, _unique
+
+    rows = store.conn.execute(
+        "SELECT payload FROM audit_events WHERE event_type=? ORDER BY created_at DESC, rowid DESC",
+        (LIVE_PROVIDER_ACCEPTANCE_EVENT,),
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"], object_pairs_hook=_unique)
+        except (TypeError, ValueError, OperationRefusal) as exc:
+            # A damaged newest record cannot silently reveal an older success.
+            raise OperationRefusal("provider_qualification_invalid") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("provider"), str):
+            raise OperationRefusal("provider_qualification_invalid")
+        if payload["provider"].casefold() == provider.casefold():
+            return payload
+    return None
+
+
+def record_dispatch_qualification(
+    store: Store, intent: Any, *, adapter: object, capability: str,
+    ttl_seconds: float | None = None, launch_cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Revalidate and bind readiness to a durable, still-unstarted operation intent."""
+    from . import provider_operations as operations
+    from .review_identity import command_digest, implementation_identity
+
+    with store.conn.atomic():
+        history = operations._history(store)
+        reserved = operations._intent(history, intent)
+        role = reserved["inputs"]["role"]
+        expected = "code" if role == "IMPLEMENT" else "review" if role in {"REVIEW_NORMAL", "REVIEW_ADVERSE"} else None
+        if capability != expected or any(row.get("intent_digest") == intent.intent_digest for row in history):
+            raise operations.OperationRefusal("provider_qualification_intent_invalid")
+        provider = reserved["command"]["provider"]
+        proof = require_dispatch_readiness(store, provider, capability, adapter=adapter,
+                                          ttl_seconds=ttl_seconds, launch_cwd=launch_cwd)
+        command_for = getattr(adapter, "command_for", None)
+        command = command_for(capability) if callable(command_for) else getattr(adapter, "command", ())
+        if command_digest(command) != reserved["command"]["command_digest"]:
+            raise operations.OperationRefusal("provider_qualification_command_changed")
+        independence = None
+        if capability == "review":
+            independence = implementation_identity(store, reserved["task_id"], reserved["inputs"]["candidate_sha"])
+            if independence is None:
+                raise operations.OperationRefusal("operation_review_identity_unverified")
+            if (provider.casefold() == independence["provider"].casefold()
+                    or set(reserved["command"]["alias_digests"]) & set(independence["alias_digests"])):
+                raise operations.OperationRefusal("operation_review_not_independent")
+        payload = {**proof, "task_id": reserved["task_id"], "inputs": reserved["inputs"],
+                   "intent_digest": intent.intent_digest, "execution_id": intent.execution_id,
+                   "operation_digest": intent.operation_digest, "command": reserved["command"],
+                   "implementation_identity": independence}
+        payload["receipt_digest"] = operations._digest(payload)
+        store.add_audit_event("provider.dispatch_qualification", payload)
+        return payload
 
 
 def run_provider_acceptance(store: Store, project: Path) -> ProviderAcceptanceResult:
