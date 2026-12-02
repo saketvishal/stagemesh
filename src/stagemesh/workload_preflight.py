@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,7 +125,12 @@ def preflight_workload(
         }
     try:
         snapshot, snapshot_digest = _read_snapshot(path)
+        epoch = _source_read_epoch(store)
         report = _audit(root, store, snapshot, snapshot_digest)
+        if _source_read_epoch(store) != epoch:
+            raise WorkloadPreflightError(
+                "source_snapshot_changed", "source authority changed during workload verification"
+            )
         report["snapshot"] = (
             path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
         )
@@ -138,6 +144,14 @@ def preflight_workload(
             f"workload snapshot contains malformed validation data ({type(exc).__name__})",
             root,
         )
+
+
+def _source_read_epoch(store: SourceStateStore) -> tuple[int, int] | None:
+    """Detect cross-connection commits and same-connection writes during a read."""
+    connection = getattr(store, "conn", None)
+    if not isinstance(connection, sqlite3.Connection):
+        return None
+    return connection.execute("PRAGMA data_version").fetchone()[0], connection.total_changes
 
 
 def task_admission_problem(
