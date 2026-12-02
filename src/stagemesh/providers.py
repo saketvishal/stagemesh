@@ -1879,7 +1879,20 @@ def distinct_setup_command(
                 raise ToolRecoveryRefused("setup_executable_identity_unverified") from exc
             if same_executable:
                 raise ToolRecoveryRefused("setup_executable_is_provider")
-    return (str(executable[0]), *argv[1:])
+    setup = executable[0]
+    # A script has an independent execution body that the configured argv
+    # receipt does not describe. Keep these launches out of governed setup.
+    script_suffixes = {".bat", ".cmd", ".ps1", ".py", ".sh"}
+    if Path(argv[0]).suffix.lower() in script_suffixes or setup.suffix.lower() in script_suffixes:
+        raise ToolRecoveryRefused("setup_script_not_authorized")
+    try:
+        with setup.open("rb") as stream:
+            is_script = stream.read(2) == b"#!"
+    except OSError as exc:
+        raise ToolRecoveryRefused("setup_executable_identity_unverified") from exc
+    if is_script:
+        raise ToolRecoveryRefused("setup_script_not_authorized")
+    return (str(setup), *argv[1:])
 
 
 def _setup_executables(token: str, *directories: Path) -> tuple[Path, ...]:
