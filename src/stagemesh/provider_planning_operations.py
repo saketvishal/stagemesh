@@ -1,0 +1,669 @@
+"""Exact durable planning results, joined to their pre-launch operation intent."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import json
+from pathlib import Path
+
+from .domain import ExecutionStatus
+from .persistence import Store
+from .provider_operations import (
+    DispatchIntent,
+    JsonObject,
+    OperationInputs,
+    OperationRefusal,
+    _digest,
+    _history,
+    _input,
+    _intent,
+    _raw_inputs,
+    _unique,
+    finish_attempt,
+)
+from .spec_planning import freeze_planning_challenge, freeze_planning_spec
+
+RESULT_EVENT = "provider.planning_result"
+AUTH_EVENT = "provider.planning_authorized"
+_FIELDS = {
+    "version",
+    "task_id",
+    "intent_digest",
+    "operation_digest",
+    "execution_id",
+    "artifact_kind",
+    "artifact_digest",
+    "payload",
+    "result_digest",
+}
+
+
+@dataclass(frozen=True)
+class PlanningResult:
+    payload: JsonObject
+    artifact_digest: str
+    command: JsonObject
+    execution_id: str
+    inputs: OperationInputs
+
+
+def current_planning_inputs(
+    store: Store, project: Path, task: str, purpose: str
+) -> OperationInputs | None:
+    """Re-read protected authority and exact artifacts before reservation or replay."""
+    from .config import load_config
+    from .contracts import bind_contract, bound_contract_from_record
+    from .exact_delivery import required
+    from .workload_preflight import (
+        frozen_workload_selection_problem,
+        preflight_workload,
+        workload_identity,
+    )
+
+    if purpose not in {"planner", "planner_revision", "challenger"}:
+        raise OperationRefusal("planning_operation_role_invalid")
+    config = load_config(project)
+    history = _history(store)
+    if (
+        config.governance_profile != "governed-sdd"
+        and not required(store, task, project)
+        and not any(row["task_id"] == task for row in history)
+    ):
+        return None
+    report = preflight_workload(project, store)
+    if problem := frozen_workload_selection_problem(project, store, task, report=report):
+        raise OperationRefusal(problem)
+    workload = workload_identity(report, task) if report.get("configured") else None
+    if report.get("configured") and workload is None:
+        raise OperationRefusal("operation_workload_missing")
+    record, baseline = store.task_contract(task), store.task_baseline(task)
+    if record is None or baseline is None:
+        raise OperationRefusal("operation_contract_missing")
+    bound = bound_contract_from_record(dict(record))
+    if (
+        bound.baseline_sha != baseline
+        or bind_contract(project, task, baseline_sha=baseline).digest != bound.digest
+    ):
+        raise OperationRefusal("operation_contract_changed")
+    if not config.github.owner or not config.github.repo:
+        raise OperationRefusal("operation_repository_missing")
+    plan, challenge = _planning_artifacts(project, task, purpose, str(baseline), str(bound.digest))
+    result = OperationInputs(
+        task,
+        f"{config.github.owner}/{config.github.repo}".casefold(),
+        str(baseline),
+        str(bound.digest),
+        None if workload is None else _digest({"task_id": task, **workload}),
+        "CHALLENGER" if purpose == "challenger" else "PLANNER",
+        str(baseline),
+        plan,
+        challenge,
+        None,
+    )
+    result.validate()
+    return result
+
+
+def _planning_artifacts(
+    project: Path, task: str, purpose: str, baseline: str, contract: str
+) -> tuple[str | None, str | None]:
+    from .spec_planning import load_planning_artifacts, load_planning_challenge
+
+    if purpose == "planner":
+        return None, None
+    payload, approval = load_planning_artifacts(project, task)
+    plan = freeze_planning_spec(payload)
+    if (plan.spec.baseline_sha, plan.spec.contract_hash) != (baseline, contract):
+        raise OperationRefusal("planning_operation_artifact_changed")
+    if purpose == "challenger":
+        return plan.digest, None
+    challenge = freeze_planning_challenge(load_planning_challenge(project, task))
+    if approval is not None or challenge.challenge.planning_spec_hash != plan.digest:
+        raise OperationRefusal("planning_operation_revision_unproven")
+    return plan.digest, challenge.digest
+
+
+def _artifact(inputs: OperationInputs, command: JsonObject, payload: JsonObject) -> tuple[str, str]:
+    if inputs.candidate_sha != inputs.baseline_sha:
+        raise OperationRefusal("planning_result_authority_changed")
+    if inputs.role == "PLANNER":
+        plan = freeze_planning_spec(payload)
+        if (plan.spec.contract_hash, plan.spec.baseline_sha) != (
+            inputs.contract_digest,
+            inputs.baseline_sha,
+        ):
+            raise OperationRefusal("planning_result_authority_changed")
+        return "plan", plan.digest
+    if inputs.role == "CHALLENGER":
+        frozen = freeze_planning_challenge(payload)
+        challenge = frozen.challenge
+        if (
+            challenge.planning_spec_hash != inputs.plan_digest
+            or challenge.challenger_provider != command["provider"]
+        ):
+            raise OperationRefusal("planning_result_authority_changed")
+        return "challenge", frozen.digest
+    raise OperationRefusal("planning_result_role_invalid")
+
+
+def publish_planning_success(store: Store, receipt: DispatchIntent, payload: JsonObject) -> None:
+    """After confirmed cleanup, publish accepted output and terminal receipt atomically."""
+    history = _history(store)
+    intent = _intent(history, receipt)
+    inputs = _input(intent["inputs"])
+    command = intent["command"]
+    if not isinstance(command, dict):
+        raise OperationRefusal("planning_result_command_invalid")
+    kind, digest = _artifact(inputs, command, payload)
+    value: JsonObject = dict(
+        version=1,
+        task_id=inputs.task_id,
+        intent_digest=receipt.intent_digest,
+        operation_digest=receipt.operation_digest,
+        execution_id=receipt.execution_id,
+        artifact_kind=kind,
+        artifact_digest=digest,
+        payload=payload,
+    )
+    value["result_digest"] = _digest(value)
+    finish_attempt(
+        store,
+        receipt,
+        ExecutionStatus.SUCCEEDED,
+        candidate_sha=inputs.candidate_sha,
+        result=f"planning_result:{value['result_digest']}",
+        publish=lambda: store.add_audit_event(RESULT_EVENT, value),
+    )
+
+
+def _result_rows(store: Store, task: str) -> list[JsonObject]:
+    values: list[JsonObject] = []
+    seen: set[str] = set()
+    for row in store.task_audit_events(RESULT_EVENT, task):
+        try:
+            value = json.loads(row["payload"], object_pairs_hook=_unique)
+            if (
+                not isinstance(value, dict)
+                or set(value) != _FIELDS
+                or type(value["version"]) is not int
+                or value["version"] != 1
+            ):
+                raise ValueError("fields")
+            if value["result_digest"] != _digest(
+                {key: item for key, item in value.items() if key != "result_digest"}
+            ):
+                raise ValueError("digest")
+            intent_digest = value["intent_digest"]
+            if not isinstance(intent_digest, str) or intent_digest in seen:
+                raise ValueError("duplicate result")
+            seen.add(intent_digest)
+            values.append(value)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise OperationRefusal("planning_result_invalid") from exc
+    return values
+
+
+def _verified_result(value: JsonObject, intent: JsonObject, terminal: JsonObject) -> PlanningResult:
+    inputs = _input(intent["inputs"])
+    command, payload = intent["command"], value["payload"]
+    if not isinstance(command, dict) or not isinstance(payload, dict):
+        raise OperationRefusal("planning_result_invalid")
+    if (
+        value["task_id"],
+        value["intent_digest"],
+        value["operation_digest"],
+        value["execution_id"],
+    ) != (inputs.task_id, intent["digest"], intent["operation_digest"], intent["execution_id"]):
+        raise OperationRefusal("planning_result_identity_changed")
+    kind, digest = _artifact(inputs, command, payload)
+    if (value["artifact_kind"], value["artifact_digest"]) != (kind, digest):
+        raise OperationRefusal("planning_result_artifact_changed")
+    if (
+        terminal["status"] != ExecutionStatus.SUCCEEDED
+        or terminal["candidate_sha"] != inputs.candidate_sha
+        or terminal["result"] != f"planning_result:{value['result_digest']}"
+    ):
+        raise OperationRefusal("planning_result_terminal_unproven")
+    return PlanningResult(dict(payload), digest, dict(command), str(intent["execution_id"]), inputs)
+
+
+def completed_planning_result(store: Store, inputs: OperationInputs) -> PlanningResult | None:
+    """Return one exact successful result; unknown or incomplete success remains held."""
+    inputs.validate()
+    history = _history(store)
+    values = _result_rows(store, inputs.task_id)
+    intents = [
+        row
+        for row in history
+        if row["event"] == "intent" and _input(row["inputs"]).scope == inputs.scope
+    ]
+    if not intents:
+        if values:
+            # Results of another role are fine only if joined by validation below.
+            _validate_all_results(values, history)
+        return None
+    _validate_all_results(values, history)
+    latest = intents[-1]
+    if _raw_inputs(_input(latest["inputs"])) != _raw_inputs(inputs):
+        return None  # changed inputs still need explicit authorization before reserve
+    terminals = [
+        row
+        for row in history
+        if row["event"] == "terminal" and row["intent_digest"] == latest["digest"]
+    ]
+    if not terminals or terminals[0]["status"] == ExecutionStatus.UNKNOWN:
+        raise OperationRefusal("operation_unknown")
+    if terminals[0]["status"] != ExecutionStatus.SUCCEEDED:
+        return None
+    matches = [value for value in values if value["intent_digest"] == latest["digest"]]
+    if len(matches) != 1:
+        raise OperationRefusal("planning_result_missing")
+    return _verified_result(matches[0], latest, terminals[0])
+
+
+def _validate_all_results(values: list[JsonObject], history: list[JsonObject]) -> None:
+    for value in values:
+        intents = [
+            row
+            for row in history
+            if row["event"] == "intent" and row["digest"] == value["intent_digest"]
+        ]
+        terminals = [
+            row
+            for row in history
+            if row["event"] == "terminal" and row["intent_digest"] == value["intent_digest"]
+        ]
+        if len(intents) != 1 or len(terminals) != 1:
+            raise OperationRefusal("planning_result_terminal_unproven")
+        _verified_result(value, intents[0], terminals[0])
+
+
+def planning_result_for_execution(store: Store, task: str, execution: str) -> PlanningResult | None:
+    """Legacy receipts remain usable only when no operation owns their execution."""
+    history = _history(store)
+    values = _result_rows(store, task)
+    _validate_all_results(values, history)
+    intents = [
+        row for row in history if row["event"] == "intent" and row["execution_id"] == execution
+    ]
+    if not intents:
+        row = store.conn.execute(
+            "SELECT result FROM executions WHERE id=?", (execution,)
+        ).fetchone()
+        if row is not None and str(row["result"]).startswith("planning_result:"):
+            raise OperationRefusal("planning_result_intent_missing")
+        return None
+    if len(intents) != 1 or intents[0]["task_id"] != task:
+        raise OperationRefusal("planning_result_identity_changed")
+    return _prior_result(store, intents[0], history)
+
+
+def planning_receipt_matches_result(
+    store: Store, task: str, role: str, receipt: JsonObject
+) -> bool:
+    """All consumers join operation-owned receipts; genuine legacy evidence stays separate."""
+    execution = receipt.get("execution_id")
+    if not isinstance(execution, str):
+        return False
+    try:
+        retained = planning_result_for_execution(store, task, execution)
+    except OperationRefusal:
+        return False
+    if retained is None:
+        return True
+    return bool(
+        retained.artifact_digest == receipt.get("artifact_digest")
+        and retained.inputs.role == role
+        and retained.inputs.baseline_sha == receipt.get("baseline_sha")
+        and retained.inputs.contract_digest == receipt.get("contract_digest")
+        and (
+            role != "CHALLENGER" or retained.inputs.plan_digest == receipt.get("planning_spec_hash")
+        )
+        and all(
+            retained.command[key] == receipt.get(key)
+            for key in ("provider", "command_digest", "alias_digests")
+        )
+    )
+
+
+def _same_authority(left: OperationInputs, right: OperationInputs) -> bool:
+    """Role and artifact transitions never change the underlying authority."""
+    return bool(
+        replace(
+            left,
+            role=right.role,
+            plan_digest=None,
+            challenge_digest=None,
+            authorization_digest=None,
+        )
+        == replace(right, plan_digest=None, challenge_digest=None, authorization_digest=None)
+    )
+
+
+def planning_authorizations(store: Store) -> list[JsonObject]:
+    fields = {
+        "version",
+        "reason",
+        "task_id",
+        "role",
+        "predecessor_operation",
+        "old_inputs_digest",
+        "new_inputs_digest",
+        "proof",
+        "receipt_digest",
+    }
+    values: list[JsonObject] = []
+    seen: set[str] = set()
+    for row in store.conn.execute(
+        "SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid", (AUTH_EVENT,)
+    ):
+        value = json.loads(row["payload"], object_pairs_hook=_unique)
+        if (
+            not isinstance(value, dict)
+            or set(value) != fields
+            or type(value["version"]) is not int
+            or value["version"] != 1
+        ):
+            raise OperationRefusal("planning_authorization_invalid")
+        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE"} or value[
+            "role"
+        ] not in {
+            "PLANNER",
+            "CHALLENGER",
+        }:
+            raise OperationRefusal("planning_authorization_invalid")
+        if value["receipt_digest"] != _digest(
+            {key: item for key, item in value.items() if key != "receipt_digest"}
+        ):
+            raise OperationRefusal("planning_authorization_invalid")
+        identity = _digest([value["task_id"], value["role"], value["new_inputs_digest"]])
+        if identity in seen:
+            raise OperationRefusal("planning_authorization_duplicate")
+        seen.add(identity)
+        values.append(value)
+    return values
+
+
+def _prior_result(store: Store, intent: JsonObject, history: list[JsonObject]) -> PlanningResult:
+    values = [
+        value
+        for value in _result_rows(store, str(intent["task_id"]))
+        if value["intent_digest"] == intent["digest"]
+    ]
+    terminals = [
+        row
+        for row in history
+        if row["event"] == "terminal" and row["intent_digest"] == intent["digest"]
+    ]
+    if len(values) != 1 or len(terminals) != 1:
+        raise OperationRefusal("planning_transition_predecessor_unproven")
+    return _verified_result(values[0], intent, terminals[0])
+
+
+def _baseline_proof(
+    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+) -> JsonObject:
+    old = _input(previous["inputs"])
+    prior = _prior_result(store, previous, history)
+    stable_old = replace(
+        old,
+        baseline_sha=current.baseline_sha,
+        candidate_sha=current.candidate_sha,
+        plan_digest=current.plan_digest,
+        challenge_digest=current.challenge_digest,
+        authorization_digest=None,
+    )
+    if (
+        stable_old != replace(current, authorization_digest=None)
+        or old.baseline_sha == current.baseline_sha
+        or old.workload_digest is not None
+        or current.workload_digest is not None
+        or current.candidate_sha != current.baseline_sha
+        or current.challenge_digest is not None
+        or current.approval_digest is not None
+    ):
+        raise OperationRefusal("planning_transition_authority_changed")
+    if current.role == "PLANNER" and current.plan_digest is not None:
+        raise OperationRefusal("planning_transition_authority_changed")
+    artifact = prior.artifact_digest if old.role == "PLANNER" else old.plan_digest
+    expected = dict(
+        task_id=current.task_id,
+        artifact_digest=artifact,
+        old_baseline=old.baseline_sha,
+        new_baseline=current.baseline_sha,
+        old_contract_digest=old.contract_digest,
+        new_contract_digest=current.contract_digest,
+    )
+    matches = [
+        row
+        for row in store.task_audit_events("planning.stale_spec_archived", current.task_id)
+        if json.loads(row["payload"], object_pairs_hook=_unique) == expected
+    ]
+    if not matches:
+        raise OperationRefusal("planning_transition_archive_missing")
+    proof: JsonObject = dict(archive_id=matches[0]["id"], archive_digest=_digest(expected))
+    if current.role == "CHALLENGER":
+        planners = [
+            row
+            for row in history
+            if row["event"] == "intent"
+            and _input(row["inputs"]).scope == (current.task_id, "PLANNER")
+        ]
+        if not planners:
+            raise OperationRefusal("planning_transition_plan_missing")
+        planner = _input(planners[-1]["inputs"])
+        result = _prior_result(store, planners[-1], history)
+        if not _same_authority(planner, current) or result.artifact_digest != current.plan_digest:
+            raise OperationRefusal("planning_transition_plan_changed")
+        proof["planner_intent"] = planners[-1]["digest"]
+    return proof
+
+
+def _transition_payload(
+    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+) -> JsonObject:
+    old = _input(previous["inputs"])
+    if old.baseline_sha != current.baseline_sha:
+        reason, proof = "BASELINE_REPLAN", _baseline_proof(store, current, previous, history)
+    else:
+        reason, proof = _revision_proof(store, current, previous, history)
+    value: JsonObject = dict(
+        version=1,
+        reason=reason,
+        task_id=current.task_id,
+        role=current.role,
+        predecessor_operation=previous["operation_digest"],
+        old_inputs_digest=_digest(previous["inputs"]),
+        new_inputs_digest=_digest(_raw_inputs(current)),
+        proof=proof,
+    )
+    value["receipt_digest"] = _digest(value)
+    return value
+
+
+def _latest_role(history: list[JsonObject], task: str, role: str) -> JsonObject:
+    matches = [
+        row
+        for row in history
+        if row["event"] == "intent" and _input(row["inputs"]).scope == (task, role)
+    ]
+    if not matches:
+        raise OperationRefusal("planning_transition_predecessor_unproven")
+    return matches[-1]
+
+
+def _revision_proof(
+    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+) -> tuple[str, JsonObject]:
+    old = _input(previous["inputs"])
+    if (
+        replace(
+            old,
+            plan_digest=current.plan_digest,
+            challenge_digest=current.challenge_digest,
+            authorization_digest=None,
+        )
+        != replace(current, authorization_digest=None)
+        or current.approval_digest is not None
+    ):
+        raise OperationRefusal("planning_transition_authority_changed")
+    prior = _prior_result(store, previous, history)
+    if current.role == "PLANNER":
+        return "PLAN_REVISION", _planner_revision_proof(store, current, previous, prior, history)
+    return "RECHALLENGE", _rechallenge_proof(store, current, previous, prior, history)
+
+
+def _planner_revision_proof(
+    store: Store,
+    current: OperationInputs,
+    previous: JsonObject,
+    prior: PlanningResult,
+    history: list[JsonObject],
+) -> JsonObject:
+    from .spec_planning import MAX_AUTOMATIC_PLANNING_REVISIONS
+
+    challenger = _latest_role(history, current.task_id, "CHALLENGER")
+    result = _prior_result(store, challenger, history)
+    challenge = freeze_planning_challenge(result.payload).challenge
+    if (
+        not _same_authority(_input(challenger["inputs"]), current)
+        or prior.artifact_digest != current.plan_digest
+        or result.artifact_digest != current.challenge_digest
+        or challenge.planning_spec_hash != current.plan_digest
+        or challenge.verdict != "revise"
+        or challenge.required_decisions
+        or challenge.decision_requests
+        or challenge.planner_provider != prior.command["provider"]
+    ):
+        raise OperationRefusal("planning_revision_not_authorized")
+    if set(result.command["alias_digests"]) & set(prior.command["alias_digests"]):
+        raise OperationRefusal("planning_roles_not_independent")
+    authorities = {
+        row["receipt_digest"]
+        for row in planning_authorizations(store)
+        if row["reason"] == "PLAN_REVISION"
+    }
+    rounds = {
+        _input(row["inputs"]).authorization_digest
+        for row in history
+        if row["event"] == "intent"
+        and _input(row["inputs"]).scope == current.scope
+        and _input(row["inputs"]).baseline_sha == current.baseline_sha
+        and _input(row["inputs"]).contract_digest == current.contract_digest
+        and _input(row["inputs"]).workload_digest == current.workload_digest
+        and _input(row["inputs"]).authorization_digest in authorities
+    }
+    if len(rounds) >= MAX_AUTOMATIC_PLANNING_REVISIONS:
+        raise OperationRefusal("planning_revision_exhausted")
+    return dict(
+        planner_intent=previous["digest"],
+        challenger_intent=challenger["digest"],
+        revision_round=len(rounds) + 1,
+    )
+
+
+def _rechallenge_proof(
+    store: Store,
+    current: OperationInputs,
+    previous: JsonObject,
+    prior: PlanningResult,
+    history: list[JsonObject],
+) -> JsonObject:
+    old = _input(previous["inputs"])
+    planner = _latest_role(history, current.task_id, "PLANNER")
+    planned = _input(planner["inputs"])
+    result = _prior_result(store, planner, history)
+    if not _same_authority(planned, current):
+        raise OperationRefusal("planning_transition_authority_changed")
+    if (
+        planned.baseline_sha,
+        planned.contract_digest,
+        planned.workload_digest,
+        planned.plan_digest,
+        planned.challenge_digest,
+        result.artifact_digest,
+    ) != (
+        current.baseline_sha,
+        current.contract_digest,
+        current.workload_digest,
+        old.plan_digest,
+        prior.artifact_digest,
+        current.plan_digest,
+    ):
+        raise OperationRefusal("planning_transition_authority_changed")
+    if current.challenge_digest is not None or not any(
+        row["reason"] == "PLAN_REVISION" and row["receipt_digest"] == planned.authorization_digest
+        for row in planning_authorizations(store)
+    ):
+        raise OperationRefusal("planning_revision_not_authorized")
+    matches = []
+    for row in store.task_audit_events("planning.spec_revision_completed", current.task_id):
+        data = json.loads(row["payload"], object_pairs_hook=_unique)
+        if isinstance(data, dict) and (
+            data.get("from_spec_hash"),
+            data.get("challenge_hash"),
+            data.get("to_spec_hash"),
+        ) == (old.plan_digest, prior.artifact_digest, current.plan_digest):
+            matches.append((row["id"], data))
+    if not matches:
+        raise OperationRefusal("planning_revision_publication_unproven")
+    return dict(
+        planner_intent=planner["digest"],
+        revision_event=matches[0][0],
+        revision_digest=_digest(matches[0][1]),
+    )
+
+
+def authorize_planning_transition(
+    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+) -> OperationInputs:
+    """Called inside the reservation transaction; a changed hash is never permission."""
+    if any(
+        row["event"] == "intent" and _raw_inputs(_input(row["inputs"])) == _raw_inputs(current)
+        for row in history
+    ):
+        raise OperationRefusal("planning_transition_repeated_authority")
+    payload = _transition_payload(store, current, previous, history)
+    existing = [
+        row
+        for row in planning_authorizations(store)
+        if row["new_inputs_digest"] == payload["new_inputs_digest"]
+    ]
+    if existing and existing != [payload]:
+        raise OperationRefusal("planning_authorization_conflict")
+    if not existing:
+        store.add_audit_event(AUTH_EVENT, payload)
+    return replace(current, authorization_digest=str(payload["receipt_digest"]))
+
+
+def validate_planning_transition(
+    store: Store, value: JsonObject, records: list[JsonObject]
+) -> None:
+    current = _input(value["inputs"])
+    matches = [
+        row
+        for row in planning_authorizations(store)
+        if row["receipt_digest"] == current.authorization_digest
+    ]
+    if len(matches) != 1:
+        raise OperationRefusal("planning_authorization_missing")
+    # All retries validate against the same predecessor, before the first authorized intent.
+    first = next(
+        (
+            index
+            for index, row in enumerate(records)
+            if row["event"] == "intent" and row["operation_digest"] == value["operation_digest"]
+        ),
+        len(records),
+    )
+    history = records[:first]
+    predecessors = [
+        row
+        for row in history
+        if row["event"] == "intent" and _input(row["inputs"]).scope == current.scope
+    ]
+    if (
+        not predecessors
+        or _transition_payload(store, current, predecessors[-1], history) != matches[0]
+    ):
+        raise OperationRefusal("planning_authorization_invalid")

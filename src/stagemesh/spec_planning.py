@@ -1559,6 +1559,8 @@ def _challenge_receipts_for_refresh(
     store: Store, task_id: str, artifact_digest: str
 ) -> tuple[dict[str, Any], ...]:
     """Return every matching challenger receipt backed by a successful review execution, newest first."""
+    from .provider_planning_operations import planning_receipt_matches_result
+
     receipts: list[dict[str, Any]] = []
     for row in reversed(list(store.task_audit_events(PLANNING_CHALLENGER_RECEIPT_EVENT, task_id))):
         try:
@@ -1580,6 +1582,7 @@ def _challenge_receipts_for_refresh(
             and execution["status"] == "SUCCEEDED"
             and execution["task_id"] == task_id
             and execution["actor"] == payload.get("provider")
+            and planning_receipt_matches_result(store, task_id, "CHALLENGER", payload)
         ):
             receipts.append(payload)
             receipts[-1]["_created_at"] = row["created_at"]
@@ -2112,6 +2115,8 @@ def _boundary_decision(
 
 def _trusted_planning_actor(store: Store, event_type: str, task_id: str, artifact_digest: str | None) -> str | None:
     """The provider of the newest planner/challenger receipt whose successful StageMesh execution row agrees."""
+    from .provider_planning_operations import planning_receipt_matches_result
+
     if artifact_digest is None:
         return None
     for row in reversed(list(store.task_audit_events(event_type, task_id))):
@@ -2130,6 +2135,8 @@ def _trusted_planning_actor(store: Store, event_type: str, task_id: str, artifac
             and execution["status"] == "SUCCEEDED"
             and execution["task_id"] == task_id
             and execution["actor"] == payload.get("provider")
+            and planning_receipt_matches_result(store, task_id,
+                "PLANNER" if event_type == _PLANNER_RECEIPT_EVENT else "CHALLENGER", payload)
         ):
             return str(execution["actor"])
     return None
