@@ -102,6 +102,9 @@ elif mode in {
         "findings": [{"kind": "missing-test", "summary": "Inspect README explicitly"}],
         "required_decisions": [],
     }
+    if mode == "challenger" and "Include decision_requests" in prompt:
+        payload["findings"] = []
+        payload["decision_requests"] = []
     correction = "StageMesh rejected the previous response" in prompt
     if mode == "invalid-kind-once" and not correction:
         payload["findings"] = [
@@ -165,6 +168,13 @@ elif mode == "revise-twice-until-updated":
 elif mode == "authentication-failed":
     print("login required", file=sys.stderr)
     raise SystemExit(1)
+elif mode == "typed-human":
+    print(json.dumps({
+        "verdict": "needs-human-decision",
+        "findings": [],
+        "required_decisions": [],
+        "decision_requests": [{"key": "role.schema", "requirement_id": "REQ-5"}],
+    }))
 elif mode == "human":
     print(json.dumps({
         "verdict": "needs-human-decision",
@@ -1277,6 +1287,22 @@ def _governed_config(script: Path, *, challenger_mode: str = "challenger") -> di
         "approver_id": "owner:test",
     }
     return settings
+
+
+def test_governed_challenger_publishes_typed_requests_with_protocol_three(tmp_path: Path):
+    project = _project(tmp_path, ["T-1"], config=_governed_config(_script(tmp_path), challenger_mode="typed-human"))
+    _, result = _run(project)
+    assert result["stop_reason"] == "REFUSED:planning_gate"
+    challenge = load_planning_challenge(project, "T-1")
+    assert challenge["version"] == 2
+    assert challenge["decision_requests"] == [{"key": "role.schema", "requirement_id": "REQ-5"}]
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        receipt = planning_execution_receipts(store, "T-1")["challenger"]
+        assert receipt["review_protocol_version"] == 3
+        assert receipt["execution_verified"] is True
+    finally:
+        store.close()
 
 
 def test_governed_planning_recovers_advanced_baseline_and_ineligible_preference(tmp_path: Path):
