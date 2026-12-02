@@ -257,6 +257,10 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
             f"workloads/manifests/{change_id}.json",
             json.dumps(manifest, sort_keys=True) + "\n",
         )
+    # Admission reads the executable bit from the frozen Git tree. Windows
+    # chmod cannot set that bit, so declare it explicitly in the fixture index.
+    git.run("add", "--", "tools/project-python")
+    git.run("update-index", "--chmod=+x", "--", "tools/project-python")
     base = git.commit_all("fixture base")
 
     store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
