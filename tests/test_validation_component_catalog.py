@@ -106,6 +106,23 @@ def test_exclusive_operator_family_mixed_with_another_family_fails_broad() -> No
     assert "cannot be combined" in " ".join(hosted.reasons)
 
 
+def test_provider_readiness_fast_path_keeps_shared_dispatch_changes_on_full_ci():
+    source = "src/stagemesh/provider_readiness_time.py"
+    test = "tests/test_provider_acceptance.py"
+    focused = derive_ci_validation_plan((source, test))
+    assert focused.mode == COMPONENT
+    assert focused.required_os == ("windows", "linux")
+    assert set(focused.direct_test_targets + focused.dependent_test_targets) == {
+        "tests/test_provider_acceptance.py", "tests/test_provider_pool.py",
+        "tests/test_quota_live_retry.py", "tests/test_readiness.py",
+        "tests/test_run_window.py", "tests/test_operator_providers_api.py",
+    }
+    assert derive_ci_validation_plan((source, "src/stagemesh/providers.py")).mode == FULL
+    assert derive_ci_validation_plan(("src/stagemesh/provider_acceptance.py", test)).mode == FULL
+    assert derive_ci_validation_plan((source, "src/stagemesh/provider_acceptance.py")).mode == FULL
+    assert derive_ci_validation_plan((source, "src/stagemesh/task_sources.py")).mode == FULL
+
+
 def test_cross_cutting_audited_root_records_impact_but_never_becomes_fast() -> None:
     path = "src/stagemesh/review.py"
     local = derive_validation_plan(ChangeContract("Review", allowed_files=(path,)), (path,))

@@ -5,6 +5,7 @@ import filecmp
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -1880,6 +1881,8 @@ def distinct_setup_command(
             if same_executable:
                 raise ToolRecoveryRefused("setup_executable_is_provider")
     setup = executable[0]
+    if _setup_interpreter(argv[0]) or _setup_interpreter(str(setup)):
+        raise ToolRecoveryRefused("setup_interpreter_not_authorized")
     # A script has an independent execution body that the configured argv
     # receipt does not describe. Keep these launches out of governed setup.
     script_suffixes = {".bat", ".cmd", ".ps1", ".py", ".sh"}
@@ -1893,6 +1896,16 @@ def distinct_setup_command(
     if is_script:
         raise ToolRecoveryRefused("setup_script_not_authorized")
     return (str(setup), *argv[1:])
+
+
+def _setup_interpreter(token: str) -> bool:
+    """An argv receipt does not verify an interpreter body or imported module."""
+    name = Path(token).name.casefold().removesuffix(".exe")
+    return name in {
+        "py", "node", "nodejs", "deno", "bun", "ruby", "perl", "php", "lua", "luajit",
+        "sh", "bash", "dash", "ash", "zsh", "ksh", "fish", "csh", "tcsh",
+        "cmd", "powershell", "pwsh", "wscript", "cscript", "env", "busybox",
+    } or re.fullmatch(r"(?:pythonw?|pypy)(?:\d+(?:\.\d+)*t?)?", name) is not None
 
 
 def _setup_executables(token: str, *directories: Path) -> tuple[Path, ...]:

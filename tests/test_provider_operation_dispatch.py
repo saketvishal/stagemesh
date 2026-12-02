@@ -155,6 +155,71 @@ def test_governed_setup_refuses_script_entry_points(tmp_path, monkeypatch, name,
         providers.distinct_setup_command(tmp_path, tmp_path, (name,), ())
 
 
+@pytest.mark.parametrize("mode", ["inline", "script", "module"])
+def test_governed_setup_refuses_python_wrapping_a_distinct_provider(tmp_path, monkeypatch, mode):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setattr("stagemesh.config.load_config", lambda project: None)
+    monkeypatch.setattr(providers, "adapters_from_config", lambda config: ())
+    provider = str(Path(shutil.which("git")).resolve())
+    marker = tmp_path / "provider-started"
+    body = (
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('started'); "
+        f"import subprocess; subprocess.run({[provider, '--version']!r}, check=True)"
+    )
+    script = tmp_path / "setup_body.py"
+    script.write_text(body, encoding="utf-8")
+    arguments = {"inline": ("-c", body), "script": (str(script),), "module": ("-m", "setup_body")}
+
+    with pytest.raises(providers.ToolRecoveryRefused, match="setup_interpreter_not_authorized"):
+        providers.distinct_setup_command(
+            tmp_path, tmp_path, (sys.executable, *arguments[mode]), ((provider, "--version"),),
+        )
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("name", [
+    "python3.13", "python3.13t", "PythonW.EXE", "pypy3", "py.exe", "node", "nodejs", "deno", "bun",
+    "sh", "bash", "dash", "zsh", "cmd.EXE", "powershell.exe", "pwsh", "env", "busybox",
+])
+def test_governed_setup_refuses_named_interpreters_and_launchers(tmp_path, monkeypatch, name):
+    interpreter = tmp_path / name
+    interpreter.write_bytes(b"MZsynthetic-native-image")
+    monkeypatch.setattr("stagemesh.config.load_config", lambda project: None)
+    monkeypatch.setattr(providers, "adapters_from_config", lambda config: ())
+    monkeypatch.setattr(providers, "_setup_executables", lambda token, *dirs: (interpreter,))
+
+    with pytest.raises(providers.ToolRecoveryRefused, match="setup_interpreter_not_authorized"):
+        providers.distinct_setup_command(tmp_path, tmp_path, (name, "unverified-body"), ())
+
+
+def test_governed_setup_preserves_direct_native_command(tmp_path, monkeypatch):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setattr("stagemesh.config.load_config", lambda project: None)
+    monkeypatch.setattr(providers, "adapters_from_config", lambda config: ())
+    executable = str(Path(shutil.which("git")).resolve())
+    assert providers.distinct_setup_command(
+        tmp_path, tmp_path, (executable, "--version"), ((sys.executable, "provider.py"),),
+    ) == (executable, "--version")
+
+
+@pytest.mark.parametrize("supplied,resolved", [("setup-tool", "python3"), ("python3", "setup-tool")])
+def test_governed_setup_checks_both_supplied_and_resolved_interpreter_names(tmp_path, monkeypatch, supplied, resolved):
+    executable = tmp_path / resolved
+    executable.write_bytes(b"MZsynthetic-native-image")
+    monkeypatch.setattr("stagemesh.config.load_config", lambda project: None)
+    monkeypatch.setattr(providers, "adapters_from_config", lambda config: ())
+    monkeypatch.setattr(providers, "_setup_executables", lambda token, *dirs: (executable,))
+
+    with pytest.raises(providers.ToolRecoveryRefused, match="setup_interpreter_not_authorized"):
+        providers.distinct_setup_command(tmp_path, tmp_path, (supplied, "-c", "unverified-body"), ())
+
+
 def test_successful_implementation_records_exact_candidate_in_terminal_receipt(tmp_path, monkeypatch):
     rig = Rig(tmp_path, {'first':'ok'})
     bind_inputs(monkeypatch, rig)
