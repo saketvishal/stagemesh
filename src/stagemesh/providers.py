@@ -658,6 +658,10 @@ class RuntimeCommandAdapter:
                             refused_setup = _authorization_refusal(self, project, "code", command=argv)
                             if refused_setup:
                                 raise ToolRecoveryRefused(f"provider_not_authorized: {refused_setup}")
+                            try:
+                                protected_setup = provider_operations.current_implementation_inputs(store, project, task_id) is not None
+                            except provider_operations.OperationRefusal as exc:
+                                raise ToolRecoveryRefused(exc.code) from exc
                             setup_execution_id = store.start_execution(
                                 task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION,
                                 actor=f"{self.name}:tool-recovery-setup", **owner_execution_fields(),
@@ -687,10 +691,16 @@ class RuntimeCommandAdapter:
                                     setup_proc, "", provider_timeout_seconds(self.timeout_seconds)
                                 )
                                 lease.after_agent()
-                            except BaseException:
-                                store.retain_execution_for_cleanup(
-                                    setup_execution_id, "tool recovery setup cleanup unconfirmed",
-                                )
+                            except BaseException as exc:
+                                if protected_setup or not isinstance(exc, Exception):
+                                    store.retain_execution_for_cleanup(
+                                        setup_execution_id, "tool recovery setup cleanup unconfirmed",
+                                    )
+                                else:
+                                    provider_operations.finish_execution(
+                                        store, setup_execution_id, ExecutionStatus.FAILED,
+                                        result=f"{type(exc).__name__}: {exc}"[:200],
+                                    )
                                 raise
                             setup_ok = not setup_timed_out and setup_proc.returncode == 0
                             provider_operations.finish_execution(store,

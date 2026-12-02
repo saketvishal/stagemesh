@@ -16,6 +16,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -779,8 +780,21 @@ class RegressionOrchestrator:
         timed_out = False
         error_msg = ""
         proc: subprocess.Popen[str] | None = None
+        argument_file: Path | None = None
 
         try:
+            if os.name == "nt" and len(subprocess.list2cmdline(cmd).encode("utf-16-le")) >= 60000:
+                # CreateProcess limits the command line to 32,767 UTF-16 code units.
+                # Keep the same lane and target order when its exact node IDs exceed that limit.
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as arguments:
+                    argument_file = Path(arguments.name)
+                    json.dump(cmd[3:], arguments)
+                cmd = [
+                    sys.executable, "-c",
+                    "import json, pathlib, sys, pytest; "
+                    "raise SystemExit(pytest.main(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))))",
+                    str(argument_file),
+                ]
             proc = subprocess.Popen(
                 cmd,
                 cwd=self.repo_root,
@@ -814,6 +828,8 @@ class RegressionOrchestrator:
         finally:
             if proc is not None:
                 self._unregister_process(proc)
+            if argument_file is not None:
+                argument_file.unlink(missing_ok=True)
 
         duration = time.monotonic() - t_start
         passed_count, failed_count, skipped_count, subtests_passed = parse_pytest_counts(stdout + stderr)

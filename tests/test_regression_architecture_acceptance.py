@@ -1194,3 +1194,24 @@ def test_ambient_pytest_selection_cannot_hide_a_node_from_collection_or_executio
         assert result.passed and result.passed_count == 1
     finally:
         orchestrator._pool_isolation.cleanup()
+
+
+def test_long_windows_lane_preserves_exact_selection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from stagemesh import regression_orchestrator
+
+    path = tmp_path / "test_sample.py"
+    path.write_text("def test_selected(): pass\ndef test_other(): assert False\n", encoding="utf-8")
+    orchestrator = RegressionOrchestrator(repo_root=tmp_path, jobs=1)
+    with monkeypatch.context() as isolated:
+        isolated.setattr(regression_orchestrator, "os", SimpleNamespace(name="nt", environ=os.environ))
+        isolated.setattr(subprocess, "list2cmdline", lambda _: "x" * 31000)
+        if os.name == "nt":
+            pytest.skip("Windows subprocess uses the real list2cmdline internally")
+        try:
+            lane = Lane("long", TestTier.NATIVE_PLATFORM, False, ("test_sample.py::test_selected",), 60.0)
+            result = orchestrator._execute_lane(lane, 0)
+            assert result.passed and result.passed_count == 1
+        finally:
+            orchestrator._pool_isolation.cleanup()
