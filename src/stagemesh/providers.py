@@ -1884,8 +1884,13 @@ def distinct_setup_command(
 
 def _setup_executables(token: str, *directories: Path) -> tuple[Path, ...]:
     if not os.path.dirname(token):
-        resolved = shutil.which(token)
-        return (Path(resolved).resolve(),) if resolved else ()
+        search = os.get_exec_path()
+        if os.name == "nt":
+            search = ["", *search]
+        return tuple(dict.fromkeys(
+            Path(resolved).resolve() for directory in directories
+            if (resolved := shutil.which(token, path=os.pathsep.join(str(directory / entry) for entry in search)))
+        ))
     path = Path(token)
     return tuple(dict.fromkeys(
         Path(resolved).resolve() for directory in directories
