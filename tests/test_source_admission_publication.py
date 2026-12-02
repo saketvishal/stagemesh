@@ -6,6 +6,45 @@ from stagemesh.scheduling import Scheduler
 from stagemesh.task_sources import DiscoveredTask, sync_source
 
 
+@pytest.mark.parametrize('prior_edge', [False, True])
+def test_first_pin_is_retained_once_without_requiring_dependency_edge(tmp_path, prior_edge):
+    import json
+    store = _store(tmp_path)
+    try:
+        if prior_edge:
+            store.upsert_task('spec', source='github', source_id='4')
+            sync_source(store, [DiscoveredTask('github', '5', 'work', dependencies=('4',))])
+        approved = DiscoveredTask('github', '5', 'work', satisfied_dependencies=(('4', 'a' * 40),))
+        sync_source(store, [approved])
+        sync_source(store, [approved])
+        sync_source(store, [DiscoveredTask('github', '5', 'work')])
+        rows = list(store.task_audit_events('task.dependency_satisfied', '5'))
+        assert len(rows) == 1
+        assert json.loads(rows[0]['payload']) == dict(task_id='5', dependency_task_id='4', kind='approved_merged_spec', commit='a' * 40)
+    finally:
+        store.close()
+
+
+def test_pin_retention_and_cache_publication_rollback_together(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    store.cache_source('github', '5', {'satisfied_dependencies': [dict(task_id='4', kind='approved_merged_spec', commit='a' * 40)]}, 'OPEN')
+    original = store.cache_source
+    def cut(*args, **kwargs):
+        original(*args, **kwargs)
+        raise OSError('after pin receipt')
+    monkeypatch.setattr(store, 'cache_source', cut)
+    try:
+        with pytest.raises(OSError, match='after pin receipt'):
+            sync_source(store, [DiscoveredTask('github', '5', 'work')])
+        assert not list(store.task_audit_events('task.dependency_satisfied', '5'))
+        assert store.source_state('github', '5')['satisfied_dependencies'][0]['commit'] == 'a' * 40
+        monkeypatch.undo()
+        sync_source(store, [DiscoveredTask('github', '5', 'work')])
+        assert len(list(store.task_audit_events('task.dependency_satisfied', '5'))) == 1
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('state', ['OPEN', 'CLOSED'])
 @pytest.mark.parametrize('abort', [False, True])
 def test_source_retirement_preserves_live_claim_and_execution(tmp_path, monkeypatch, state, abort):
