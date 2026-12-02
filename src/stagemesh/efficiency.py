@@ -580,6 +580,66 @@ def block_reason(task_id: str, verdict: BudgetVerdict) -> str:
 # --- reports -------------------------------------------------------------------------------------------------------------------
 
 
+def current_merge_verification(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
+    """Reject mixed ledger epochs, including changes made through this connection."""
+    from .workload_preflight import _source_read_epoch
+
+    unknown = {"state": "UNVERIFIABLE", "observation_count": 0, "repository": None, "pr": None}
+    try:
+        if store.conn.in_transaction:
+            return unknown
+        epoch = _source_read_epoch(store)
+        if epoch is None:
+            return unknown
+        result = _current_merge_verification(store, task_id, since, until)
+        if _source_read_epoch(store) != epoch:
+            return {**unknown, "observation_count": result["observation_count"]}
+        return result
+    except Exception:  # noqa: BLE001 - unreadable or changing authority remains unverifiable
+        return unknown
+
+
+def _current_merge_verification(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
+    """Current local authority, scoped to recorded merge observations; never a hosting refresh."""
+    from . import exact_delivery
+
+    result: dict[str, Any] = {"state": "UNVERIFIABLE", "observation_count": 0, "repository": None, "pr": None}
+    try:
+        rows = store.conn.execute(
+            "SELECT payload FROM audit_events WHERE event_type='delivery.pr_merged_observed' "
+            "AND created_at>=? AND (? IS NULL OR created_at<=?) ORDER BY created_at,rowid", (since, until, until),
+        )
+        observations = []
+        damaged = False
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"], object_pairs_hook=exact_delivery._unique_object)
+            except (TypeError, ValueError):
+                damaged = True
+                continue
+            if not isinstance(payload, dict) or not isinstance(payload.get("task_id"), str):
+                damaged = True
+            elif payload["task_id"] == task_id:
+                observations.append(payload)
+        result["observation_count"] = len(observations)
+        candidate = store.latest_candidate(task_id)
+        root = exact_delivery.project_root(store)
+        if damaged or root is None or not root.is_dir() or candidate is None:
+            return result
+        if not observations:
+            result["state"] = "NO_MERGE_OBSERVATION_IN_WINDOW"
+            return result
+        sha = str(candidate["sha"])
+        if len(observations) != 1 or observations[0].get("candidate_sha") != sha:
+            return result
+        if not exact_delivery.verified_merge(store, task_id, sha, record_refusal=False):
+            return result
+        result.update(state="CURRENTLY_VERIFIED_MERGED", repository=observations[0]["repository"], pr=observations[0]["pr"])
+    except Exception:  # noqa: BLE001 - unavailable local authority is not an accepted delivery or a report failure
+        return result
+    return result
+
+
 def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float | None = None) -> dict[str, Any]:
     calls = provider_calls(store, task_id, since, until)
     by_purpose: dict[str, int] = {}
@@ -614,6 +674,7 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
     ).fetchone()
     return {
         "task_id": task_id,
+        "current_merge_verification": current_merge_verification(store, task_id, since, until),
         "provider_attempts": len(calls),
         "attempts_by_purpose": by_purpose,
         "usage_by_role": _grouped_usage(calls, "purpose", "role"),
@@ -637,8 +698,10 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
 
 def efficiency_report(store: Store, task_ids: list[str] | None = None, since: float = 0.0, until: float | None = None) -> dict[str, Any]:
     ids = list(dict.fromkeys(task_ids)) if task_ids is not None else [str(r["id"]) for r in store.tasks()]
-    tasks = [task_efficiency(store, task_id, since, until) for task_id in ids]
-    tasks = [t for t in tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"]]
+    all_tasks = [task_efficiency(store, task_id, since, until) for task_id in ids]
+    tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"] or t["current_merge_verification"]["observation_count"]]
+    delivery = [task["current_merge_verification"] for task in all_tasks]
+    verified = [item for item in delivery if item["state"] == "CURRENTLY_VERIFIED_MERGED"]
     calls = [call for t in ids for call in provider_calls(store, t, since, until)]
     objectives = []
     for objective_id, objective_task_ids in _objective_tasks(store).items():
@@ -653,6 +716,14 @@ def efficiency_report(store: Store, task_ids: list[str] | None = None, since: fl
             })
     return {
         "tasks": tasks,
+        "current_merge_verification": {
+            "verified_task_count": len(verified),
+            "unique_pr_count": len({(item["repository"], item["pr"]) for item in verified}),
+            "unverifiable_task_count": sum(item["state"] == "UNVERIFIABLE" for item in delivery),
+            "no_observation_task_count": sum(item["state"] == "NO_MERGE_OBSERVATION_IN_WINDOW" for item in delivery),
+            "selected_task_count": len(ids), "window_basis": "merge_receipt_recorded_at",
+            "note": "current local authority verification, not historical acceptance or a live hosting recheck; unverified tasks are not counted as accepted",
+        },
         "by_objective": objectives,
         "by_provider": _grouped_usage(calls, "provider", "provider"),
         "by_role": _grouped_usage(calls, "purpose", "role"),
@@ -706,6 +777,11 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
         + f"; {usage['cost_calls_reporting']} call(s) reported, {usage['cost_calls_unknown']} unknown"
         + ("; mixed currencies not summed" if len(usage["costs"]) > 1 else ""),
     ]
+    if "current_merge_verification" in report:
+        delivery = report["current_merge_verification"]
+        lines.append(f"CURRENTLY_VERIFIED_MERGED: {delivery['verified_task_count']} task(s), {delivery['unique_pr_count']} unique PR(s); "
+                     f"{delivery['unverifiable_task_count']} unverifiable, {delivery['no_observation_task_count']} without observation in window; "
+                     "current local authority, merge receipt recorded-time window; not historical acceptance or live hosting status")
     if "invocation_elapsed" in totals:
         lines.append(_format_elapsed(totals["invocation_elapsed"]) + "; window: receipt recorded time")
     for grouping, label in (("by_provider", "provider"), ("by_role", "role"), ("by_model", "model"), ("by_outcome", "outcome")):

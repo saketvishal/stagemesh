@@ -84,11 +84,16 @@ def required(store: Store, task: str, project: Path | None = None) -> bool:
                 or (root is not None and (root / DEFAULT_SNAPSHOT).exists()))
 
 
-def current_policy(store: Store, task: str, candidate: str, base: str, project: Path | None = None) -> dict[str, object]:
+def current_policy(store: Store, task: str, candidate: str, base: str, project: Path | None = None, *, record_refusal: bool = True) -> dict[str, object]:
     from .config import load_config
     from .contracts import bound_contract_from_record
     from .fast_forward import landing_evidence_problem
-    from .workload_preflight import frozen_workload_selection_problem, preflight_workload, workload_identity, task_admission_problem
+    from .workload_preflight import (
+        frozen_workload_selection_problem,
+        preflight_workload,
+        task_admission_problem,
+        workload_identity,
+    )
 
     root = project_root(store, project)
     if root is None:
@@ -121,14 +126,14 @@ def current_policy(store: Store, task: str, candidate: str, base: str, project: 
         "check_app_id": config.merging.check_app_id, "merger": merger,
         "workload_selection_digest": digest({"task_id": task, **selection}),
         "contract_binding": bound.evidence_payload(),
-        "approval_receipt_id": _approval_receipt(store, root, task, candidate),
+        "approval_receipt_id": _approval_receipt(store, root, task, candidate, record_refusal=record_refusal),
     }
 
 
-def _approval_receipt(store: Store, root: Path, task: str, candidate: str) -> str | None:
+def _approval_receipt(store: Store, root: Path, task: str, candidate: str, *, record_refusal: bool = True) -> str | None:
     from .spec_planning import BOUNDARY_PROMOTION, check_accountable_approval
 
-    decision = check_accountable_approval(store, root, task, BOUNDARY_PROMOTION, candidate_sha=candidate)
+    decision = check_accountable_approval(store, root, task, BOUNDARY_PROMOTION, candidate_sha=candidate, record_refusal=record_refusal)
     if decision is not None and (not decision.allowed or not decision.receipt_id):
         raise ExactDeliveryError("delivery_approval_missing")
     return None if decision is None else decision.receipt_id
@@ -164,15 +169,15 @@ def prepare_publication(store: Store, task: str, candidate: str, base: str, proj
     return policy
 
 
-def verify_policy(store: Store, task: str, candidate: str, base: str, policy: object, project: Path | None = None) -> dict[str, object]:
-    expected = current_policy(store, task, candidate, base, project)
+def verify_policy(store: Store, task: str, candidate: str, base: str, policy: object, project: Path | None = None, *, record_refusal: bool = True) -> dict[str, object]:
+    expected = current_policy(store, task, candidate, base, project, record_refusal=record_refusal)
     if digest(policy) != digest(expected) or not _frozen(store, task, candidate, expected):
         raise ExactDeliveryError("delivery_policy_missing_or_changed")
     return expected
 
 
-def verify_publication(store: Store, task: str, candidate: str, published: dict[str, object], project: Path | None = None) -> dict[str, object]:
-    policy = verify_policy(store, task, candidate, str(published.get("base") or ""), published.get("delivery_policy"), project)
+def verify_publication(store: Store, task: str, candidate: str, published: dict[str, object], project: Path | None = None, *, record_refusal: bool = True) -> dict[str, object]:
+    policy = verify_policy(store, task, candidate, str(published.get("base") or ""), published.get("delivery_policy"), project, record_refusal=record_refusal)
     if (published.get("candidate_sha") != candidate or published.get("head_sha") != candidate
             or published.get("repository") != policy["repository"]):
         raise ExactDeliveryError("delivery_publication_identity_changed")
@@ -199,7 +204,7 @@ def record_divergence(store: Store, task: str, candidate: str, published: str, m
         record_audit(store, DIVERGED_EVENT, payload)
 
 
-def verified_merge(store: Store, task: str, candidate: str | None) -> bool:
+def verified_merge(store: Store, task: str, candidate: str | None, *, record_refusal: bool = True) -> bool:
     from .delivery_state import publication_record
 
     if candidate is None:
@@ -208,7 +213,7 @@ def verified_merge(store: Store, task: str, candidate: str | None) -> bool:
     if published is None:
         return False
     try:
-        policy = verify_publication(store, task, candidate, published)
+        policy = verify_publication(store, task, candidate, published, record_refusal=record_refusal)
     except (ValueError, TypeError, KeyError):
         return False
     if next(_events(store, DIVERGED_EVENT, task, candidate), None) is not None:

@@ -316,6 +316,204 @@ def test_field_provenance_and_partial_coverage_remain_truthful() -> None:
     assert totals["field_coverage"]["output"] == {"calls_reporting": 0, "calls_unknown": 3}
 
 
+def test_current_merge_metrics_do_not_infer_delivery_from_done_or_call_success(tmp_path):
+    from stagemesh.domain import Stage
+
+    store = Store(tmp_path / "legacy.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    store.advance_task("T1", Stage.DONE)
+    record_provider_call(store, task_id="T1", purpose="implementation", provider="worker",
+                         outcome="succeeded", duration_seconds=1)
+    try:
+        report = efficiency_report(store)
+        delivery = report["current_merge_verification"]
+        assert delivery["verified_task_count"] == delivery["unique_pr_count"] == 0
+        assert delivery["unverifiable_task_count"] == 1
+        assert report["tasks"][0]["current_merge_verification"]["state"] == "UNVERIFIABLE"
+    finally:
+        store.close()
+
+
+def test_current_merge_metrics_preserve_existing_transaction_without_verification(tmp_path, monkeypatch):
+    from stagemesh import exact_delivery
+
+    store = Store(tmp_path / "project" / ".stagemesh" / "state.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    candidate = "a" * 40
+    store.add_candidate("T1", candidate, "synthetic", durable_handoff=True)
+    store.add_audit_event("delivery.pr_merged_observed", {
+        "task_id": "T1", "candidate_sha": candidate, "repository": "o/r", "pr": 1,
+    })
+    monkeypatch.setattr(exact_delivery, "verified_merge", lambda *args, **kwargs: pytest.fail("verification entered existing transaction"))
+    try:
+        with store.conn.atomic():
+            before = list(store.conn.iterdump())
+            metric = efficiency_report(store, ["T1"])["current_merge_verification"]
+            assert metric["verified_task_count"] == 0 and metric["unverifiable_task_count"] == 1
+            assert store.conn.in_transaction
+            assert list(store.conn.iterdump()) == before
+        assert not store.conn.in_transaction
+    finally:
+        store.close()
+
+
+def test_merge_approval_read_only_option_preserves_operational_refusal_audit(tmp_path):
+    from stagemesh import exact_delivery
+
+    project = tmp_path / "project"
+    (project / ".stagemesh").mkdir(parents=True)
+    (project / ".stagemesh/config.json").write_text('{"approval_authority": invalid}', encoding="utf-8")
+    store = Store(project / ".stagemesh/state.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    try:
+        before = list(store.conn.iterdump())
+        with pytest.raises(exact_delivery.ExactDeliveryError, match="delivery_approval_missing"):
+            exact_delivery._approval_receipt(store, project, "T1", "a" * 40, record_refusal=False)
+        assert list(store.conn.iterdump()) == before
+        with pytest.raises(exact_delivery.ExactDeliveryError, match="delivery_approval_missing"):
+            exact_delivery._approval_receipt(store, project, "T1", "a" * 40)
+        assert list(store.conn.iterdump()) != before
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("receipt", ["malformed", "duplicate_keys", "duplicate_observations", "wrong_candidate"])
+def test_current_merge_metrics_refuse_damaged_or_ambiguous_observations(tmp_path, receipt):
+    project = tmp_path / "project"
+    store = Store(project / ".stagemesh/state.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    candidate = "a" * 40
+    store.add_candidate("T1", candidate, "synthetic", durable_handoff=True)
+    payload = {"task_id": "T1", "candidate_sha": candidate, "repository": "o/r", "pr": 1}
+    store.add_audit_event("delivery.pr_merged_observed", payload)
+    if receipt == "duplicate_observations":
+        store.add_audit_event("delivery.pr_merged_observed", payload)
+    else:
+        raw = "{" if receipt == "malformed" else ('{"task_id":"T1","task_id":"T1"}' if receipt == "duplicate_keys" else json.dumps({**payload, "candidate_sha": "b" * 40}))
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE event_type='delivery.pr_merged_observed'", (raw,))
+        store.conn.commit()
+    try:
+        before = list(store.conn.iterdump())
+        metric = efficiency_report(store, ["T1"])["current_merge_verification"]
+        assert metric["verified_task_count"] == 0 and metric["unverifiable_task_count"] == 1
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+
+def test_current_merge_metrics_verify_real_frozen_authority_read_only(tmp_path, monkeypatch):
+    from autonomy_support import add_passing_evidence, contract_binding_args
+    from test_exact_delivery import ExactTransport
+    from test_run_ready import _register_workload_task
+    from test_workload_preflight import _full_fixture
+
+    from stagemesh import exact_delivery
+    from stagemesh.delivery_state import record_publication
+    from stagemesh.domain import Stage
+    from stagemesh.git import GitWorkspace
+    from stagemesh.github import GitHubClient
+    from stagemesh.task_sources import GitHubOutboundSync
+    from stagemesh.workload_preflight import (
+        freeze_workload_selection,
+        preflight_workload,
+        workload_identity,
+    )
+
+    fixture = _full_fixture(tmp_path)
+    store, task = fixture.store, "task-0"
+    _register_workload_task(store, task, "1000")
+    freeze_workload_selection(fixture.project, store, task, workload_identity(preflight_workload(fixture.project, store), task))
+    target = fixture.project / "generated/ts.test.js"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text("// synthetic candidate\n", encoding="utf-8")
+    git = GitWorkspace(fixture.project)
+    git.run("add", "--", "generated/ts.test.js")
+    git.run("commit", "-m", "synthetic candidate")
+    candidate = git.run("rev-parse", "HEAD").stdout.strip()
+    git.run("checkout", "--detach", fixture.base)
+    contract = json.loads((fixture.project / ".stagemesh/contracts/task-0.json").read_text())
+    version, contract_hash, canonical = contract_binding_args(contract)
+    store.set_task_baseline(task, fixture.base)
+    store.add_candidate(task, candidate, "synthetic", durable_handoff=True)
+    store.bind_contract(task, candidate, fixture.base, version, contract_hash, canonical)
+    add_passing_evidence(store, task, candidate, baseline=fixture.base, contract=contract)
+    binding = {"contract_version": version, "contract_hash": contract_hash, "baseline_sha": fixture.base, "candidate_sha": candidate}
+    store.add_evidence(task, candidate, EvidenceKind.INTEGRATION, EvidenceStatus.PASSED, binding)
+    store.advance_task(task, Stage.DONE)
+    (fixture.project / ".stagemesh/config.json").write_text(json.dumps({
+        "github": {"owner": "o", "repo": "r"}, "merging": {"required_checks": ["check"], "check_app_id": 42},
+    }), encoding="utf-8")
+    policy = exact_delivery.prepare_publication(store, task, candidate, "main")
+    record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
+    transport = ExactTransport(candidate)
+    assert GitHubOutboundSync(store, GitHubClient("o", "r", transport)).reconcile_merged(task)
+    monkeypatch.setattr(transport, "request", lambda *args, **kwargs: pytest.fail("report made hosting request"))
+    row = store.conn.execute("SELECT id,payload,created_at FROM audit_events WHERE event_type='delivery.pr_merged_observed'").fetchone()
+    at = float(row["created_at"])
+    store.close()
+    store = Store(fixture.store.db_path)
+    try:
+        before = list(store.conn.iterdump())
+        report = efficiency_report(store, [task, task], since=at, until=at)
+        assert report["current_merge_verification"]["verified_task_count"] == 1
+        assert report["current_merge_verification"]["unique_pr_count"] == 1
+        assert report["tasks"][0]["current_merge_verification"]["state"] == "CURRENTLY_VERIFIED_MERGED"
+        assert efficiency_report(store, [task], since=at, until=at) == report
+        assert list(store.conn.iterdump()) == before
+        publication = store.conn.execute("SELECT id,payload FROM audit_events WHERE event_type='delivery.pr_published'").fetchone()
+        real_verifier = exact_delivery.verified_merge
+        verified_new_receipt = []
+        def replace_receipt_during_verification(*args, **kwargs):
+            other = Store(store.db_path)
+            try:
+                changed_publication = json.loads(publication["payload"])
+                changed_publication["pr_url"] = "https://github.com/o/r/pull/237"
+                changed_merge = json.loads(row["payload"])
+                changed_merge["pr"] = 237
+                with other.conn.atomic():
+                    other.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(changed_publication), publication["id"]))
+                    other.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(changed_merge), row["id"]))
+            finally:
+                other.close()
+            verified = real_verifier(*args, **kwargs)
+            verified_new_receipt.append(verified)
+            return verified
+        with monkeypatch.context() as scoped:
+            scoped.setattr(exact_delivery, "verified_merge", replace_receipt_during_verification)
+            raced = efficiency_report(store, [task])["current_merge_verification"]
+        assert verified_new_receipt == [True]  # real verification accepted the different, internally consistent receipt
+        assert raced["verified_task_count"] == 0 and raced["unverifiable_task_count"] == 1
+        assert not store.conn.in_transaction
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (publication["payload"], publication["id"]))
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (row["payload"], row["id"]))
+        store.conn.commit()
+        outside = efficiency_report(store, [task], since=at + 1)
+        assert outside["current_merge_verification"]["no_observation_task_count"] == 1
+        for field, value in [("repository", "other/repo"), ("merged_head_sha", "e" * 40), ("hosted_checks", {})]:
+            payload = json.loads(row["payload"])
+            payload[field] = value
+            store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
+            store.conn.commit()
+            before = list(store.conn.iterdump())
+            failed = efficiency_report(store, [task])["current_merge_verification"]
+            assert failed["verified_task_count"] == 0 and failed["unverifiable_task_count"] == 1
+            assert list(store.conn.iterdump()) == before
+        store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (row["payload"], row["id"]))
+        store.conn.commit()
+        snapshot = fixture.path.read_bytes()
+        fixture.path.unlink()
+        assert efficiency_report(store, [task])["current_merge_verification"]["unverifiable_task_count"] == 1
+        fixture.path.write_bytes(snapshot)
+        store.add_candidate(task, "e" * 40, "synthetic", durable_handoff=True)
+        assert efficiency_report(store, [task])["current_merge_verification"]["unverifiable_task_count"] == 1
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("count,p50,p95", [(0, None, None), (1, None, None), (2, 1.5, None), (19, 10, None), (20, 10.5, 19)])
 def test_invocation_elapsed_quantiles_require_explicit_sample_thresholds(count, p50, p95):
     from stagemesh.efficiency import invocation_elapsed
