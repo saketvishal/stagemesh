@@ -7,6 +7,7 @@ from test_provider_pool import Rig, TASK, IMPLEMENT, REVIEW
 from stagemesh import provider_operations, provider_review_operations, providers
 from stagemesh.config import AdverseReviewPolicy
 from stagemesh.review import Reviewer
+from stagemesh.review_identity import command_snapshot, implementation_identity
 
 
 def bind_review_inputs(monkeypatch, rig):
@@ -19,6 +20,35 @@ def bind_review_inputs(monkeypatch, rig):
 
 def events(store, event='provider.operation'):
     return [json.loads(row[0]) for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (event,))]
+
+
+@pytest.mark.parametrize("conflict", ["provider", "command", "unverified_implementation"])
+def test_governed_review_refuses_unverified_independence_before_reservation(tmp_path, monkeypatch, conflict):
+    rig = Rig(tmp_path, {"impl": "ok", "reviewer": "ok"}, pools={IMPLEMENT: ("impl",), REVIEW: ("reviewer",)})
+    try:
+        rig.tick(3)
+        candidate = rig.store.latest_candidate(TASK)["sha"]
+        identity = implementation_identity(rig.store, TASK, candidate)
+        assert identity is not None
+        bind_review_inputs(monkeypatch, rig)
+        reviewer = command_snapshot("reviewer", ("synthetic-review",))
+        code = "operation_review_not_independent"
+        if conflict == "provider":
+            reviewer["provider"] = identity["provider"].upper()
+        elif conflict == "command":
+            reviewer["alias_digests"].extend(identity["alias_digests"])
+        else:
+            rig.store.conn.execute("DELETE FROM audit_events WHERE event_type='candidate.implementation_identity'")
+            code = "operation_review_identity_unverified"
+        token = provider_review_operations.enter_review(rig.store, rig.project, TASK, candidate, "normal")
+        try:
+            with pytest.raises(provider_operations.OperationRefusal, match=code):
+                provider_review_operations.reserve_review(rig.store, rig.project, TASK, candidate, reviewer)
+            assert events(rig.store) == []
+        finally:
+            provider_review_operations.leave_review(token)
+    finally:
+        rig.store.close()
 
 
 def test_review_fallback_shares_two_starts_and_preserves_original_candidate(tmp_path, monkeypatch):
