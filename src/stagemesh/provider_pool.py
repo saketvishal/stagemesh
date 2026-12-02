@@ -35,6 +35,7 @@ from .provider_cooldown import (
     REPEATED_NO_PROGRESS,
     cleared_at,
     no_progress_streak,
+    retry_deadline,
 )
 from .provider_events import CAPABILITY_EVIDENCE_MISSING, CAPABILITY_POLICY_VIOLATION
 from .provider_pause import is_provider_paused
@@ -339,28 +340,28 @@ class ProviderPool:
         recovered_at = 0.0
         if stage == REVIEW and task_id is not None:
             successes = store.conn.execute(
-                "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>=? ORDER BY created_at DESC",
-                (PROVIDER_USED_EVENT, now - max(self.cooldown_seconds, DEFAULT_QUOTA_COOLDOWN_SECONDS)),
+                "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
+                (PROVIDER_USED_EVENT, cleared),
             )
             for success in successes:
                 try:
                     payload = json.loads(success["payload"])
                 except (TypeError, ValueError):
                     continue
-                if (payload.get("stage") == stage and payload.get("provider") == provider
+                if (isinstance(payload, dict) and payload.get("stage") == stage and payload.get("provider") == provider
                         and payload.get("task_id") == task_id and payload.get("outcome") == "ANSWERED"):
                     recovered_at = float(success["created_at"])
                     break
         rows = store.conn.execute(
-            "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>=? ORDER BY created_at DESC",
-            (PROVIDER_FAILURE_EVENT, now - max(self.cooldown_seconds, DEFAULT_QUOTA_COOLDOWN_SECONDS)),
-        ).fetchall()
+            "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
+            (PROVIDER_FAILURE_EVENT, cleared),
+        )
         for row in rows:
             try:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 continue
-            if payload.get("stage") != stage or payload.get("provider") != provider or row["created_at"] <= cleared:
+            if not isinstance(payload, dict) or payload.get("stage") != stage or payload.get("provider") != provider:
                 continue
             reason = str(payload.get("reason") or "provider_failure")
             if reason not in wide and reason != PROVIDER_TIMEOUT and row["created_at"] <= recovered_at:
@@ -369,9 +370,7 @@ class ProviderPool:
             cooldown = _failure_cooldown_seconds(reason, self.cooldown_seconds)
             if cooldown <= 0:
                 continue
-            retry_at = payload.get("retry_at", float(row["created_at"]) + cooldown)
-            if not isinstance(retry_at, (int, float)):
-                retry_at = float(row["created_at"]) + cooldown
+            retry_at = retry_deadline(payload, float(row["created_at"]), cooldown)
             if now >= retry_at:
                 continue
             if reason in wide:
@@ -389,7 +388,7 @@ class ProviderPool:
         Missing tools, authentication, malformed responses and no-progress are not temporary
         capacity waits. A reviewer must still be independent when its capacity returns.
         """
-        deadlines: list[float] = []
+        deadlines: dict[str, float] = {}
         seen: set[str] = set()
         shared: dict[str, float] = {}
         if self.limiter is not None:
@@ -415,7 +414,7 @@ class ProviderPool:
                 continue
             name = str(payload.get("provider", ""))
             reason = str(payload.get("reason", ""))
-            if name in seen or name not in self.pool(stage):
+            if (name in seen and name not in deadlines) or name not in self.pool(stage):
                 continue
             if row["created_at"] <= cleared_at(store, name):
                 continue
@@ -432,11 +431,9 @@ class ProviderPool:
             cooldown = _failure_cooldown_seconds(reason, self.cooldown_seconds)
             if cooldown <= 0:
                 continue
-            deadline = payload.get("retry_at", float(row["created_at"]) + cooldown)
-            if isinstance(deadline, (int, float)):
-                deadlines.append(max(float(deadline), shared.pop(name, 0.0)))
-        deadlines.extend(shared.values())
-        return min(deadlines) if deadlines else None
+            deadline = retry_deadline(payload, float(row["created_at"]), cooldown)
+            deadlines[name] = max(deadline, shared.pop(name, 0.0), deadlines.get(name, 0.0))
+        return min((*deadlines.values(), *shared.values()), default=None)
 
     def record_failure(
         self,

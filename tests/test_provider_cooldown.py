@@ -27,6 +27,58 @@ from stagemesh.provider_pool import IMPLEMENT, REVIEW
 COOLDOWN = 900.0
 
 
+def test_old_successful_review_still_supersedes_task_local_failure(tmp_path):
+    from test_provider_outage_recovery import pool_for
+
+    from stagemesh.persistence import Store
+
+    store = Store(tmp_path / "recovered.db")
+    store.migrate()
+    observed = time.time() - 86400
+    store.add_audit_event("provider.failure", {
+        "task_id": "A", "stage": REVIEW, "provider": "scripted",
+        "reason": "review_failure", "retry_at": observed + 7 * 86400,
+    })
+    store.conn.execute("UPDATE audit_events SET created_at=?", (observed,))
+    store.add_audit_event("provider.used", {
+        "task_id": "A", "stage": REVIEW, "provider": "scripted", "outcome": "ANSWERED",
+    })
+    store.conn.execute("UPDATE audit_events SET created_at=? WHERE event_type='provider.used'", (observed + 60,))
+    store.conn.commit()
+    try:
+        assert pool_for().evaluate(store, REVIEW, "A")[0].eligible
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("invalid", [None, True, "tomorrow", float("nan"), float("inf"), -float("inf"), 10 ** 400])
+def test_invalid_recorded_deadline_uses_bounded_backoff_consistently(tmp_path, monkeypatch, invalid):
+    from test_provider_outage_recovery import pool_for
+
+    from stagemesh.persistence import Store
+
+    store = Store(tmp_path / "deadline.db")
+    store.migrate()
+    pool = pool_for(cooldown=COOLDOWN)
+    observed = time.time()
+    store.add_audit_event("provider.failure", {
+        "task_id": "A", "stage": IMPLEMENT, "provider": "scripted",
+        "reason": "transient_provider_failure", "retry_at": invalid,
+    })
+    store.conn.execute("UPDATE audit_events SET created_at=?", (observed,))
+    store.conn.commit()
+    try:
+        deadline = observed + COOLDOWN
+        assert not pool.evaluate(store, IMPLEMENT, "A")[0].eligible
+        assert pool.next_retry_at(store, IMPLEMENT, "A") == deadline
+        assert active_cooldowns(store, COOLDOWN)[0]["retry_at"] == deadline
+        monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: deadline))
+        assert pool.evaluate(store, IMPLEMENT, "A")[0].eligible
+        assert active_cooldowns(store, COOLDOWN, now=deadline) == []
+    finally:
+        store.close()
+
+
 def _rig(tmp_path: Path, modes: dict[str, str]) -> Rig:
     return Rig(tmp_path, modes, pools={IMPLEMENT: tuple(modes), REVIEW: tuple(modes)})
 
