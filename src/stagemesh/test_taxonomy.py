@@ -155,6 +155,8 @@ TIER_ISOLATION_CONTRACTS: dict[TestTier, IsolationContract] = {
 # Filenames are stored with forward slashes, relative to repo root.
 FILE_TIER_MAP: dict[str, TestTier] = {
     "tests/test_objective_attachment.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_objective_delivery.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_objective_runtime_gates.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_accountable_planning_approval.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_browser_evidence.py": TestTier.NATIVE_PLATFORM,
     "tests/test_cli_command_catalog.py": TestTier.COMPONENT_CONTRACT,
@@ -865,6 +867,26 @@ FILE_RUNTIME_SECONDS: dict[str, float] = {
 
 
 TEST_NODEID_OVERRIDES: dict[str, TestTier] = {
+    "tests/test_objective_runtime_gates.py::test_real_supervisor_landing_remains_objective_valid_after_final_evidence[None]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_real_supervisor_landing_remains_objective_valid_after_final_evidence[missing_verification]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_real_supervisor_landing_remains_objective_valid_after_final_evidence[wrong_execution]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_real_supervisor_landing_remains_objective_valid_after_final_evidence[legacy_payload]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_frozen_objective_to_exact_publication_and_merge_survives_reopen[None]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_frozen_objective_to_exact_publication_and_merge_survives_reopen[changed_head]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_frozen_objective_to_exact_publication_and_merge_survives_reopen[evidence_drift]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_failed_landing_verification_can_retry_once_without_enabling_delivery[False]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_failed_landing_verification_can_retry_once_without_enabling_delivery[True]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_recovery_never_retries_unknown_or_exhausted_verification[twice]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_recovery_never_retries_unknown_or_exhausted_verification[running]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_recovery_never_retries_unknown_or_exhausted_verification[interrupted]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_recovery_never_retries_unknown_or_exhausted_verification[evidence]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_recovery_never_retries_unknown_or_exhausted_verification[custom_checks]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_retry_dispatch_only_verifies_an_already_merged_pr[False]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_runtime_gates.py::test_landing_retry_dispatch_only_verifies_an_already_merged_pr[True]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_delivery.py::test_real_integrator_advanced_branch_restart_provenance[None]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_delivery.py::test_real_integrator_advanced_branch_restart_provenance[unrelated_tip]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_delivery.py::test_real_integrator_advanced_branch_restart_provenance[forged_movement]": TestTier.NATIVE_PLATFORM,
+    "tests/test_objective_delivery.py::test_real_integrator_advanced_branch_restart_provenance[missing_ref]": TestTier.NATIVE_PLATFORM,
     "tests/test_objective_attachment.py::test_real_frozen_workload_is_bound_and_removal_never_becomes_legacy": TestTier.NATIVE_PLATFORM,
     "tests/test_exact_delivery.py::test_real_frozen_workload_and_contract_bind_external_delivery": TestTier.NATIVE_PLATFORM,
     # Recovery setup crosses native process/path boundaries on both supported hosts.

@@ -49,6 +49,7 @@ from .delivery_state import (
 from .diagnosis import latest_tool_failure
 from .domain import EvidenceKind, Stage, TaskStatus
 from .objective_roots import objective_root_reason
+from .objective_delivery import objective_delivery_problem
 from .persistence import Store
 from .queue_control import QueueStopControl
 from .validation_services import e2e_policy_projection
@@ -773,6 +774,14 @@ def run_wave(
             publication_records = ordered_candidate_records([record for record in report.tasks if record.outcome == "done"], hooks.is_ancestor)
         except Exception as exc:
             halt(f"cannot verify publication order: {exc}")
+    for record in publication_records:
+        if record.outcome != "done":
+            continue
+        problem = objective_delivery_problem(store, record.task_id, record.integrated_candidate, project)
+        if problem:
+            record.outcome, record.ready_for_merge, record.landing = "blocked_needs_decision", False, "objective_blocked"
+            record.reason = problem + ": design/requirements owner review required"
+            halt(record.reason)
     done_records = [record for record in publication_records if record.outcome == "done"]
     if publish and batch_ci and len(done_records) > 1:
         # Bounded batch integration: avoid pushing incomplete intermediate states that trigger redundant hosted CI.
@@ -790,6 +799,10 @@ def run_wave(
             halt(reason)
         else:
             try:
+                for item in done_records:
+                    problem = objective_delivery_problem(store, item.task_id, combined.integrated_candidate, project)
+                    if problem:
+                        raise ValueError(problem)
                 if any(exact_delivery.required(store, r.task_id, project) for r in done_records):
                     raise exact_delivery.ExactDeliveryError("delivery_batch_head_not_exact")
                 combined.pr_url = hooks.open_pr(combined)  # type: ignore[misc]
@@ -866,6 +879,9 @@ def run_wave(
                     halt(reason)
             else:
                 try:
+                    problem = objective_delivery_problem(store, record.task_id, record.integrated_candidate, project)
+                    if problem:
+                        raise ValueError(problem)
                     publication_base = str(getattr(hooks.open_pr, "base", "") or "")
                     policy = exact_delivery.prepare_publication(
                         store, record.task_id, str(record.integrated_candidate or ""), publication_base, project,
@@ -1106,10 +1122,24 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
     def run(*argv: str) -> str:
         return execute(*argv).stdout.strip()
 
+    def verify_objective(record: TaskRecord) -> None:
+        database = project / ".stagemesh" / "stagemesh.sqlite3"
+        if database.exists():
+            delivery_store = Store(database)
+            try:
+                problem = objective_delivery_problem(delivery_store, record.task_id, record.integrated_candidate, project)
+                if problem:
+                    raise ValueError(problem)
+            finally:
+                delivery_store.close()
+        elif (project / ".stagemesh" / "objective-delivery").exists():
+            raise ValueError("objective_evidence_invalid")
+
     def open_pr(record: TaskRecord) -> str:
         sha = record.integrated_candidate
         if not sha:
             raise RuntimeError("no integrated candidate to open a PR for")
+        verify_objective(record)
         branch = f"wave/task-{record.task_id}"
         existing = execute("git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
         if existing.returncode == 0 and existing.stdout.strip() != sha:
@@ -1146,9 +1176,12 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
                 raise RuntimeError("existing task PR head or base differs from the verified candidate")
             if not isinstance(pr.get("url"), str) or not pr["url"]:
                 raise RuntimeError("existing task PR has no valid URL")
+            verify_objective(record)
             return pr["url"]
         if existing.returncode != 0:
+            verify_objective(record)
             run("git", "branch", branch, sha)
+        verify_objective(record)
         run("git", "push", "-u", "origin", branch)
         commits = run("git", "rev-list", "--reverse", f"origin/{base}..{sha}").splitlines()
         body = "\n".join(
@@ -1162,6 +1195,7 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
                 "- Opened automatically; not merged.",
             ]
         )
+        verify_objective(record)
         return run("gh", "pr", "create", "--base", base, "--head", branch, "--title", f"{record.title} (task {record.task_id})", "--body", body)
 
     open_pr.set_deadline = set_deadline

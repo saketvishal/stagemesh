@@ -27,6 +27,7 @@ from typing import Any
 
 from .audit import record_audit
 from .domain import Stage, TaskStatus
+from .objective_delivery import objective_delivery_problem
 from .persistence import Store
 
 PR_PUBLISHED = "delivery.pr_published"
@@ -148,6 +149,11 @@ def record_publication(
     from . import exact_delivery
 
     candidate = task_candidate_sha or head_sha
+    problem = objective_delivery_problem(store, task_id, candidate)
+    if problem:
+        raise ValueError(problem)
+    if head_sha != candidate and objective_delivery_problem(store, task_id, head_sha):
+        raise ValueError("objective_evidence_invalid")
     if exact_delivery.required(store, task_id):
         policy = exact_delivery.verify_policy(store, task_id, candidate, base, delivery_policy)
         if head_sha != candidate or repository != policy["repository"]:
@@ -157,8 +163,13 @@ def record_publication(
         "head_sha": head_sha, "base": base, "repository": repository,
         **({"delivery_policy": delivery_policy} if delivery_policy is not None else {}),
     }
-    if exact_delivery.required(store, task_id):
-        with exact_delivery.receipt_transaction(store):
+    with exact_delivery.receipt_transaction(store):
+        problem = objective_delivery_problem(store, task_id, candidate)
+        if problem:
+            raise ValueError(problem)
+        if head_sha != candidate and objective_delivery_problem(store, task_id, head_sha):
+            raise ValueError("objective_evidence_invalid")
+        if exact_delivery.required(store, task_id):
             exact_delivery.verify_policy(store, task_id, candidate, base, delivery_policy)
             existing = publication_record(store, task_id, candidate)
             if existing is not None:
@@ -166,9 +177,7 @@ def record_publication(
                 if existing != payload:
                     raise exact_delivery.ExactDeliveryError("delivery_publication_history_conflict")
                 return
-            record_audit(store, PR_PUBLISHED, payload)
-        return
-    record_audit(store, PR_PUBLISHED, payload)
+        record_audit(store, PR_PUBLISHED, payload)
 
 
 def publication_record(
@@ -195,9 +204,9 @@ def record_observed_merge(
     """Record one externally completed, identity- and ancestry-verified delivery."""
     from . import exact_delivery
 
-    strict = exact_delivery.required(store, task_id)
-    if not strict and _latest(store, PR_MERGED_OBSERVED, task_id, candidate_sha, repository) is not None:
+    if objective_delivery_problem(store, task_id, candidate_sha):
         return False
+    strict = exact_delivery.required(store, task_id)
     payload = {
         "task_id": task_id,
         "candidate_sha": candidate_sha,
@@ -214,13 +223,18 @@ def record_observed_merge(
         **({"hosted_checks": hosted_checks} if hosted_checks is not None else {}),
         "at": time.time(),
     }
-    if strict:
-        with exact_delivery.receipt_transaction(store):
+    with exact_delivery.receipt_transaction(store):
+        if objective_delivery_problem(store, task_id, candidate_sha):
+            return False
+        if any(head != candidate_sha and objective_delivery_problem(store, task_id, head)
+               for head in (published_head_sha, merged_head_sha)):
+            return False
+        if strict:
             if exact_delivery.validate_merge_observation(store, task_id, candidate_sha, payload):
                 return False
-            record_audit(store, PR_MERGED_OBSERVED, payload)
-        return True
-    record_audit(store, PR_MERGED_OBSERVED, payload)
+        elif _latest(store, PR_MERGED_OBSERVED, task_id, candidate_sha, repository) is not None:
+            return False
+        record_audit(store, PR_MERGED_OBSERVED, payload)
     return True
 
 
@@ -252,6 +266,9 @@ def task_delivery(store: Store, task_id: str, repository: str | None = None) -> 
     task = store.get_task(task_id)
     latest = store.latest_candidate(task_id)
     sha = None if latest is None else str(latest["sha"])
+    problem = objective_delivery_problem(store, task_id, sha, record=False) or _objective_history_problem(store, task_id, sha)
+    if problem:
+        return Delivery("OBJECTIVE_BLOCKED", False, problem + ": design/requirements owner review required", None, sha)
     done = task is not None and (task["stage"] == Stage.DONE or task["status"] == TaskStatus.DONE)
     published = _latest(store, PR_PUBLISHED, task_id, sha, repository)
     if published is not None and repository is not None:
@@ -285,6 +302,19 @@ def task_delivery(store: Store, task_id: str, repository: str | None = None) -> 
     if ref is not None and STAGING_MARKER in ref:
         return Delivery("STAGED", False, f"integrated on {ref}; no PR published and nothing merged", None, sha)
     return Delivery("INTEGRATED_LOCALLY", True, f"integrated into {ref or 'the local integration branch'}; nothing pushed upstream", None, sha)
+
+
+def _objective_history_problem(store: Store, task_id: str, sha: str | None) -> str | None:
+    for event in (PR_PUBLISHED, *MERGED_EVENTS):
+        receipt = _latest(store, event, task_id, sha)
+        if receipt is None:
+            continue
+        for key in ("head_sha", "published_head_sha", "merged_head_sha"):
+            if key in receipt and receipt[key] != sha:
+                problem = objective_delivery_problem(store, task_id, receipt[key], record=False)
+                if problem:
+                    return problem
+    return None
 
 
 def _merged(store: Store, task_id: str, sha: str | None) -> bool:

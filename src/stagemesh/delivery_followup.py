@@ -61,6 +61,7 @@ from .follow_through import (
     schedule_handle,
 )
 from .followup_scheduler import FollowUpScheduler, SchedulerError, follow_up_command
+from .objective_delivery import objective_delivery_problem
 from .persistence import Store
 from .retry import RetryRegistry
 
@@ -339,6 +340,9 @@ def _wakeup(
     record = follow_up_record(store, key)
     if record is None:
         return FollowUpOutcome(key, "unknown_follow_up", True, "no such follow-up is registered")
+    problem = objective_delivery_problem(store, str(record["task_id"]), str(record["candidate_sha"]), project)
+    if problem:
+        return _finish(store, key, scheduler, notify, "objective_blocked", problem + ": design/requirements owner review required", success=False)
     if not follow_up_active(store, key):
         # Completed earlier. All this wakeup may do is finish cleanup that a crash or a failed removal left undone.
         _deschedule(store, key, scheduler)
@@ -387,6 +391,8 @@ def _wakeup(
         failure = f"{type(exc).__name__}: {exc}"
 
     after = task_delivery(store, task_id, str(record["repository"]))
+    if after.state == "OBJECTIVE_BLOCKED":
+        return _finish(store, key, scheduler, notify, "objective_blocked", after.detail, success=False)
     if after.state == "MERGED":
         return _finish(store, key, scheduler, notify, "merged", f"task {task_id}: PR {after.pr_url} merged at the exact reviewed head {candidate[:12]}.", success=True)
     if after.state == "EXTERNALLY_BLOCKED":
@@ -444,6 +450,8 @@ def _classify(
     scheduler: FollowUpScheduler | None, notify: Notifier, hosting: Hosting | None,
 ) -> FollowUpOutcome | None:
     """Decisions that need no resume window. None means: go and resume."""
+    if delivery.state == "OBJECTIVE_BLOCKED":
+        return _finish(store, key, scheduler, notify, "objective_blocked", delivery.detail, success=False)
     if delivery.state == "MERGED":
         return _finish(store, key, scheduler, notify, "merged", f"task {task_id}: the exact reviewed head {candidate[:12]} is merged.", success=True)
     if delivery.state == "EXTERNALLY_BLOCKED":

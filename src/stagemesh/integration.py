@@ -8,6 +8,7 @@ from .contracts import ContractError, evaluate_contract
 from .domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus
 from .git import GitWorkspace
 from .git_identity import attribution_offences
+from .objective_delivery import objective_delivery_problem
 from .persistence import Store
 from .process_identity import owner_execution_fields
 from .remediation import finding_identity
@@ -31,6 +32,8 @@ class Integrator:
         return git.run("merge-base", "--is-ancestor", candidate_sha, self.integration_ref, check=False).returncode == 0
 
     def integrate(self, store: Store, task_id: str, candidate_sha: str, project: Path) -> EvidenceStatus:
+        if objective_delivery_problem(store, task_id, candidate_sha, project, boundary="integration"):
+            return EvidenceStatus.UNKNOWN
         execution_id = store.start_execution(
             task_id=task_id,
             claim_id=None,
@@ -82,6 +85,10 @@ class Integrator:
         except ContractError as exc:
             findings.append({"severity": "error", "code": "invalid_contract", "message": str(exc)})
 
+        problem = objective_delivery_problem(store, task_id, candidate_sha, project, boundary="integration")
+        if problem:
+            store.finish_execution(execution_id, ExecutionStatus.FAILED, candidate_sha, result=problem)
+            return EvidenceStatus.UNKNOWN
         if not findings and self.integration_ref is not None:
             self._fast_forward(project, candidate_sha, payload, findings)
 

@@ -56,6 +56,7 @@ from .git import GitError
 from .objective_roots import declared_block_detail
 from .operator_actions import recover_stale
 from .persistence import Store
+from .objective_delivery import objective_delivery_problem
 from .queue_control import QueueStopControl
 from .queue_visibility import queue_control_report
 from .readiness import PrLister, build_readiness, format_provider_health, gh_open_wave_prs
@@ -1468,6 +1469,9 @@ def run_window(
                                   f"after access is granted run `stagemesh delivery-unblock --task {record.task_id}`")
             return False
         try:
+            problem = objective_delivery_problem(store, record.task_id, record.integrated_candidate, project)
+            if problem:
+                raise ValueError(problem)
             validate = getattr(merge_pr, "validate_records", None)
             if callable(validate):
                 problem = validate([record], deadline)
@@ -1486,6 +1490,9 @@ def run_window(
             else:
                 if approval is not None:
                     record_promotion_evidence(store, record.task_id, record.integrated_candidate, approval)
+                problem = objective_delivery_problem(store, record.task_id, record.integrated_candidate, project)
+                if problem:
+                    raise ValueError(problem)
                 merged = merge_pr(record, deadline)
         except Exception as exc:  # noqa: BLE001 -- fail closed on any injected landing failure
             merged = {"merged": False, "reason": f"{type(exc).__name__}: {exc}"}

@@ -173,7 +173,7 @@ def validate_objective_plan(payload: Any) -> tuple[ObjectivePlan | None, tuple[s
         "finding_responses",
     }
     problems = _unknown_fields(payload, allowed, "objective plan")
-    if payload.get("version") != OBJECTIVE_GOVERNANCE_VERSION:
+    if type(payload.get("version")) is not int or payload.get("version") != OBJECTIVE_GOVERNANCE_VERSION:
         problems.append(f"objective plan version must be {OBJECTIVE_GOVERNANCE_VERSION}")
     objective_id = _identifier(payload.get("objective_id"), "objective_id", problems)
     revision = _positive_int(payload.get("revision"), "revision", problems)
@@ -250,7 +250,7 @@ def validate_objective_challenge(
         "required_decisions",
     }
     problems = _unknown_fields(payload, allowed, "objective challenge")
-    if payload.get("version") != OBJECTIVE_GOVERNANCE_VERSION:
+    if type(payload.get("version")) is not int or payload.get("version") != OBJECTIVE_GOVERNANCE_VERSION:
         problems.append(f"objective challenge version must be {OBJECTIVE_GOVERNANCE_VERSION}")
     objective_id = _identifier(payload.get("objective_id"), "objective_id", problems)
     plan_hash = _required_digest(payload.get("plan_hash"), "plan_hash", problems)
@@ -374,7 +374,7 @@ def validate_objective_evaluation(
         "negative_findings",
     }
     problems = _unknown_fields(payload, allowed, "objective evaluation")
-    if payload.get("version") != OBJECTIVE_GOVERNANCE_VERSION:
+    if type(payload.get("version")) is not int or payload.get("version") != OBJECTIVE_GOVERNANCE_VERSION:
         problems.append(f"objective evaluation version must be {OBJECTIVE_GOVERNANCE_VERSION}")
     objective_id = _identifier(payload.get("objective_id"), "objective_id", problems)
     plan_hash = _required_digest(payload.get("plan_hash"), "plan_hash", problems)
@@ -975,13 +975,22 @@ def _require_safe_path(project: Path, path: Path) -> None:
             )
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ObjectiveGovernanceError("objective artifact contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
 def _read_payload(path: Path) -> Any:
     if path.is_symlink() or not path.is_file():
         raise ObjectiveGovernanceError("objective artifact is missing or is a symlink")
     if path.stat().st_size > MAX_CANONICAL_CHARS + 1:
         raise ObjectiveGovernanceError("objective artifact exceeds the size limit")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ObjectiveGovernanceError("objective artifact is unreadable or malformed") from exc
 
