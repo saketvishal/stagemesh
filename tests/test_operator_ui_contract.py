@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
+import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +19,43 @@ from stagemesh.domain import Stage
 from stagemesh.remote_hosting import RemoteHostingPlanError, validate_remote_hosting_plan
 
 DOC = (Path(__file__).resolve().parents[1] / "docs" / "operator-ui-contract.md").read_text(encoding="utf-8")
+
+
+def test_efficiency_ui_formats_real_operator_projection_with_honest_labels(tmp_path):
+    from test_operator_api import request
+
+    from stagemesh.efficiency import Usage, record_provider_call
+    from stagemesh.persistence import Store
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the shipped JavaScript formatter")
+    database = tmp_path / "ui.db"
+    store = Store(database)
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for duration in [0, 4, None]:
+        record_provider_call(store, task_id="T1", purpose="review", provider="fixture", outcome="succeeded",
+                             duration_seconds=duration, usage=Usage(input=0, cost_amount="1", cost_currency="USD"))
+    store.close()
+    status, body, _ = request(database)
+    assert status == 200
+    projection, = body["sections"]["efficiency"]
+    app = (Path(__file__).resolve().parents[1] / "src/stagemesh/ui/app.js").read_text(encoding="utf-8")
+    function = re.search(r"  function efficiencySummary\(efficiency\) \{.*?\n  \}", app, re.DOTALL)
+    assert function is not None
+    assert '$("efficiency-summary").textContent = efficiencySummary(efficiency)' in app
+    script = function.group() + "\nconsole.log(JSON.stringify([efficiencySummary(" + json.dumps(projection) + "),efficiencySummary({billing_cost:'UNKNOWN'})]));"
+    process = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=10)
+    current, legacy = json.loads(process.stdout)
+    assert "provider-reported cost 3 USD" in current and "billing cost" not in current
+    assert "output unknown (0 reported, 3 unknown)" in current
+    assert "input 0 (3 reported, 0 unknown)" in current
+    assert "sum 4 seconds (not wall time)" in current
+    assert "duration samples 2, missing 1" in current
+    assert "p50 2 seconds (min 2), p95 unknown seconds (nearest rank, min 20)" in current
+    assert "samples, not lifetime totals" in current
+    assert "provider-reported cost UNKNOWN" in legacy and "undefined" not in legacy and "NaN" not in legacy
 
 
 def _remote_plan() -> dict[str, object]:

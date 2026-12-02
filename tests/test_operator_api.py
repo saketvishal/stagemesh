@@ -73,6 +73,67 @@ def test_operator_snapshot_projects_only_validated_provider_reported_cost(db: Pa
     assert efficiency["usage"]["costs"] == [{"currency": "USD", "amount": "1.250"}]
 
 
+def test_operator_snapshot_exposes_elapsed_and_partial_coverage_without_private_fields(db: Path):
+    store = Store(db)
+    store.upsert_task("task", source_id="T1")
+    for duration in [0, 4, True, -1]:
+        store.add_audit_event("provider.call", {
+            "task_id": "T1", "duration_seconds": duration, "secret": "never-display-this",
+            "usage": Usage(input=0, cost_amount="1", cost_currency="USD").to_dict(),
+        })
+    before = list(store.conn.iterdump())
+    status, body, _ = request(db)
+    assert status == 200
+    row, = body["sections"]["efficiency"]
+    assert row["invocation_elapsed"]["sample_count"] == 2
+    assert row["invocation_elapsed"]["missing_count"] == 2
+    assert row["invocation_elapsed"]["p50_seconds"] == 2
+    assert row["invocation_elapsed"]["p95_seconds"] is None
+    assert row["usage"]["field_coverage"]["output"] == {"calls_reporting": 0, "calls_unknown": 4}
+    assert row["provider_reported_cost"] == row["billing_cost"] == "4 USD"
+    assert "never-display-this" not in json.dumps(body)
+    assert "samples, not lifetime totals" in row["scope"]
+    assert list(store.conn.iterdump()) == before
+    store.close()
+
+
+def test_operator_snapshot_discloses_currency_groups_beyond_projection_limit(db: Path):
+    currencies = ["AUD", "BRL", "CAD", "CHF", "CNY", "DKK", "EUR", "GBP", "HKD", "INR", "JPY", "KRW", "MXN", "NOK", "NZD", "SEK", "USD"]
+    store = Store(db)
+    task = store.upsert_task("task", source_id="T1")
+    for amount, currency in enumerate(currencies, 1):
+        record_provider_call(
+            store, task_id=task, purpose="review", provider="fixture", outcome="succeeded",
+            duration_seconds=1, usage=Usage(cost_amount=str(amount), cost_currency=currency),
+        )
+    store.close()
+
+    status, body, _ = request(db)
+    row, = body["sections"]["efficiency"]
+    assert status == 200
+    assert row["usage"]["cost_calls_reporting"] == 17
+    assert len(row["usage"]["costs"]) == 16
+    assert row["provider_reported_cost"].endswith("16 SEK (1 currency group omitted)")
+
+
+def test_operator_snapshot_does_not_shorten_an_overlong_cost_amount(db: Path):
+    store = Store(db)
+    task = store.upsert_task("task", source_id="T1")
+    for _ in range(10):
+        record_provider_call(
+            store, task_id=task, purpose="review", provider="fixture", outcome="succeeded",
+            duration_seconds=1, usage=Usage(cost_amount="9" * 80, cost_currency="USD"),
+        )
+    store.close()
+
+    status, body, _ = request(db)
+    row, = body["sections"]["efficiency"]
+    assert status == 200
+    assert row["usage"]["cost_calls_reporting"] == 10
+    assert row["usage"]["costs"] == []
+    assert row["provider_reported_cost"] == "UNKNOWN (1 currency group omitted)"
+
+
 def test_operator_snapshot_projects_current_status_without_raw_process_or_payload_data(db: Path) -> None:
     secret = "very-secret-value"
     store = Store(db)

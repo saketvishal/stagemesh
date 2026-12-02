@@ -941,7 +941,7 @@ def test_status_view_renders_bounded_operator_sections_and_links_to_history(stat
     assert result["statusVisible"] is True and "Bounded to 100" in result["summary"]
     assert result["attention"] >= 2 and result["pending"] == 2
     assert result["active"] == 2 and result["failures"] == 1 and result["selections"] == 1
-    assert "billing cost UNKNOWN" in result["efficiency"]
+    assert "provider-reported cost UNKNOWN" in result["efficiency"]
     assert result["detailVisible"] is True and result["detailTimeline"] >= 5
     assert result["detailEvidence"] == 1 and result["detailRetries"] == 1 and result["detailDependencies"] == 1
     assert result["detailFocus"] is True and result["detailReturnFocus"] is True

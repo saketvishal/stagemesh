@@ -102,6 +102,23 @@ def test_no_usage_receipt_never_becomes_zero_tokens_or_zero_cost(store):
     assert efficiency["billing_cost"] == "UNKNOWN"
 
 
+def test_recent_elapsed_uses_finite_samples_and_keeps_partial_coverage(store, monkeypatch):
+    import stagemesh.efficiency as efficiency_module
+
+    monkeypatch.setattr(efficiency_module, "efficiency_report", lambda *a, **k: pytest.fail("polling ran full report"))
+    monkeypatch.setattr(efficiency_module, "current_merge_verification", lambda *a, **k: pytest.fail("polling verified merges"))
+    for value in [0, 8, True, -2, float("nan"), float("inf"), "4", None]:
+        store.add_audit_event("provider.call", {"task_id": "T1", "duration_seconds": value, "usage": Usage(input=0).to_dict()})
+    before = list(store.conn.iterdump())
+    row = sections(operator_report(store))["Recent Efficiency And Usage"][0]
+    assert row["provider_seconds"] == 8 and row["provider_duration_unknown"] == 6
+    assert row["invocation_elapsed"]["p50_seconds"] == 4
+    assert row["invocation_elapsed"]["p95_seconds"] is None
+    assert row["usage"]["field_coverage"]["output"]["calls_unknown"] == 8
+    assert row["provider_reported_cost"] == row["billing_cost"] == "UNKNOWN"
+    assert list(store.conn.iterdump()) == before
+
+
 def test_operator_projects_only_provider_reported_cost_and_keeps_currencies_separate(store):
     record_provider_call(
         store, task_id="T1", purpose="implementation", provider="fixture", outcome="succeeded", duration_seconds=1,
