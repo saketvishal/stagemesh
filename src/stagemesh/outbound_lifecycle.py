@@ -49,7 +49,11 @@ def sync_outbound_outcomes(
             if outcome == "DONE":
                 reconcile = getattr(sync, "reconcile_merged", None)
                 if callable(reconcile):
-                    reconcile(task_id)
+                    reconciled = reconcile(task_id)
+                    from .exact_delivery import required
+
+                    if required(store, task_id) and not reconciled:
+                        continue  # cached MERGED cannot authorize closure after current verification refused
             state = _last_attempt(store, issue, outcome, subject)
             delivery_merged = outcome == "DONE" and _delivery_state(store, task_id) == "MERGED"
             if state == "OK" or (state is None and transitioned.get(task_id) != outcome and not delivery_merged):
@@ -120,7 +124,10 @@ def _needs_unblock(store: Store, issue: str) -> bool:
 
 def _delivery_allows_closure(store: Store, task_id: str) -> bool:
     from .delivery_state import task_delivery
+    from .exact_delivery import required
 
+    if required(store, task_id):
+        return task_delivery(store, task_id).state == "MERGED"
     return task_delivery(store, task_id).state in {"MERGED", "INTEGRATED_LOCALLY"}
 
 

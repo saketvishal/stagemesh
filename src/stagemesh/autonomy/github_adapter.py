@@ -204,6 +204,43 @@ def _worst_gate(outcomes: list[GateOutcome], severity: dict[Conclusion, int]) ->
     return GateOutcome(tied[0].name, conclusion, log, tuple(tests), (), tied[0].ref)
 
 
+def required_check_runs_ready(payload: object, sha: str, required: list[str], app_id: int | None) -> bool:
+    """Verify a complete bounded check-run response for named exact-head gates.
+
+    Repeated attempts share a suite/name/app identity. Independent suites never
+    conceal one another, matching HostedCI's existing worst-suite semantics.
+    """
+    if not isinstance(payload, dict) or not required:
+        return False
+    runs, total = payload.get("check_runs"), payload.get("total_count")
+    if not isinstance(runs, list) or type(total) is not int or total != len(runs) or not 0 < total <= 100:
+        return False
+    if any(not _bound_check_run(run, sha) for run in runs):
+        return False
+    return all(_required_check_ready(runs, name, app_id) for name in required)
+
+
+def _bound_check_run(run: object, sha: str) -> bool:
+    if not isinstance(run, dict) or run.get("head_sha") != sha:
+        return False
+    return (type(run.get("id")) is int and run["id"] > 0
+            and isinstance(run.get("name"), str)
+            and isinstance(run.get("app"), dict) and type(run["app"].get("id")) is int
+            and isinstance(run.get("check_suite"), dict) and type(run["check_suite"].get("id")) is int)
+
+
+def _required_check_ready(runs: list[dict], name: str, app_id: int | None) -> bool:
+    matched = [run for run in runs if run["name"] == name and (app_id is None or run["app"]["id"] == app_id)]
+    if not matched or len({run["id"] for run in matched}) != len(matched):
+        return False
+    latest: dict[tuple[int, int], dict] = {}
+    for run in matched:
+        key = (run["app"]["id"], run["check_suite"]["id"])
+        if key not in latest or run["id"] > latest[key]["id"]:
+            latest[key] = run
+    return all(run.get("status") == "completed" and run.get("conclusion") == "success" for run in latest.values())
+
+
 class GitHubHostedCI(GitHubClientBase):
     """`HostedCI` over check runs, enriched with bounded GitHub Actions job logs when available."""
 

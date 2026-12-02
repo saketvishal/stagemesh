@@ -735,7 +735,10 @@ class GitHubOutboundSync(OutboundSync):
             task_delivery,
         )
 
-        if task_delivery(self.store, task_id).state == "MERGED":
+        from . import exact_delivery
+
+        strict = exact_delivery.required(self.store, task_id)
+        if not strict and task_delivery(self.store, task_id).state == "MERGED":
             return True
         candidate_row = self.store.latest_candidate(task_id)
         if candidate_row is None:
@@ -745,6 +748,13 @@ class GitHubOutboundSync(OutboundSync):
         published = publication_record(self.store, task_id, candidate, repository)
         if published is None or pr_url_repository(str(published.get("pr_url") or "")) != repository:
             return False
+        policy = None
+        hosted_checks = None
+        if strict:
+            try:
+                policy = exact_delivery.verify_publication(self.store, task_id, candidate, published)
+            except (ValueError, TypeError, KeyError):
+                return False
         match = re.fullmatch(r"https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/(\d+)(?:[/?#].*)?", str(published.get("pr_url") or ""), re.IGNORECASE)
         if match is None:
             return False
@@ -784,6 +794,9 @@ class GitHubOutboundSync(OutboundSync):
         merge_commit = str(pull.get("merge_commit_sha") or "")
         if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (candidate, published_head, merged_head, merge_commit)):
             return False
+        if strict and not candidate == published_head == merged_head:
+            exact_delivery.record_divergence(self.store, task_id, candidate, published_head, merged_head)
+            return False
         if not self._contains(candidate, merged_head) or not self._contains(merged_head, merge_commit):
             return False
         branch_result = self.client.branch(expected_base)
@@ -798,23 +811,40 @@ class GitHubOutboundSync(OutboundSync):
         merged_by = str(merged_by_payload.get("login") or "")
         if not merged_by:
             return False
-        if merged_head != published_head:
+        if policy is not None:
+            from .autonomy.github_adapter import required_check_runs_ready
+
+            if policy["merger"] is not None and merged_by.casefold() != policy["merger"]:
+                return False
+            checks = self.client.check_runs(candidate)
+            if checks.status != "OK" or not required_check_runs_ready(checks.payload, candidate, policy["required_checks"], policy["check_app_id"]):
+                return False
+            hosted_checks = {"total_count": checks.payload["total_count"], "check_runs": [
+                {**{key: run[key] for key in ("id", "name", "head_sha", "status", "conclusion")},
+                 "app": {"id": run["app"]["id"]}, "check_suite": {"id": run["check_suite"]["id"]}}
+                for run in checks.payload["check_runs"]
+            ]}
+            # A transport callback or source refresh cannot change authority
+            # while hosted observations are being acquired.
+            try:
+                exact_delivery.verify_publication(self.store, task_id, candidate, published)
+            except (ValueError, TypeError, KeyError):
+                return False
+        elif merged_head != published_head:
             expected_approver = self._github_approver()
             if not expected_approver or merged_by.casefold() != expected_approver.casefold() or not self._green_checks(merged_head):
                 return False
-        record_observed_merge(
-            self.store,
-            task_id,
-            candidate,
-            repository=repository,
-            pr=number,
-            published_head_sha=published_head,
-            merged_head_sha=merged_head,
-            merge_commit_sha=merge_commit,
-            base=expected_base,
-            merged_by=merged_by,
-        )
-        return True
+        try:
+            record_observed_merge(
+                self.store, task_id, candidate, repository=repository, pr=number,
+                published_head_sha=published_head, merged_head_sha=merged_head,
+                merge_commit_sha=merge_commit, base=expected_base, merged_by=merged_by,
+                delivery_policy_digest=None if policy is None else exact_delivery.digest(policy),
+                hosted_checks=hosted_checks,
+            )
+        except (ValueError, TypeError, KeyError):
+            return False
+        return exact_delivery.verified_merge(self.store, task_id, candidate) if strict else True
 
     def _github_approver(self) -> str | None:
         prefix, separator, value = str(self.approver_id or "").partition(":")

@@ -761,6 +761,7 @@ def run_wave(
         _snapshot(store, records[task_id], report.started_at)
 
     publish = open_prs and hooks.open_pr is not None and not local  # local mode integrates into the branch itself; a PR would be a second path
+    from . import exact_delivery
     set_publication_deadline = getattr(hooks.open_pr, "set_deadline", None)
     if callable(set_publication_deadline):
         set_publication_deadline(deadline)
@@ -789,6 +790,8 @@ def run_wave(
             halt(reason)
         else:
             try:
+                if any(exact_delivery.required(store, r.task_id, project) for r in done_records):
+                    raise exact_delivery.ExactDeliveryError("delivery_batch_head_not_exact")
                 combined.pr_url = hooks.open_pr(combined)  # type: ignore[misc]
             except Exception as exc:  # noqa: BLE001 - retain verified work for a normal delivery retry
                 combined.pr_error = f"{type(exc).__name__}: {exc}"
@@ -863,7 +866,14 @@ def run_wave(
                     halt(reason)
             else:
                 try:
+                    publication_base = str(getattr(hooks.open_pr, "base", "") or "")
+                    policy = exact_delivery.prepare_publication(
+                        store, record.task_id, str(record.integrated_candidate or ""), publication_base, project,
+                    )
                     record.pr_url = hooks.open_pr(record)  # type: ignore[misc]
+                    if record.integrated_candidate:
+                        record_publication(store, record.task_id, record.pr_url, record.integrated_candidate,
+                                           publication_base, delivery_policy=policy)
                 except Exception as exc:  # noqa: BLE001 - retain verified work for a normal delivery retry
                     record.pr_error = f"{type(exc).__name__}: {exc}"
                     record.landing = "pr_failed"
@@ -883,8 +893,6 @@ def run_wave(
                     _defer_pr_delivery(store, record, reason)
                     halt(reason)
                     continue
-                if record.integrated_candidate:
-                    record_publication(store, record.task_id, record.pr_url, record.integrated_candidate, str(getattr(hooks.open_pr, "base", "") or ""))
                 record.landing, record.ready_for_merge = "pr_opened", True
                 try:
                     record.pr_state = hooks.pr_state(record.pr_url) if deadline is None or clock() < deadline else None

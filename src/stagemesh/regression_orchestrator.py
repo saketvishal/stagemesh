@@ -35,6 +35,7 @@ from .test_taxonomy import (
     normalize_test_path,
     policy_fingerprint,
     validate_catalog,
+    validate_repository_inventory,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -339,6 +340,12 @@ def parse_collected_nodeids(output: str) -> tuple[str, ...]:
     return tuple(nodeids)
 
 
+
+def _pytest_environment(environment: dict[str, str]) -> dict[str, str]:
+    """Only repository configuration and fixed argv may select regression tests."""
+    return {key: value for key, value in environment.items() if key not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS"}}
+
+
 class RegressionOrchestrator:
     """Manages full or partial regression execution across isolated lanes."""
 
@@ -354,6 +361,7 @@ class RegressionOrchestrator:
         selected_tiers: Sequence[TestTier] | None = None,
     ) -> None:
         self.repo_root = repo_root
+        self._authoritative_catalog = lanes is None
         all_lanes = lanes if lanes is not None else build_default_lanes()
         if selected_tier is not None and selected_tiers is not None:
             raise ValueError("selected_tier and selected_tiers are mutually exclusive")
@@ -422,7 +430,7 @@ class RegressionOrchestrator:
         process = subprocess.Popen(
             command,
             cwd=self.repo_root,
-            env=context.env,
+            env=_pytest_environment(context.env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -447,6 +455,7 @@ class RegressionOrchestrator:
 
     def _audit_collection(self) -> dict[str, object]:
         """Prove canonical collection has one complete, duplicate-free tier partition."""
+        inventory = validate_repository_inventory(self.repo_root) if self._authoritative_catalog else None
         all_files = tuple(sorted({file_path for lane in self.lanes for file_path in lane.files}))
         if not all_files:
             raise ValueError("no regression files selected")
@@ -459,7 +468,7 @@ class RegressionOrchestrator:
             raise ValueError(f"canonical collection contains duplicate nodeids: {duplicate_nodeids[:5]}")
         classified = validate_catalog(
             collected,
-            allow_uncollected_catalog_entries=self.selected_tiers is not None,
+            allow_uncollected_catalog_entries=self.selected_tiers is not None or not self._authoritative_catalog,
         )
         if set(classified) != set(collected) or len(classified) != len(collected):
             missing = sorted(set(collected) - set(classified))
@@ -498,8 +507,9 @@ class RegressionOrchestrator:
         canonical_payload = "\n".join(canonical).encode("utf-8")
         file_counts = Counter(nodeid.split("::", 1)[0] for nodeid in canonical)
         evidence: dict[str, object] = {
-            "scope": "full" if self.selected_tiers is None else "tier_subset",
-            "complete_catalog": self.selected_tiers is None,
+            "scope": ("full" if self.selected_tiers is None else "tier_subset") if self._authoritative_catalog else "custom_subset",
+            "complete_catalog": self._authoritative_catalog and self.selected_tiers is None,
+            "repository_inventory": inventory,
             "selected_tiers": (
                 [tier.value for tier in sorted(self.selected_tiers, key=lambda item: item.value)]
                 if self.selected_tiers is not None
@@ -530,7 +540,7 @@ class RegressionOrchestrator:
         and creates a bounded number of parallel lanes per worker and tier. Files whose
         measured Windows runtime exceeds the batch target are split into a few
         stable node-ID ranges; the former blanket twelve-test sharding is not
-        used. Native platform tests retain one explicit serial lane.
+        used. Nonparallel tiers retain serial execution across bounded batches.
         """
         if not self._canonical_nodeids:
             return self.lanes
@@ -588,7 +598,10 @@ class RegressionOrchestrator:
                         planning_units.append((file_path, shard_index, shard, weight))
 
             bin_count = (
-                1
+                min(
+                    len(planning_units),
+                    max(1, math.ceil(sum(item[3] for item in planning_units) / min(TARGET_BATCH_SECONDS, contract.timeout_seconds))),
+                )
                 if not contract.parallel_safe
                 else min(
                     min(self.jobs, contract.max_parallel_workers)
@@ -771,7 +784,7 @@ class RegressionOrchestrator:
             proc = subprocess.Popen(
                 cmd,
                 cwd=self.repo_root,
-                env=ctx.env,
+                env=_pytest_environment(ctx.env),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -948,7 +961,7 @@ class RegressionOrchestrator:
             key=lambda lane: len(lane.files),
             reverse=True,
         )
-        serial_lanes = [l for l in lanes_to_run if not l.parallel_safe]
+        serial_lanes = [lane for lane in lanes_to_run if not lane.parallel_safe]
 
         completed_count = resumed_count
         interrupted = False
