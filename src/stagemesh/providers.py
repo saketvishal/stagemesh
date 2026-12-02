@@ -305,10 +305,10 @@ class RuntimeCommandAdapter:
     def execute(self, store: Store, task_id: str, claim_id: str | None, project: Path) -> ExecutionResult:
         from .workload_preflight import require_frozen_workload_selection
 
-        require_frozen_workload_selection(project, store, task_id)
         refused = _authorization_refusal(self, project, "code")
         if refused:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=f"provider_not_authorized: {refused}")
+        require_frozen_workload_selection(project, store, task_id)
         capacity = self.check_stage_capacity("code")
         if capacity != CapacityKind.AVAILABLE:
             reason = "provider_permission_denied" if capacity == CapacityKind.PERMISSION else "provider_unavailable"
@@ -910,11 +910,11 @@ class RuntimeCommandAdapter:
     ) -> str:
         from .workload_preflight import require_frozen_workload_selection
 
-        if store is not None and task_id is not None:
-            require_frozen_workload_selection(project, store, task_id)
         refused = _authorization_refusal(self, project, "review")
         if refused:
             return _review_infrastructure_failure("provider_not_authorized", refused)
+        if store is not None and task_id is not None:
+            require_frozen_workload_selection(project, store, task_id)
         capacity = self.check_stage_capacity("review")
         if capacity != CapacityKind.AVAILABLE:
             reason = "provider_permission_denied" if capacity == CapacityKind.PERMISSION else "provider_unavailable"

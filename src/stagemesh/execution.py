@@ -509,9 +509,9 @@ class SubprocessExecutor(Executor):
         from . import provider_authorization
         from .workload_preflight import require_frozen_workload_selection
 
-        require_frozen_workload_selection(project, store, task_id)
         if provider_authorization.unattended():  # a bare command runner has no per-provider allowlist: never use it unattended
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason="provider_not_authorized: SubprocessExecutor is not available unattended")
+        require_frozen_workload_selection(project, store, task_id)
         executable = self.command[0] if self.command else ""
         if not executable or not shutil.which(executable):
             return ExecutionResult(

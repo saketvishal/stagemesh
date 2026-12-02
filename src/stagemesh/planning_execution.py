@@ -340,10 +340,10 @@ def _ensure_executed_planning_owned(
                 spec_payload = None
     if spec_payload is None and (pool is not None or config.planner_provider is not None):
         if pool is None:
-            error = planning_role_error(config, adapters_from_config(config))
+            error = planning_role_error(config, adapters_from_config(config), store=store, task_id=task_id)
             if error is not None:
                 raise error
-            providers = [_role_adapter(config, str(config.planner_provider))]
+            providers = [_role_adapter(config, str(config.planner_provider), store=store, task_id=task_id)]
         else:
             providers = _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True, project=project)
         task = store.get_task(task_id)
@@ -432,7 +432,7 @@ def _ensure_executed_planning_owned(
                     store, pool, task_id, str(planner["provider"]), independent_of=challenger, require_pair=True,
                     project=project,
                 )
-                if pool is not None else [_role_adapter(config, str(config.planner_provider))]
+                if pool is not None else [_role_adapter(config, str(config.planner_provider), store=store, task_id=task_id)]
             )
             task = store.get_task(task_id)
             revised, execution = _run_planning_candidates(
@@ -478,7 +478,7 @@ def _ensure_executed_planning_owned(
         return
     providers = (
         _planning_candidates(store, pool, task_id, config.challenger_provider, independent_of=planner, project=project)
-        if pool is not None else [_role_adapter(config, str(config.challenger_provider))]
+        if pool is not None else [_role_adapter(config, str(config.challenger_provider), store=store, task_id=task_id)]
     )
     if _identities_overlap(planner, _review_identity(providers[0])):
         raise PlanningExecutionError(
@@ -593,9 +593,22 @@ def _run_planning_candidates(
     raise last or PlanningExecutionError("planning_roles_unavailable", "no eligible planning provider")
 
 
-def _role_adapter(config: StageMeshConfig, provider: str) -> RuntimeCommandAdapter:
+def _planning_capacity(
+    adapter: RuntimeCommandAdapter, config: StageMeshConfig, store: Store | None, task_id: str | None,
+) -> str:
+    if store is not None and task_id is not None:
+        _require_workload_selection(store, config.project, task_id)
+    capacity = adapter.check_stage_capacity("review")
+    if store is not None and task_id is not None:
+        _require_workload_selection(store, config.project, task_id)
+    return capacity
+
+
+def _role_adapter(
+    config: StageMeshConfig, provider: str, *, store: Store | None = None, task_id: str | None = None,
+) -> RuntimeCommandAdapter:
     adapter = _configured_adapter(config, provider)
-    if adapter.check_stage_capacity("review") != "AVAILABLE":
+    if _planning_capacity(adapter, config, store, task_id) != "AVAILABLE":
         raise PlanningExecutionError(
             "planning_provider_unavailable", f"planning provider {provider} is unavailable"
         )
@@ -618,6 +631,7 @@ def _configured_planning_adapter(adapters: list[RuntimeCommandAdapter], provider
 
 def planning_role_error(
     config: StageMeshConfig, adapters: list[RuntimeCommandAdapter],
+    *, store: Store | None = None, task_id: str | None = None,
 ) -> PlanningExecutionError | None:
     """Check the roles required for fresh planning without starting either provider."""
     identities = []
@@ -631,7 +645,7 @@ def planning_role_error(
             return PlanningExecutionError("planning_provider_unavailable", f"{label} has no configured REVIEW command")
         if adapter.denied:
             return PlanningExecutionError("provider_not_authorized", f"{label} is not authorized: {adapter.denied}")
-        capacity = adapter.check_stage_capacity("review")
+        capacity = _planning_capacity(adapter, config, store, task_id)
         if capacity != "AVAILABLE":
             return PlanningExecutionError("planning_provider_unavailable", f"{label} lacks an available REVIEW command ({capacity})")
         identities.append(command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands()))

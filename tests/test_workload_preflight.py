@@ -1067,6 +1067,69 @@ def test_tool_setup_refuses_workload_changed_by_initial_attempt(
     assert workload.store.conn.execute("SELECT COUNT(*) FROM executions WHERE actor LIKE '%:tool-recovery-setup'").fetchone()[0] == 0
 
 
+def test_governed_window_preview_selects_fresh_task_without_freezing_or_readiness(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from test_run_ready import _register_workload_task
+
+    from stagemesh.config import load_config
+    from stagemesh.run_window import WindowOptions, _governed_window_planning_block, select_tasks
+
+    _register_workload_task(workload.store, "task-0", "1000")
+    config = replace(load_config(workload.project), governance_profile="governed-sdd")
+    monkeypatch.setattr("stagemesh.planning_execution.governed_planning_pool", lambda *args, **kwargs: object())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("fresh queue preview must defer task readiness until the runner freezes selection")
+
+    monkeypatch.setattr("stagemesh.planning_execution.governed_pickup_error", forbidden)
+    blocked = _governed_window_planning_block(workload.store, workload.project, config, WindowOptions(), lambda _: workload.base)
+    before = list(workload.store.conn.iterdump())
+    selected, skipped = select_tasks(
+        workload.store, attempted=set(), limit=1, only=["task-0"],
+        project=workload.project, planning_block=blocked,
+    )
+    assert selected == ["task-0"] and skipped == {}
+    assert list(workload.store.conn.iterdump()) == before
+
+
+def test_explicit_planning_roles_recheck_authority_between_readiness_probes(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from test_run_ready import _register_workload_task
+
+    from stagemesh.config import load_config
+    from stagemesh.planning_execution import PlanningExecutionError, ensure_executed_planning
+    from stagemesh.providers import RuntimeCommandAdapter
+
+    _register_workload_task(workload.store, "task-0", "1000")
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    config = replace(load_config(workload.project), planner_provider="first", challenger_provider="second")
+    adapters = [RuntimeCommandAdapter(name, (name,)) for name in ("first", "second")]
+    monkeypatch.setattr("stagemesh.planning_execution.adapters_from_config", lambda _: adapters)
+    calls = []
+
+    def capacity(adapter, capability):
+        calls.append(adapter.name)
+        changed = copy.deepcopy(workload.snapshot)
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        workload.write(changed)
+        return "AVAILABLE"
+
+    monkeypatch.setattr(RuntimeCommandAdapter, "check_stage_capacity", capacity)
+    with pytest.raises(PlanningExecutionError) as refused:
+        ensure_executed_planning(workload.store, workload.project, "task-0", "c" * 64, "{}", workload.base, config)
+    assert refused.value.code == "workload_selection_changed"
+    assert calls == ["first"]
+    assert workload.store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+
+
 def test_frozen_selection_survives_store_reopen(workload: WorkloadFixture) -> None:
     with workload.store.conn:
         workload.store.conn.execute(

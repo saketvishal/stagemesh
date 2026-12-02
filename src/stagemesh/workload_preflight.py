@@ -238,6 +238,11 @@ def _frozen_selection_rows(store: SourceStateStore, task_id: str):
     ).fetchall()
 
 
+def workload_selection_recorded(store: SourceStateStore, task_id: str) -> bool:
+    """Whether this task has prior frozen authority, even if that history is invalid."""
+    return bool(_frozen_selection_rows(store, task_id))
+
+
 def frozen_workload_selection_problem(
     project: Path,
     store: SourceStateStore,
