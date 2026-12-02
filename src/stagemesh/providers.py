@@ -659,30 +659,48 @@ class RuntimeCommandAdapter:
                             if refused_setup:
                                 raise ToolRecoveryRefused(f"provider_not_authorized: {refused_setup}")
                             try:
+                                protected_setup = provider_operations.current_implementation_inputs(store, project, task_id) is not None
+                            except provider_operations.OperationRefusal as exc:
+                                raise ToolRecoveryRefused(exc.code) from exc
+                            setup_execution_id = store.start_execution(
+                                task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION,
+                                actor=f"{self.name}:tool-recovery-setup", **owner_execution_fields(),
+                            )
+                            lease.bind_execution(setup_execution_id)
+                            try:
                                 setup_proc = subprocess.Popen(
                                     argv, cwd=run_path, text=True, encoding="utf-8", errors="replace",
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     env=provider_environment(run_path, provider_name=self.name), **popen_session_kwargs(),
                                 )
                             except OSError:
+                                provider_operations.finish_execution(
+                                    store, setup_execution_id, ExecutionStatus.FAILED,
+                                    result="tool_recovery_setup_not_started",
+                                )
                                 return False
-                            setup_identity = popen_identity(setup_proc)
-                            setup_execution_id = store.start_execution(
-                                task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION,
-                                actor=f"{self.name}:tool-recovery-setup", pid=setup_identity.pid,
-                                process_create_time=setup_identity.create_time, boot_id=setup_identity.boot_id,
-                                executable=setup_identity.executable,
-                            )
-                            lease.bind_execution(setup_execution_id)
                             try:
+                                setup_identity = popen_identity(setup_proc)
+                                with store.conn:
+                                    store.conn.execute(
+                                        "UPDATE executions SET pid=?,process_create_time=?,boot_id=?,executable=? WHERE id=?",
+                                        (setup_identity.pid, setup_identity.create_time, setup_identity.boot_id,
+                                         setup_identity.executable, setup_execution_id),
+                                    )
                                 _out, _err, setup_timed_out = communicate_bounded(
                                     setup_proc, "", provider_timeout_seconds(self.timeout_seconds)
                                 )
                                 lease.after_agent()
-                            except Exception as exc:
-                                provider_operations.finish_execution(store,
-                                    setup_execution_id, ExecutionStatus.FAILED, result=_execution_result(exc)
-                                )
+                            except BaseException as exc:
+                                if protected_setup or not isinstance(exc, Exception):
+                                    store.retain_execution_for_cleanup(
+                                        setup_execution_id, "tool recovery setup cleanup unconfirmed",
+                                    )
+                                else:
+                                    provider_operations.finish_execution(
+                                        store, setup_execution_id, ExecutionStatus.FAILED,
+                                        result=f"{type(exc).__name__}: {exc}"[:200],
+                                    )
                                 raise
                             setup_ok = not setup_timed_out and setup_proc.returncode == 0
                             provider_operations.finish_execution(store,

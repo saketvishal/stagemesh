@@ -61,6 +61,49 @@ def test_cut_after_intent_before_launch_keeps_unknown_ownership(tmp_path, monkey
         rig.store.close()
 
 
+@pytest.mark.parametrize('runtime', [False, True])
+def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monkeypatch, runtime):
+    import sys
+    from stagemesh.execution import SubprocessExecutor
+
+    rig = Rig(tmp_path, {'first': 'ok'})
+    bind_inputs(monkeypatch, rig)
+    script = tmp_path / 'missing_dependency.py'
+    script.write_text("import sys\nprint('No module named setup_fixture', file=sys.stderr)\nsys.exit(1)\n")
+    setup = (sys.executable, '-c', 'pass')
+    command = (sys.executable, str(script))
+    adapter = (
+        providers.RuntimeCommandAdapter('first', command, recovery_setup_actions=(('missing_dependency', setup),))
+        if runtime else SubprocessExecutor(command, name='first', recovery_setup_actions={'missing_dependency': list(setup)})
+    )
+    popen = providers.subprocess.Popen
+
+    def interrupted(argv, *args, **kwargs):
+        if tuple(argv) == setup:
+            row = rig.store.conn.execute(
+                "SELECT id FROM executions WHERE actor='first:tool-recovery-setup' AND status='RUNNING'"
+            ).fetchone()
+            assert row is not None
+            assert not rig.store.conn.in_transaction
+            raise KeyboardInterrupt('setup launch was interrupted')
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(providers.subprocess, 'Popen', interrupted)
+    try:
+        rig.tick()
+        claim = rig.store.acquire_claim(TASK, 'worker')
+        with pytest.raises(KeyboardInterrupt, match='setup launch was interrupted'):
+            adapter.run(rig.store, TASK, claim, rig.project)
+        with pytest.raises(provider_operations.OperationRefusal, match='legacy_operation_live'):
+            provider_operations.reserve_attempt(
+                rig.store, provider_operations.current_implementation_inputs(rig.store, rig.project, TASK),
+                claim_id=claim, command=providers.command_snapshot('first', command),
+            )
+        assert rig.store.conn.execute('SELECT active FROM claims WHERE id=?', (claim,)).fetchone()[0] == 1
+    finally:
+        rig.store.close()
+
+
 def test_successful_implementation_records_exact_candidate_in_terminal_receipt(tmp_path, monkeypatch):
     rig = Rig(tmp_path, {'first':'ok'})
     bind_inputs(monkeypatch, rig)
