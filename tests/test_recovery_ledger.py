@@ -660,7 +660,12 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         policy = load_config(project).adverse_review
         for role in ("normal", "adverse"):
             provider = "fixture-" + role
-            adapter = RuntimeCommandAdapter(provider, (sys.executable, "-c", "pass # " + role))
+            # Review is simulated in this Store-only section. Give each fixture
+            # qualification a separate on-disk executable identity.
+            executable = tmp_path / (provider + ".exe")
+            executable.write_text(provider, encoding="utf-8")
+            executable.chmod(0o700)
+            adapter = RuntimeCommandAdapter(provider, (str(executable),))
             _dispatch_receipt(store, adapter)
             identity = command_snapshot(provider, adapter.command)
             require_independent_implementation_lineage(store, task, candidate, identity)

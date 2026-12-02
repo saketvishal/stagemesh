@@ -935,19 +935,23 @@ def recorded_repair_lineage(tmp_path, *, not_started=False):
     store = Store(tmp_path / 'lineage.db')
     store.migrate()
     store.upsert_task('work', source='github', source_id='1')
+    # Absolute identities belong to process doubles; no executable is launched.
+    executables = {name: str(tmp_path / (name + '.exe')) for name in ('first', 'second', 'repair')}
     first = reserve(store)
     if not_started:
         cancel_unstarted(store, first, result='provider_unavailable')
     else:
-        bind_process(store, first, pid=123, process_create_time=1.0, boot_id='synthetic', executable='synthetic')
+        bind_process(store, first, pid=123, process_create_time=1.0, boot_id='synthetic', executable=executables['first'])
         finish_attempt(store, first, ExecutionStatus.FAILED, result='synthetic failure after start')
     second = reserve(store, provider='second')
+    bind_process(store, second, pid=124, process_create_time=2.0, boot_id='synthetic', executable=executables['second'])
     store.add_candidate('1', 'd' * 40, 'second', True)
     finish_attempt(store, second, ExecutionStatus.SUCCEEDED, candidate_sha='d' * 40)
     record_implementation_identity(store, '1', 'd' * 40, second.execution_id,
                                    command_snapshot('second', ['second', '--synthetic']))
     claim = repair_allowance(store, 'd' * 40)
     repair = reserve(store, inputs(candidate_sha='d' * 40), provider='repair', claim=claim)
+    bind_process(store, repair, pid=125, process_create_time=3.0, boot_id='synthetic', executable=executables['repair'])
     store.add_candidate('1', 'e' * 40, 'repair', True)
     finish_attempt(store, repair, ExecutionStatus.SUCCEEDED, candidate_sha='e' * 40)
     record_implementation_identity(store, '1', 'e' * 40, repair.execution_id,
@@ -1038,3 +1042,98 @@ def test_recorded_lineage_corruption_fails_closed(tmp_path, corruption):
         store.conn.commit()
         with pytest.raises(OperationRefusal):
             require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot('independent', ['independent']))
+
+
+@pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
+def test_recorded_lineage_rejects_shared_executable_despite_distinct_argv(tmp_path, origin):
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import require_independent_implementation_lineage
+
+    with closing(recorded_repair_lineage(tmp_path)) as store, pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+        require_independent_implementation_lineage(store, '1', 'e' * 40,
+            command_snapshot('different', ['different', '--review-model']),
+            executable=str(tmp_path / (origin + '.exe')), require_executable=True)
+
+
+def test_recorded_lineage_preserves_distinct_executable_provenance_after_reopen(tmp_path):
+    from stagemesh.review_identity import require_independent_implementation_lineage
+
+    store = recorded_repair_lineage(tmp_path)
+    store.close()
+    with closing(Store(tmp_path / 'lineage.db')) as store:
+        proof = require_independent_implementation_lineage(store, '1', 'e' * 40,
+            command_snapshot('different', ['different']), executable=str(tmp_path / 'review.exe'), require_executable=True)
+        assert len(proof['executable_origins']) == 3
+        assert proof['account_identity'] == proof['publisher_identity'] == 'NOT_VERIFIED'
+
+
+@pytest.mark.parametrize('executable', [None, '', 'relative.exe'])
+def test_protected_lineage_requires_current_executable_identity(tmp_path, executable):
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import require_independent_implementation_lineage
+
+    with closing(recorded_repair_lineage(tmp_path)) as store, pytest.raises(OperationRefusal, match='operation_review_identity_unverified'):
+        require_independent_implementation_lineage(store, '1', 'e' * 40,
+            command_snapshot('different', ['different']), executable=executable, require_executable=True)
+
+
+@pytest.mark.parametrize('missing', [None, '', 'relative.exe'])
+def test_protected_legacy_origin_requires_recorded_executable(tmp_path, missing):
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import require_independent_implementation_lineage
+
+    with closing(Store(tmp_path / 'legacy-executable.db')) as store:
+        store.migrate()
+        store.upsert_task('work', source='github', source_id='1')
+        candidate = 'd' * 40
+        execution = store.start_execution(task_id='1', claim_id=None, kind=ExecutionKind.IMPLEMENTATION, candidate_sha=candidate, actor='builder')
+        store.conn.execute('UPDATE executions SET executable=? WHERE id=?', (missing, execution))
+        store.conn.commit()
+        store.finish_execution(execution, ExecutionStatus.SUCCEEDED, candidate)
+        store.add_candidate('1', candidate, 'builder', True)
+        record_implementation_identity(store, '1', candidate, execution, command_snapshot('builder', ['builder']))
+        assert implementation_identity(store, '1', candidate)['provider'] == 'builder'
+        with pytest.raises(OperationRefusal, match='operation_review_identity_unverified'):
+            require_independent_implementation_lineage(store, '1', candidate, command_snapshot('reviewer', ['reviewer']),
+                executable=str(tmp_path / 'reviewer.exe'), require_executable=True)
+
+
+@pytest.mark.parametrize('corruption', ['digest', 'task', 'inputs', 'command', 'version'])
+def test_executable_qualification_must_match_recorded_origin(tmp_path, corruption):
+    from stagemesh import provider_operations as operations
+    from stagemesh.review_identity import require_independent_implementation_lineage
+
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        intent = next(row for row in operations._history(store) if row['event'] == 'intent')
+        proof = {'version': 1, 'task_id': '1', 'execution_id': intent['execution_id'],
+                 'intent_digest': intent['digest'], 'operation_digest': intent['operation_digest'],
+                 'inputs': intent['inputs'], 'command': intent['command'], 'provider': intent['command']['provider'],
+                 'capability': 'code', 'status': 'PASS', 'executable': str(tmp_path / 'first.exe')}
+        if corruption == 'task':
+            proof['task_id'] = 'foreign'
+        elif corruption == 'inputs':
+            proof['inputs'] = {}
+        elif corruption == 'command':
+            proof['command'] = command_snapshot('other', ['other'])
+        elif corruption == 'version':
+            proof['version'] = True
+        proof['receipt_digest'] = operations._digest(proof) if corruption != 'digest' else 'f' * 64
+        store.add_audit_event('provider.dispatch_qualification', proof)
+        with pytest.raises(operations.OperationRefusal, match='operation_review_identity_unverified'):
+            require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot('reviewer', ['reviewer']),
+                executable=str(tmp_path / 'reviewer.exe'), require_executable=True)
+
+
+def test_recorded_executable_hardlink_alias_is_not_independent(tmp_path):
+    import os
+
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import require_independent_implementation_lineage
+
+    original = tmp_path / 'first.exe'
+    original.write_bytes(b'synthetic binary identity; never executed')
+    alias = tmp_path / 'different.exe'
+    os.link(original, alias)
+    with closing(recorded_repair_lineage(tmp_path)) as store, pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+        require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot('different', ['different']),
+            executable=str(alias), require_executable=True)

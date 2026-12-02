@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Sequence
 from contextvars import ContextVar
+from pathlib import Path
 
 from .domain import ExecutionKind, ExecutionStatus
 from .persistence import Store
@@ -238,6 +240,41 @@ class _ImplementationLineage:
             raise ValueError("implementation origin mismatch")
         self._operation(intent)
 
+    def executable_origins(self, origins: list[dict]) -> list[dict]:
+        result = []
+        for origin in origins:
+            execution = self.store.conn.execute("SELECT * FROM executions WHERE id=?", (origin["execution_id"],)).fetchone()
+            values = set()
+            if execution["executable"] is not None:
+                values.update(_launch_executables(execution["executable"])[1])
+            intent = next((row for row in self.history if row["event"] == "intent"
+                           and row["execution_id"] == origin["execution_id"]), None)
+            for row in self.store.conn.execute("SELECT payload FROM audit_events WHERE event_type='provider.dispatch_qualification'"):
+                proof = json.loads(row["payload"], object_pairs_hook=self.operations._unique)
+                if not isinstance(proof, dict):
+                    raise TypeError("invalid executable qualification")
+                if proof.get("execution_id") != origin["execution_id"]:
+                    continue
+                self._check_executable_qualification(proof, intent)
+                values.update(_launch_executables(proof.get("executable"), proof.get("launch_executable"))[1])
+            if not values:
+                raise ValueError("missing implementation executable provenance")
+            result.append({"execution_id": origin["execution_id"], "executables": sorted(values)})
+        return result
+
+    def _check_executable_qualification(self, proof: dict, intent: dict | None) -> None:
+        if intent is None or (
+            proof.get("task_id"), proof.get("intent_digest"), proof.get("operation_digest"),
+            proof.get("inputs"), proof.get("command"), proof.get("provider"), proof.get("capability"),
+            proof.get("status"), proof.get("version"),
+        ) != (self.task, intent["digest"], intent["operation_digest"], intent["inputs"],
+              intent["command"], intent["command"]["provider"], "code", "PASS", 1):
+            raise ValueError("unbound implementation executable qualification")
+        if type(proof.get("version")) is not int or proof.get("receipt_digest") != self.operations._digest(
+            {key: value for key, value in proof.items() if key != "receipt_digest"}
+        ):
+            raise ValueError("invalid implementation executable qualification digest")
+
     def _has_governed_or_repair_history(self) -> bool:
         if any(row["event"] == "intent" and row["task_id"] == self.task
                and row["inputs"]["role"] == "IMPLEMENT" for row in self.history):
@@ -288,7 +325,51 @@ class _ImplementationLineage:
             self.candidate(parent)
 
 
-def require_independent_implementation_lineage(store: Store, task: str, candidate: str, reviewer: dict) -> dict:
+def _canonical_executable(value: object) -> str:
+    if not isinstance(value, str) or not value or not Path(value).is_absolute():
+        raise ValueError("executable identity must be an absolute recorded path")
+    return os.path.normcase(os.path.normpath(value))
+
+
+def _launch_executables(executable: object, launch_executable: object = None) -> tuple[str, set[str]]:
+    primary = _canonical_executable(executable)
+    paths = {primary}
+    launch = primary if launch_executable is None else _canonical_executable(launch_executable)
+    if os.name == "nt" and any(Path(path).suffix.lower() in {".bat", ".cmd"} for path in (primary, launch)):
+        paths.add(_windows_batch_host())
+    return primary, paths
+
+
+def _windows_batch_host() -> str:
+    """Resolve the OS image used by CreateProcess for Windows batch files."""
+    import ctypes
+
+    directory = ctypes.create_unicode_buffer(32768)
+    try:
+        length = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW(directory, len(directory))
+        if not 0 < length < len(directory):
+            raise ValueError("Windows batch host identity unavailable")
+        host = (Path(directory.value) / "cmd.exe").resolve(strict=True)
+        if not host.is_file():
+            raise ValueError("Windows batch host identity unavailable")
+        return _canonical_executable(str(host))
+    except (OSError, RuntimeError, AttributeError) as exc:
+        raise ValueError("Windows batch host identity unavailable") from exc
+
+
+def _same_executable(first: str, second: str) -> bool:
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False  # Recorded historical paths remain useful after removal.
+
+
+def require_independent_implementation_lineage(
+    store: Store, task: str, candidate: str, reviewer: dict, *,
+    executable: str | None = None, launch_executable: str | None = None, require_executable: bool = False,
+) -> dict:
     """Governed review rejects every recorded contributor, including failed attempts."""
     from .provider_operations import OperationRefusal
     try:
@@ -299,8 +380,19 @@ def require_independent_implementation_lineage(store: Store, task: str, candidat
         origins = sorted(lineage.origins.values(), key=lambda row: row["execution_id"])
         providers = sorted({row["provider"].casefold() for row in origins})
         aliases = sorted({alias for row in origins for alias in row["alias_digests"]})
+        executable_origins = lineage.executable_origins(origins) if require_executable else None
+        selected = _launch_executables(executable, launch_executable) if require_executable else None
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise OperationRefusal("operation_review_identity_unverified") from exc
     if reviewer["provider"].casefold() in providers or set(reviewer["alias_digests"]) & set(aliases):
         raise OperationRefusal("operation_review_not_independent")
-    return {**identity, "providers": providers, "alias_digests": aliases, "lineage_origins": origins}
+    result = {**identity, "providers": providers, "alias_digests": aliases, "lineage_origins": origins}
+    if executable_origins is not None and selected is not None:
+        primary, reviewer_paths = selected
+        if any(_same_executable(reviewer_path, item) for reviewer_path in reviewer_paths
+               for origin in executable_origins for item in origin["executables"]):
+            raise OperationRefusal("operation_review_not_independent")
+        result.update(executable_origins=executable_origins, reviewer_executable=primary,
+                      reviewer_executables=sorted(reviewer_paths),
+                      account_identity="NOT_VERIFIED", publisher_identity="NOT_VERIFIED")
+    return result

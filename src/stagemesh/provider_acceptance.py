@@ -259,6 +259,7 @@ def record_dispatch_qualification(
         if capability == "review":
             independence = require_independent_implementation_lineage(
                 store, reserved["task_id"], reserved["inputs"]["candidate_sha"], reserved["command"],
+                executable=proof.get("executable"), launch_executable=proof.get("launch_executable"), require_executable=True,
             )
         payload = {**proof, "task_id": reserved["task_id"], "inputs": reserved["inputs"],
                    "intent_digest": intent.intent_digest, "execution_id": intent.execution_id,
