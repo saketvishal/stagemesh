@@ -532,6 +532,8 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
         if source_objective or historical_objective:
             cached["objective_root"] = True
         previous_source_state = store.source_state(task.source, task.source_id) if is_github else {}
+        if is_github:
+            _retain_approved_spec_pins(store, task, previous_source_state)
         retirement_reason = (
             f"source validation failed: {'; '.join(validation_errors)}"
             if validation_errors
@@ -604,23 +606,12 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
             ids.append(task_id)
             dependency_tasks.append((task_id, set(task.dependencies), task.satisfied_dependencies))
     for task_id, declared_deps, satisfied_deps in dependency_tasks:
-        for satisfied_dep, commit in satisfied_deps:
-            removed = store.conn.execute(
+        for satisfied_dep, _commit in satisfied_deps:
+            store.conn.execute(
                 "DELETE FROM task_dependencies WHERE task_id=? AND depends_on_task_id=?",
                 (task_id, satisfied_dep),
-            ).rowcount
-            if removed:
-                store.conn.commit()
-                record_audit(
-                    store,
-                    "task.dependency_satisfied",
-                    {
-                        "task_id": task_id,
-                        "dependency_task_id": satisfied_dep,
-                        "kind": "approved_merged_spec",
-                        "commit": commit,
-                    },
-                )
+            )
+            store.conn.commit()
         if hasattr(store, "conn") and not preserve_existing_dependencies:
             rows = store.conn.execute("SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?", (task_id,)).fetchall()
             existing_deps = {str(r[0]) for r in rows}
@@ -635,6 +626,25 @@ def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing
     for source, source_id, published, state in publications:
         store.cache_source(source, source_id, published, state)
     return ids
+
+
+def _retain_approved_spec_pins(store: Store, task: DiscoveredTask, previous: dict) -> None:
+    """Retain approval pins atomically before cache replacement, even without an edge."""
+    cached = previous.get('satisfied_dependencies', [])
+    if not isinstance(cached, list):
+        raise TaskSourceValidationError('invalid prior approved specification pins')
+    pins = list(task.satisfied_dependencies)
+    for item in cached:
+        if not isinstance(item, dict) or set(item) != {'task_id', 'kind', 'commit'} or item['kind'] != 'approved_merged_spec':
+            raise TaskSourceValidationError('invalid prior approved specification pin')
+        pins.append((item['task_id'], item['commit']))
+    for dependency, commit in pins:
+        if not isinstance(dependency, str) or not dependency or not isinstance(commit, str) or re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit) is None:
+            raise TaskSourceValidationError('invalid approved specification pin identity')
+        payload = dict(task_id=task.source_id, dependency_task_id=dependency, kind='approved_merged_spec', commit=commit)
+        existing = [json.loads(row['payload']) for row in store.task_audit_events('task.dependency_satisfied', task.source_id)]
+        if payload not in existing:
+            record_audit(store, 'task.dependency_satisfied', payload)
 
 
 def _github_validation_errors(tasks: list[DiscoveredTask], known_github_ids: set[str]) -> dict[str, tuple[str, ...]]:
