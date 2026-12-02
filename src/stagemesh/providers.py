@@ -832,7 +832,11 @@ class RuntimeCommandAdapter:
             return ExecutionResult(ExecutionStatus.SUCCEEDED, sha, durable_handoff=True)
         except Exception as exc:
             call.finish("failed", _execution_result(exc))
-            provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=_execution_result(exc))
+            # Recovery may fail after the provider attempt was already terminalized.
+            # Preserve that receipt and propagate the recovery failure unchanged.
+            row = store.conn.execute("SELECT status FROM executions WHERE id=?", (execution_id,)).fetchone()
+            if row is not None and row["status"] == ExecutionStatus.RUNNING:
+                provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=_execution_result(exc))
             if _is_external_workspace_mutation(exc):
                 return ExecutionResult(ExecutionStatus.FAILED, failure_reason=EXTERNAL_WORKSPACE_MUTATION)
             raise

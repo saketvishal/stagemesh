@@ -1057,6 +1057,8 @@ def test_tool_setup_refuses_workload_changed_by_initial_attempt(
         encoding="utf-8",
     )
     marker = tmp_path / "SETUP_RAN"
+    # Protected dispatch requires a stable repository identity before launching.
+    _write(workload.project, ".stagemesh/config.json", json.dumps({"github": {"owner": "fixture", "repo": "workload"}}))
     setup = (sys.executable, "-c", f"from pathlib import Path;Path({str(marker)!r}).write_text('ran')")
     command = (sys.executable, str(script))
     executor = (
