@@ -1666,7 +1666,7 @@ def materialize_browser_review_bundle(
         bundled.append(
             {
                 **artifact,
-                "path": target.relative_to(review_path).as_posix(),
+                "path": target.relative_to(checkout).as_posix(),
             }
         )
     return {

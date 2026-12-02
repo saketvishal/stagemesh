@@ -1459,3 +1459,21 @@ def test_provider_process_cannot_record_human_browser_decision(
     monkeypatch.setenv("STAGEMESH_PROVIDER_PROCESS", "1")
     with pytest.raises(BrowserEvidenceError, match="operator decision"):
         decide_browser_evidence(store, project, TASK, "PASS", "provider tried to self-approve")
+
+
+def test_review_bundle_relative_paths_use_canonical_checkout(tmp_path: Path) -> None:
+    project, store = _setup(tmp_path)
+    try:
+        (project / 'docs/a.md').write_text('candidate\n', encoding='utf-8')
+        sha = GitWorkspace(project).commit_all('candidate')
+        store.add_candidate(TASK, sha, 'claude', durable_handoff=True)
+        _record_verified_capture(project, store, TASK, sha)
+        checkout = tmp_path / 'review-checkout'
+        checkout.mkdir()
+        alias = checkout / '..' / checkout.name
+        bundle = browser_evidence_module.materialize_browser_review_bundle(store, project, alias, TASK, sha)
+        assert bundle is not None
+        assert bundle['artifacts'][0]['path'] == '.stagemesh-review-evidence/browser/01-sources-mobile.png'
+        browser_evidence_module.verify_browser_review_bundle(alias, bundle)
+    finally:
+        store.close()
