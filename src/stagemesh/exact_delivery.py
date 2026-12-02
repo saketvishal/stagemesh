@@ -88,13 +88,16 @@ def current_policy(store: Store, task: str, candidate: str, base: str, project: 
     from .config import load_config
     from .contracts import bound_contract_from_record
     from .fast_forward import landing_evidence_problem
-    from .workload_preflight import require_frozen_workload_selection, preflight_workload, workload_identity, task_admission_problem
+    from .workload_preflight import frozen_workload_selection_problem, preflight_workload, workload_identity, task_admission_problem
 
     root = project_root(store, project)
     if root is None:
         raise ExactDeliveryError("delivery_project_missing")
-    require_frozen_workload_selection(root, store, task)
-    selection = workload_identity(preflight_workload(root, store), task)
+    report = preflight_workload(root, store)
+    problem = frozen_workload_selection_problem(root, store, task, report=report)
+    if problem:
+        raise ExactDeliveryError(problem)
+    selection = workload_identity(report, task)
     if selection is None:
         raise ExactDeliveryError("delivery_workload_missing")
     problem = landing_evidence_problem(store, task, candidate, root)
@@ -107,7 +110,7 @@ def current_policy(store: Store, task: str, candidate: str, base: str, project: 
     if not config.github.owner or not config.github.repo:
         raise ExactDeliveryError("delivery_repository_missing")
     bound = bound_contract_from_record(dict(store.contract_binding(task, candidate)))
-    problem = task_admission_problem(root, store, task, bound.contract)
+    problem = task_admission_problem(root, store, task, bound.contract, report=report)
     if problem:
         raise ExactDeliveryError("delivery_contract_scope_changed")
     return {

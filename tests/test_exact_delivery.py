@@ -264,7 +264,7 @@ def test_unconfigured_legacy_publication_stays_available(tmp_path):
     assert "delivery_policy" not in json.loads(row[0])
 
 
-def test_real_frozen_workload_and_contract_bind_external_delivery(tmp_path):
+def test_real_frozen_workload_and_contract_bind_external_delivery(tmp_path, monkeypatch):
     from autonomy_support import add_passing_evidence, contract_binding_args
     from test_run_ready import _register_workload_task
     from test_workload_preflight import _full_fixture
@@ -297,7 +297,20 @@ def test_real_frozen_workload_and_contract_bind_external_delivery(tmp_path):
     store.advance_task(task, Stage.DONE)
     config = {"github": {"owner": "o", "repo": "r"}, "merging": {"required_checks": ["check"], "check_app_id": 42}}
     (fixture.project / ".stagemesh/config.json").write_text(json.dumps(config), encoding="utf-8")
-    policy = exact_delivery.prepare_publication(store, task, candidate, "main")
+    import importlib
+    admission = importlib.import_module("stagemesh.workload_preflight")
+    real_preflight = admission.preflight_workload
+    reads = []
+    def changed_second_read(*args, **kwargs):
+        report = real_preflight(*args, **kwargs)
+        reads.append(report)
+        if len(reads) == 2:
+            report["snapshot_digest"] = "e" * 64
+        return report
+    with monkeypatch.context() as scoped:
+        scoped.setattr(admission, "preflight_workload", changed_second_read)
+        policy = exact_delivery.prepare_publication(store, task, candidate, "main")
+    assert len(reads) == 1  # The published digest must come from the verified report.
     assert policy["workload_selection_digest"] == exact_delivery.digest({"task_id": task, **selection})
     assert policy["contract_binding"] == binding
     record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
