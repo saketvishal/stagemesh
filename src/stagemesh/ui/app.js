@@ -751,6 +751,26 @@
     ].join(" | ");
   }
 
+  function efficiencySummary(efficiency) {
+    const usage = efficiency.usage || {}, elapsed = efficiency.invocation_elapsed || {};
+    const known = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : "unknown";
+    const coverage = usage.field_coverage || {};
+    const fields = ["input", "output", "cached_input"].map((field) => {
+      const counts = coverage[field] || {};
+      return field.replaceAll("_", " ") + " " + known(usage[field]) + " (" + known(counts.calls_reporting) + " reported, " + known(counts.calls_unknown) + " unknown)";
+    });
+    return [
+      efficiency.scope || "bounded recent sample", "provider attempts " + known(efficiency.provider_attempts),
+      "failed " + known(efficiency.failed_provider_attempts),
+      "checks " + known(efficiency.checks_executed) + " run / " + known(efficiency.checks_reused) + " reused",
+      "provider-reported " + fields.join(", "),
+      "provider-reported cost " + (efficiency.provider_reported_cost ?? efficiency.billing_cost ?? "UNKNOWN"),
+      "observed invocation sum " + known(elapsed.sum_seconds ?? efficiency.provider_seconds) + " seconds (not wall time)",
+      "duration samples " + known(elapsed.sample_count) + ", missing " + known(elapsed.missing_count ?? efficiency.provider_duration_unknown),
+      "p50 " + known(elapsed.p50_seconds) + " seconds (min 2), p95 " + known(elapsed.p95_seconds) + " seconds (nearest rank, min 20)",
+    ].join(" | ");
+  }
+
   function taskCell(row, taskId) {
     const target = cell(row, "");
     if (!taskId) { target.textContent = "-"; return target; }
@@ -825,14 +845,7 @@
       if (item.execution_id) reason.append(" ", executionButton(item.execution_id, "Inspect execution"));
     }
     const efficiency = snapshot.sections.efficiency[0] || {};
-    const usage = efficiency.usage || {};
-    $("efficiency-summary").textContent = [
-      efficiency.scope, "provider attempts " + (efficiency.provider_attempts ?? "unknown"),
-      "failed " + (efficiency.failed_provider_attempts ?? "unknown"),
-      "checks " + (efficiency.checks_executed ?? "unknown") + " run / " + (efficiency.checks_reused ?? "unknown") + " reused",
-      usage.calls_reporting ? "provider-reported input " + usage.input + ", output " + usage.output : "provider usage unknown",
-      "billing cost " + efficiency.billing_cost,
-    ].join(" | ");
+    $("efficiency-summary").textContent = efficiencySummary(efficiency);
     for (const item of snapshot.sections.provider_selections) {
       const row = $("selection-rows").insertRow(); taskCell(row, item.task_id);
       cell(row, item.stage); cell(row, item.policy); cell(row, item.order.join(" -> "));

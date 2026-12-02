@@ -669,8 +669,10 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
             amount = _safe_text(item.get("amount"), 80)
             if (
                 currency is not None
+                and currency == item.get("currency")
                 and re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", currency)
                 and amount is not None
+                and amount == item.get("amount")
                 and re.fullmatch(r"\d+(?:\.\d+)?", amount)
             ):
                 safe_costs.append({"currency": currency, "amount": amount})
@@ -701,6 +703,32 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
     }
     safe_efficiency["usage"]["costs"] = safe_costs
     safe_efficiency["usage"]["cost_comparable"] = bool(usage.get("cost_comparable"))
+    elapsed = efficiency.get("invocation_elapsed")
+    elapsed = elapsed if isinstance(elapsed, Mapping) else {}
+    safe_elapsed = {}
+    for key in ("sample_count", "missing_count", "sum_seconds", "p50_seconds", "p95_seconds"):
+        value = _safe_number(elapsed.get(key))
+        if value is not None and (value < 0 or (key.endswith("count") and not isinstance(value, int))):
+            value = None
+        safe_elapsed[key] = value
+    safe_elapsed.update(minimum_samples={"p50": 2, "p95": 20}, p95_method="nearest_rank")
+    safe_efficiency["invocation_elapsed"] = safe_elapsed
+    coverage = usage.get("field_coverage")
+    coverage = coverage if isinstance(coverage, Mapping) else {}
+    safe_efficiency["usage"]["field_coverage"] = {}
+    for field in ("input", "output", "cached_input"):
+        row = coverage.get(field)
+        row = row if isinstance(row, Mapping) else {}
+        safe_efficiency["usage"]["field_coverage"][field] = {
+            key: value if type(value := row.get(key)) is int and value >= 0 else None
+            for key in ("calls_reporting", "calls_unknown")
+        }
+    cost_summary = ", ".join(f"{item['amount']} {item['currency']}" for item in safe_costs) or "UNKNOWN"
+    omitted_groups = len(raw_costs) - len(safe_costs) if isinstance(raw_costs, list) else 0
+    if omitted_groups:
+        group_label = "group" if omitted_groups == 1 else "groups"
+        cost_summary += f" ({omitted_groups} currency {group_label} omitted)"
+    safe_efficiency["provider_reported_cost"] = cost_summary
     body_sections: dict[str, list[dict[str, Any]]] = {
         "attention": [
             {

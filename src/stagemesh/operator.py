@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .block_kinds import BlockKind
 from .delivery_state import DELIVERY_UNBLOCKED, EXTERNALLY_BLOCKED
-from .efficiency import usage_totals
+from .efficiency import invocation_elapsed, usage_totals
 from .execution_ownership import recovery_identity_state, tree_cleanup_state
 from .external_evidence import external_evidence_records
 from .observability import health
@@ -296,7 +296,7 @@ def _recent_efficiency_row(store: Store) -> Mapping[str, object]:
         "SELECT started_at, updated_at FROM executions WHERE kind='VALIDATION' AND status!='RUNNING' "
         "ORDER BY updated_at DESC, rowid DESC LIMIT ?", (RECENT_METRIC_LIMIT,)
     ).fetchall()
-    durations = [call["duration_seconds"] for call in calls if isinstance(call.get("duration_seconds"), (int, float))]
+    elapsed = invocation_elapsed(calls)
     usage = usage_totals(calls)
     billing_cost = (
         "UNKNOWN"
@@ -309,13 +309,15 @@ def _recent_efficiency_row(store: Store) -> Mapping[str, object]:
         "attempts_by_purpose": dict(Counter(str(call.get("purpose") or "unknown") for call in calls)),
         "failed_provider_attempts": sum(call.get("outcome") in ("failed", "timeout") for call in calls),
         "provider_outcome_unknown": sum(call.get("outcome") not in ("succeeded", "failed", "timeout") for call in calls),
-        "provider_seconds": round(sum(durations), 3) if durations else None,
-        "provider_duration_unknown": len(calls) - len(durations),
+        "provider_seconds": elapsed["sum_seconds"],
+        "provider_duration_unknown": elapsed["missing_count"],
+        "invocation_elapsed": elapsed,
         "checks_executed": ran,
         "checks_reused": reused,
         "validation_seconds": round(sum(max(0.0, row["updated_at"] - row["started_at"]) for row in validations), 3),
         "usage": usage,
         "billing_cost": billing_cost,
+        "provider_reported_cost": billing_cost,
         "billing_cost_comparable": usage["cost_comparable"],
     }
 
