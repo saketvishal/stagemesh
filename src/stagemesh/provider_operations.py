@@ -116,7 +116,9 @@ def _input(value: object) -> OperationInputs:
 
 def _history(store: Store) -> list[JsonObject]:
     try:
+        from .provider_review_operations import review_authorizations
         _authorizations(store)
+        review_authorizations(store)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise OperationRefusal('operation_authorization_invalid') from exc
     records: list[JsonObject] = []
@@ -480,6 +482,9 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id):
         raise OperationRefusal('operation_input_authorization_required')
+    if inputs.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
+        from .provider_review_operations import authorize_review_repair
+        return authorize_review_repair(store, inputs, latest, history)
     if old.role != 'IMPLEMENT' or inputs.role != 'IMPLEMENT' or old.candidate_sha == inputs.candidate_sha:
         raise OperationRefusal('operation_input_authorization_required')
     if replace(old, candidate_sha=inputs.candidate_sha, authorization_digest=None) != replace(inputs, authorization_digest=None):
@@ -573,6 +578,10 @@ def _authorizations(store: Store) -> list[JsonObject]:
 
 def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject]) -> None:
     current = _input(value['inputs'])
+    if current.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
+        from .provider_review_operations import validate_review_transition
+        validate_review_transition(store, value, records)
+        return
     matching = [r for r in _authorizations(store) if r['receipt_digest'] == current.authorization_digest]
     if len(matching) != 1:
         raise OperationRefusal('operation_input_authorization_required')
