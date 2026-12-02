@@ -323,6 +323,65 @@ def candidate_admission_problem(
     return candidate_operation_problem(project, baseline_sha, candidate_sha, expected)
 
 
+def candidate_workflow_findings(
+    project: Path, store: SourceStateStore, task_id: str,
+    baseline_sha: str | None, candidate_sha: str,
+) -> list[dict[str, object]]:
+    """Check the declared static route in the exact candidate, not hosted execution."""
+    report = preflight_workload(project, store)
+    problem = frozen_workload_selection_problem(project, store, task_id, report)
+    problem = problem or task_admission_problem(project, store, task_id, report=report)
+    if problem:
+        raise WorkloadPreflightError("workflow_selection", problem)
+    if not report.get("configured"):
+        return []
+    selected = workload_identity(report, task_id)
+    if selected is None or selected["base_revision"] != baseline_sha:
+        raise WorkloadPreflightError("workflow_selection", "workflow baseline differs from selection")
+    snapshot, digest = _read_snapshot(_snapshot_path(project, None))
+    if digest != selected["snapshot_digest"]:
+        raise WorkloadPreflightError("workflow_selection", "workflow snapshot changed during validation")
+    change = next(item for item in _changes(snapshot["changes"]) if item.task_id == task_id)
+    if change.task_type != "workflow":
+        return []
+    assert change.capability is not None
+    capability = change.capability
+    workflow = str(capability["workflow"])
+    admissions = report["admissions"]
+    assert isinstance(admissions, dict)
+    operations = admissions[task_id]["operations"]
+    findings = _candidate_workflow_route(project, candidate_sha, workflow, capability, selected)
+    if findings and not any(item["path"] == workflow and item["operation"] in {"create", "modify"} for item in operations):
+        raise WorkloadPreflightError("workflow_scope", "declared workflow has no writable repair scope")
+    return findings
+
+
+def _candidate_workflow_route(
+    project: Path, candidate_sha: str, workflow: str,
+    capability: Mapping[str, object], selected: dict[str, str],
+) -> list[dict[str, object]]:
+    _revision(candidate_sha, "workflow candidate")
+    git = GitWorkspace(project)
+    resolved = git.run("--no-replace-objects", "rev-parse", "--verify", f"{candidate_sha}^{{commit}}").stdout.strip()
+    if resolved != candidate_sha:
+        raise WorkloadPreflightError("workflow_candidate", "workflow candidate is not an exact commit")
+    try:
+        body = _base_text(project, candidate_sha, workflow, "workflow_missing")
+    except WorkloadPreflightError:
+        body = ""
+    job, step, head_ref = (str(capability[key]) for key in ("job", "step", "head_ref"))
+    if _workflow_evidence_route(body, job, step, head_ref):
+        return []
+    return [{
+        "code": "scoped_workflow_unverified", "severity": "error", "path": workflow,
+        "message": f"Candidate workflow lacks the declared static route for job {job}, step {step}.",
+        "workflow_proof": {
+            "version": 1, "workflow": workflow, "job": job, "step": step,
+            "head_ref": head_ref, "candidate_sha": candidate_sha, "selection": selected,
+        },
+    }]
+
+
 def _snapshot_path(root: Path, value: Path | None) -> Path:
     path = (
         (root / DEFAULT_SNAPSHOT)
@@ -1153,6 +1212,11 @@ def _workflow_evidence_route(body: str, job: str, step: str, head_ref: str) -> b
         if line and not line.startswith("    "):
             break
         job_lines.append(line)
+    # This bounded verifier cannot prove arbitrary conditions or tolerated failures.
+    # Reject them in the selected job rather than treating a disabled route as proof.
+    if any(re.match(r"\s*(?:-\s*)?[\"']?(?:if|continue-on-error)[\"']?\s*:", line)
+           for line in job_lines):
+        return False
     for index, line in enumerate(job_lines):
         if re.fullmatch(rf"\s+-\s+name:\s*{re.escape(step)}\s*", line):
             step_lines = job_lines[index + 1 :]

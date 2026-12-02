@@ -464,9 +464,9 @@ def _ensure_executed_planning_owned(
         revision_count = automatic_planning_revision_count(
             store, task_id, frozen_spec.digest
         )
+        revision_evidence = _revision_evidence(store, project, task_id, frozen_existing)
         if (
-            frozen_existing.challenge.verdict == "revise"
-            and not frozen_existing.challenge.required_decisions
+            revision_evidence is not None
             and revision_count < MAX_AUTOMATIC_PLANNING_REVISIONS
         ):
             providers = (
@@ -481,7 +481,7 @@ def _ensure_executed_planning_owned(
                 store, project, task_id, baseline_sha, providers, "planner_revision",
                 _planner_revision_prompt(
                     task_id, str(task["title"]), frozen_spec.canonical_json,
-                    frozen_existing.canonical_json, contract_json,
+                    revision_evidence, contract_json,
                 ),
                 lambda _adapter, payload: _freeze_planner(payload, contract_hash, baseline_sha, project),
                 protocol_role="planner", pool=pool,
@@ -552,7 +552,7 @@ def _ensure_executed_planning_owned(
     )
     _write_new(challenge_path, frozen_challenge.canonical_json)
     if (
-        frozen_challenge.challenge.verdict == "revise"
+        (frozen_challenge.challenge.verdict == "revise" or frozen_challenge.challenge.decision_requests)
         and not frozen_challenge.challenge.required_decisions
     ):
         _ensure_executed_planning_owned(
@@ -565,6 +565,32 @@ def _ensure_executed_planning_owned(
             config,
             pool,
         )
+
+
+def _revision_evidence(store, project, task_id, frozen):
+    challenge = frozen.challenge
+    if challenge.required_decisions:
+        return None
+    if challenge.verdict == "revise":
+        return frozen.canonical_json
+    if not challenge.decision_requests:
+        return None
+    try:
+        receipt = provider_planning_operations.prepare_answered_revision(store, project, task_id, frozen)
+    except provider_operations.OperationRefusal as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+    if receipt is None:
+        return None
+    return (frozen.canonical_json + "\nStageMesh verified answers from frozen approved records. "
+            "Revise the plan using these facts; they are not approval of the plan.\n"
+            + json.dumps(receipt["answers"], sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def _recheck_planning_decisions(store, project, task_id, purpose):
+    if purpose == "planner_revision":
+        frozen = freeze_planning_challenge(load_planning_challenge(project, task_id))
+        if _revision_evidence(store, project, task_id, frozen) is None:
+            raise PlanningExecutionError("planning_answer_not_authorized", "Planning revision evidence is no longer applicable")
 
 
 def _migrate_legacy_challenge(
@@ -709,7 +735,7 @@ def _restore_completed_revision(store: Store, project: Path, task: str, baseline
     if spec is None or challenge is None or approval is not None:
         return
     frozen = freeze_planning_challenge(challenge)
-    if frozen.challenge.verdict != 'revise' or frozen.challenge.required_decisions:
+    if (frozen.challenge.verdict != 'revise' and not frozen.challenge.decision_requests) or frozen.challenge.required_decisions:
         return
     try:
         current = provider_planning_operations.current_planning_inputs(store, project, task, 'planner_revision')
@@ -931,6 +957,7 @@ def _run_role_once(
             raise PlanningExecutionError("budget_exhausted", budget)
         _require_workload_selection(store, project, task_id)
         if operation_inputs is not None:
+            _recheck_planning_decisions(store, project, task_id, purpose)
             current = provider_planning_operations.current_planning_inputs(store, project, task_id, purpose)
             if current != operation_inputs:
                 raise PlanningExecutionError('planning_operation_inputs_changed', 'Planning authority changed before dispatch')

@@ -434,3 +434,174 @@ def execute_tool_recovery(
     if failure:
         result["failure"] = failure
     return result
+
+
+WORKFLOW_REPAIR_EVENT = "task.workflow_repair_reserved"
+WORKFLOW_PROOF_FAILURE = "scoped_workflow_unverified"
+
+
+def workflow_proof_finding(payload: object) -> dict[str, object] | None:
+    """Only a typed failure enters this component; prose never grants a repair."""
+    from .provider_operations import OperationRefusal
+    from .scope_manifest import literal_path
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("findings"), list):
+        return None
+    findings = [item for item in payload["findings"]
+                if isinstance(item, dict) and item.get("code") == WORKFLOW_PROOF_FAILURE]
+    if not findings:
+        return None
+    if len(findings) != 1:
+        raise OperationRefusal("workflow_repair_finding_ambiguous")
+    finding = findings[0]
+    path, message = finding.get("path"), finding.get("message")
+    if (not isinstance(path, str) or not literal_path(path)
+            or not path.startswith(".github/workflows/")
+            or not isinstance(message, str) or not message.strip() or len(message) > 2000):
+        raise OperationRefusal("workflow_repair_finding_invalid")
+    result: dict[str, object] = {"code": WORKFLOW_PROOF_FAILURE, "path": path, "message": message}
+    if "workflow_proof" in finding:
+        result["workflow_proof"] = _workflow_proof(finding["workflow_proof"], path)
+    return result
+
+
+def _workflow_proof(proof: object, path: str) -> dict[str, object]:
+    from .provider_operations import OperationRefusal, _hex
+
+    fields = {"version", "workflow", "job", "step", "head_ref", "candidate_sha", "selection"}
+    if (not isinstance(proof, dict) or set(proof) != fields
+            or type(proof["version"]) is not int or proof["version"] != 1
+            or proof["workflow"] != path or not _hex(proof["candidate_sha"], (40, 64))
+            or proof["head_ref"] != "${{ github.event.pull_request.head.sha }}"
+            or any(not isinstance(proof[key], str) or not proof[key].strip()
+                   or len(proof[key]) > 1000 for key in ("job", "step"))):
+        raise OperationRefusal("workflow_repair_proof_invalid")
+    selected = proof["selection"]
+    if (not isinstance(selected, dict)
+            or set(selected) != {"snapshot_digest", "base_revision", "change_id", "manifest_blob"}
+            or not _hex(selected["snapshot_digest"])
+            or any(not _hex(selected[key], (40, 64)) for key in ("base_revision", "manifest_blob"))
+            or not isinstance(selected["change_id"], str) or not selected["change_id"].strip()):
+        raise OperationRefusal("workflow_repair_proof_invalid")
+    return proof
+
+
+def _verify_workflow_finding(store: Store, project: Path, task: str, candidate: str,
+                             baseline: str, finding: dict[str, object]) -> None:
+    from .git import GitError
+    from .provider_operations import OperationRefusal
+    from .workload_preflight import WorkloadPreflightError, candidate_workflow_findings
+
+    try:
+        expected = workflow_proof_finding({"findings": candidate_workflow_findings(
+            project, store, task, baseline, candidate,
+        )})
+    except (WorkloadPreflightError, GitError, OSError) as exc:
+        raise OperationRefusal("workflow_repair_proof_unverified") from exc
+    if (expected is None or "workflow_proof" not in finding
+            or any(finding.get(key) != expected.get(key) for key in ("code", "path", "workflow_proof"))):
+        raise OperationRefusal("workflow_repair_proof_changed")
+
+
+def reserve_workflow_repair(
+    store: Store, project: Path, task: str, candidate: str, payload: dict[str, object],
+    finding: dict[str, object], maximum: int, publish: Callable[[str], object],
+) -> None:
+    """Atomically debit and publish one targeted repair; reopening cannot spend it twice."""
+    from dataclasses import asdict
+    from .provider_operations import (
+        OperationRefusal, _digest, current_implementation_inputs, recovery_problem,
+    )
+
+    with store.conn.atomic():
+        if problem := recovery_problem(store, task_id=task, project=project):
+            raise OperationRefusal(problem)
+        inputs = current_implementation_inputs(store, project, task)
+        if inputs is None:
+            raise OperationRefusal("workflow_repair_authority_missing")
+        if (inputs.candidate_sha != candidate or payload.get("contract_hash") != inputs.contract_digest
+                or payload.get("baseline_sha") != inputs.baseline_sha):
+            raise OperationRefusal("workflow_repair_authority_changed")
+        if inputs.workload_digest is not None or "workflow_proof" in finding:
+            _verify_workflow_finding(store, project, task, candidate, inputs.baseline_sha, finding)
+        authority = asdict(inputs)
+        authority.pop("candidate_sha")
+        authority.pop("authorization_digest")
+        identity = {"authority": authority, "finding": {k: finding[k] for k in ("code", "path")}}
+        key = _digest(identity)
+        matches = [receipt for receipt in _workflow_repair_receipts(store, task) if receipt["key"] == key]
+        if len(matches) > 1:
+            raise OperationRefusal("workflow_repair_receipt_duplicate")
+        if matches:
+            receipt = matches[0]
+            row = store.conn.execute(
+                "SELECT tr.*,ra.state AS retry_state,ra.task_id AS retry_task,ra.kind AS retry_kind FROM task_remediations tr "
+                "LEFT JOIN retry_attempts ra ON ra.retry_event_id=tr.retry_event_id WHERE tr.id=?",
+                (receipt["remediation_id"],),
+            ).fetchone()
+            if (row is None or row["task_id"] != task or row["stage"] != "VALIDATE"
+                    or row["candidate_sha"] != receipt["candidate_sha"] or row["retry_state"] is None
+                    or row["retry_task"] != task or row["retry_kind"] != "remediation"):
+                raise OperationRefusal("workflow_repair_publication_unproven")
+            if (candidate != receipt["candidate_sha"] or row["cleared"]
+                    or row["retry_state"] not in {"QUEUED", "CLAIMED", "RUNNING"}):
+                raise OperationRefusal("workflow_repair_exhausted")
+            return
+        if store.task_remediation_count(task, "VALIDATE") >= maximum:
+            raise OperationRefusal("workflow_repair_exhausted")
+        remediation = store.add_task_remediation(task, "VALIDATE", candidate)
+        receipt = dict(version=1, task_id=task, key=key, identity=identity,
+                       candidate_sha=candidate, remediation_id=remediation, finding=finding)
+        receipt["digest"] = _digest(receipt)
+        store.add_audit_event(WORKFLOW_REPAIR_EVENT, receipt)
+        publish(remediation)
+
+
+def _workflow_repair_receipts(store: Store, task: str) -> list[dict[str, object]]:
+    from .provider_operations import OperationRefusal, _digest, _unique
+
+    matches = []
+    for row in store.task_audit_events(WORKFLOW_REPAIR_EVENT, task):
+        try:
+            receipt = json.loads(row["payload"], object_pairs_hook=_unique)
+            fields = {"version", "task_id", "key", "identity", "candidate_sha", "remediation_id", "finding", "digest"}
+            if (not isinstance(receipt, dict) or set(receipt) != fields
+                    or type(receipt["version"]) is not int or receipt["version"] != 1
+                    or receipt["task_id"] != task
+                    or receipt["digest"] != _digest({k: v for k, v in receipt.items() if k != "digest"})
+                    or receipt["key"] != _digest(receipt["identity"])):
+                raise ValueError("receipt")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise OperationRefusal("workflow_repair_receipt_invalid") from exc
+        _validate_workflow_repair_receipt(receipt, task)
+        matches.append(receipt)
+    return matches
+
+
+def _validate_workflow_repair_receipt(receipt: dict[str, object], task: str) -> None:
+    from .provider_operations import OperationInputs, OperationRefusal, _digest, _input
+
+    try:
+        identity = receipt["identity"]
+        if not isinstance(identity, dict) or set(identity) != {"authority", "finding"}:
+            raise ValueError("identity")
+        authority = identity["authority"]
+        fields = set(OperationInputs.__dataclass_fields__) - {"candidate_sha", "authorization_digest"}
+        if not isinstance(authority, dict) or set(authority) != fields:
+            raise ValueError("authority")
+        inputs = _input({**authority, "candidate_sha": receipt["candidate_sha"],
+                         "authorization_digest": None})
+        finding = workflow_proof_finding({"findings": [receipt["finding"]]})
+        proof = finding.get("workflow_proof") if finding else None
+        if inputs.workload_digest is not None or proof is not None:
+            if (not isinstance(proof, dict) or proof["candidate_sha"] != inputs.candidate_sha
+                    or proof["selection"]["base_revision"] != inputs.baseline_sha
+                    or _digest({"task_id": task, **proof["selection"]}) != inputs.workload_digest):
+                raise ValueError("proof binding")
+        if (inputs.task_id != task or inputs.role != "IMPLEMENT" or finding is None
+                or receipt["finding"] != finding
+                or identity["finding"] != {k: finding[k] for k in ("code", "path")}
+                or not isinstance(receipt["remediation_id"], str) or not receipt["remediation_id"]):
+            raise ValueError("binding")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise OperationRefusal("workflow_repair_receipt_invalid") from exc

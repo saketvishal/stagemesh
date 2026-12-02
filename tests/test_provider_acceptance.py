@@ -46,6 +46,262 @@ def _read_pid_when_ready(path: Path, timeout: float = 3.0) -> int:
     raise AssertionError(f"provider did not publish a complete PID to {path}")
 
 
+def _dispatch_receipt(store, adapter, **changes):
+    payload = LiveProviderSmokeResult(
+        "PASS", adapter.name, ExecutionStatus.SUCCEEDED, "a" * 40,
+        True, True, True, True, True, True, None,
+        command_fingerprints={stage: provider_command_fingerprint(adapter, stage) for stage in ("code", "review")},
+    ).to_payload()
+    payload.update(changes)
+    store.add_audit_event("provider.live_acceptance", payload)
+    return payload
+
+
+@pytest.mark.parametrize("defect", ["missing", "stale", "future", "partial", "cross_stage", "command", "cancelled", "unknown", "wrong_provider", "malformed_status", "timed_out"])
+def test_dispatch_readiness_requires_current_exact_stage_proof(tmp_path, defect):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    changes = {
+        "stale": {"checked_at": time.time() - DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS - 10},
+        "future": {"checked_at": time.time() + 100},
+        "cross_stage": {"implementation_checked": False},
+        "command": {"command_fingerprints": {"code": "a" * 64}},
+        "cancelled": {"failure_reason": "provider_smoke_cancelled"},
+        "unknown": {"execution_status": "UNKNOWN"},
+        "wrong_provider": {"provider": "other"},
+        "malformed_status": {"status": []},
+        "timed_out": {"timed_out": True},
+    }
+    try:
+        if defect == "partial":
+            store.add_audit_event("provider.live_acceptance", {"provider": adapter.name, "implementation_ready": True})
+        elif defect != "missing":
+            _dispatch_receipt(store, adapter, **changes.get(defect, {}))
+        with pytest.raises(OperationRefusal, match="provider_qualification_"):
+            acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter)
+        assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("raw", ['{"provider":"synthetic","provider":"other"}', '{invalid', '[]'])
+def test_dispatch_readiness_does_not_fall_back_past_corrupt_receipt(tmp_path, raw):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    try:
+        _dispatch_receipt(store, adapter)
+        store.conn.execute("INSERT INTO audit_events VALUES (?,?,?,?)",
+                           ("bad-receipt", "provider.live_acceptance", raw, time.time() + 1))
+        store.conn.commit()
+        with pytest.raises(OperationRefusal, match="provider_qualification_invalid"):
+            acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter)
+    finally:
+        store.close()
+
+
+def test_dispatch_readiness_accepts_proved_stage_when_other_stage_failed(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    try:
+        _dispatch_receipt(store, adapter, status="FAIL", execution_status="FAILED", review_ready=False,
+                          review_json_ok=False, failure_reason="invalid_review_json")
+        assert acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter)["status"] == "PASS"
+    finally:
+        store.close()
+
+
+def test_dispatch_qualification_rechecks_receipt_and_binds_reserved_identity(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh import provider_operations as operations
+    from stagemesh.review_identity import command_snapshot
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    store.upsert_task("work", source="github", source_id="1")
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    inputs = operations.OperationInputs("1", "org/repo", "a" * 40, "b" * 64, "c" * 64,
+                                       "IMPLEMENT", None, None, None, None)
+    try:
+        _dispatch_receipt(store, adapter)
+        proof = acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter)
+        intent = operations.reserve_attempt(store, inputs, claim_id=None,
+                                             command=command_snapshot(adapter.name, adapter.command))
+        _dispatch_receipt(store, adapter, checked_at=0)
+        with pytest.raises(operations.OperationRefusal, match="provider_qualification_"):
+            acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability="code")
+        assert list(store.task_audit_events("provider.dispatch_qualification", "1")) == []
+        _dispatch_receipt(store, adapter)
+        receipt = acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability="code")
+        assert receipt["intent_digest"] == intent.intent_digest
+        assert receipt["operation_digest"] == inputs.operation_digest
+        assert receipt["execution_id"] == intent.execution_id
+        assert receipt["inputs"] == dict(operations.asdict(inputs))
+        assert receipt["command_fingerprint"] == proof["command_fingerprint"]
+        assert receipt["permission"] == receipt["session"] == receipt["usage"] == "NOT_VERIFIED"
+        reopened = Store(store.db_path)
+        try:
+            persisted = json.loads(next(iter(reopened.task_audit_events("provider.dispatch_qualification", "1")))["payload"])
+            assert persisted == receipt
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
+def test_dispatch_qualification_cannot_reuse_base_alias_for_changed_effective_command(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh import provider_operations as operations
+    from stagemesh.review_identity import command_snapshot
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    store.upsert_task("work", source="github", source_id="1")
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    inputs = operations.OperationInputs("1", "org/repo", "a" * 40, "b" * 64, "c" * 64,
+                                       "IMPLEMENT", None, None, None, None)
+    try:
+        _dispatch_receipt(store, adapter)
+        intent = operations.reserve_attempt(store, inputs, claim_id=None,
+            command=command_snapshot(adapter.name, (*adapter.command, "--different-config"), (adapter.command,)))
+        with pytest.raises(operations.OperationRefusal, match="provider_qualification_command_changed"):
+            acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability="code")
+        assert list(store.task_audit_events("provider.dispatch_qualification", "1")) == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("relative_path", [False, True])
+@pytest.mark.parametrize("same_target_aliases", [False, True])
+def test_dispatch_readiness_rejects_executable_rebound_by_launch_directory(tmp_path, monkeypatch, relative_path, same_target_aliases):
+    import os
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    source, launch = tmp_path / "coordinator", tmp_path / "checkout"
+    name = "synthetic.exe" if os.name == "nt" else "synthetic"
+    for root in (source, launch):
+        (root / "bin").mkdir(parents=True)
+        executable = root / "bin" / name
+        executable.write_text("synthetic executable identity only")
+        executable.chmod(0o755)
+    if same_target_aliases:
+        original_resolve = Path.resolve
+        target = Path(sys.executable).resolve()
+        aliases = {source / "bin" / name, launch / "bin" / name}
+
+        def resolve(path, *args, **kwargs):
+            return target if path.absolute() in aliases else original_resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.chdir(source)
+    monkeypatch.setenv("PATH", "bin")
+    adapter = RuntimeCommandAdapter("synthetic", ((str(Path("bin") / name) if relative_path else name),))
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    try:
+        _dispatch_receipt(store, adapter)
+        with pytest.raises(OperationRefusal, match="provider_qualification_command_changed"):
+            acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter, launch_cwd=launch)
+        assert list(store.task_audit_events("provider.dispatch_qualification", "1")) == []
+    finally:
+        store.close()
+
+
+def test_dispatch_readiness_absolute_executable_survives_different_launch_directory(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    try:
+        _dispatch_receipt(store, adapter)
+        proof = acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter, launch_cwd=tmp_path)
+        assert proof["executable"] == str(Path(sys.executable).resolve())
+    finally:
+        store.close()
+
+
+def test_dispatch_readiness_freezes_one_executable_resolution(tmp_path, monkeypatch):
+    from stagemesh import provider_acceptance as acceptance
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    try:
+        _dispatch_receipt(store, adapter)
+        calls = []
+
+        def changing_resolution(token, directory):
+            calls.append((token, directory))
+            return sys.executable if len(calls) == 1 else str(tmp_path / "unqualified.exe")
+
+        monkeypatch.setattr(acceptance, "_dispatch_executable", changing_resolution)
+        proof = acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter, launch_cwd=tmp_path)
+        assert len(calls) == 1
+        assert proof["executable"] == str(Path(sys.executable).resolve())
+    finally:
+        store.close()
+
+
+def test_dispatch_readiness_preserves_executable_alias_invocation(tmp_path, monkeypatch):
+    from stagemesh import provider_acceptance as acceptance
+
+    alias = tmp_path / "environment-python.exe"
+    resolved = Path(sys.executable).resolve()
+    original_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        return resolved if path == alias else original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(acceptance, "_dispatch_executable", lambda *_: str(alias))
+    monkeypatch.setattr(Path, "resolve", resolve)
+    adapter = RuntimeCommandAdapter("synthetic", (str(alias), "-c", "pass"))
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    try:
+        _dispatch_receipt(store, adapter)
+        proof = acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter, launch_cwd=tmp_path)
+        assert proof["executable"] == str(resolved)
+        assert proof["launch_executable"] == str(alias)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("capability", ["code", "review"])
+def test_dispatch_readiness_old_fingerprint_requires_explicit_requalification(tmp_path, capability):
+    import hashlib
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    store = Store(tmp_path / "dispatch.db")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    old_identity = {"version": 1, "capability": capability, "argv": list(adapter.command),
+                    "executable": str(Path(sys.executable).resolve())}
+    old_digest = hashlib.sha256(json.dumps(old_identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    try:
+        _dispatch_receipt(store, adapter, command_fingerprints={capability: old_digest})
+        before = list(store.conn.iterdump())
+        with pytest.raises(OperationRefusal, match="provider_qualification_command_changed"):
+            acceptance.require_dispatch_readiness(store, adapter.name, capability, adapter=adapter, launch_cwd=tmp_path)
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+
 def test_pid_reader_does_not_treat_file_creation_as_a_completed_write(tmp_path: Path) -> None:
     path = tmp_path / "provider.pid"
     path.touch()

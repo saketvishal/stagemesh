@@ -2,7 +2,8 @@
 import json
 
 import pytest
-from test_provider_pool import Rig, TASK
+from test_provider_acceptance import _dispatch_receipt
+from test_provider_pool import TASK, Rig
 
 from stagemesh import provider_operations, providers
 from stagemesh.diagnosis import TOOL_RECOVERY_EVENT
@@ -10,12 +11,83 @@ from stagemesh.domain import ExecutionStatus
 from stagemesh.provider_operations import OperationInputs
 
 
-def bind_inputs(monkeypatch, rig):
+def bind_inputs(monkeypatch, rig, *, readiness=True):
     def current(store, project, task):
         bound = store.task_contract(task)
         return OperationInputs(task, 'org/repo', rig.base, bound['digest'], 'c'*64,
                                'IMPLEMENT', None, None, None, None)
     monkeypatch.setattr(provider_operations, 'current_implementation_inputs', current)
+    if readiness:
+        for adapter in rig.pool.adapters.values():
+            _dispatch_receipt(rig.store, adapter)
+
+
+@pytest.mark.parametrize('runtime', [False, True])
+def test_protected_dispatch_without_readiness_cannot_launch(tmp_path, monkeypatch, runtime):
+    from stagemesh.execution import SubprocessExecutor
+
+    rig = Rig(tmp_path, {'first': 'ok'})
+    bind_inputs(monkeypatch, rig, readiness=False)
+    adapter = rig.pool.adapters['first']
+    executor = adapter if runtime else SubprocessExecutor(adapter.command, name=adapter.name)
+    popen = providers.subprocess.Popen
+
+    def no_provider(argv, *args, **kwargs):
+        if tuple(argv) == adapter.command:
+            pytest.fail('protected provider started without readiness evidence')
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(providers.subprocess, 'Popen', no_provider)
+    try:
+        result = executor.run(rig.store, TASK, None, rig.project)
+        assert result.failure_reason == 'provider_qualification_missing'
+        assert list(rig.store.task_audit_events(provider_operations.EVENT, TASK)) == []
+    finally:
+        rig.store.close()
+
+
+@pytest.mark.parametrize('runtime', [False, True])
+def test_readiness_invalidation_after_reservation_is_proved_not_started(tmp_path, monkeypatch, runtime):
+    from stagemesh.execution import SubprocessExecutor
+
+    rig = Rig(tmp_path, {'first': 'ok'})
+    bind_inputs(monkeypatch, rig)
+    adapter = rig.pool.adapters['first']
+    executor = adapter if runtime else SubprocessExecutor(adapter.command, name=adapter.name)
+    reserve = provider_operations.reserve_attempt
+
+    def invalidate(*args, **kwargs):
+        intent = reserve(*args, **kwargs)
+        _dispatch_receipt(rig.store, executor, checked_at=0)
+        return intent
+
+    monkeypatch.setattr(provider_operations, 'reserve_attempt', invalidate)
+    try:
+        result = executor.run(rig.store, TASK, None, rig.project)
+        assert result.failure_reason == 'provider_qualification_stale'
+        history = [json.loads(row['payload']) for row in rig.store.task_audit_events(provider_operations.EVENT, TASK)]
+        assert [row['status'] for row in history if row['event'] == 'terminal'] == ['NOT_STARTED']
+        assert not any(row['event'] == 'process' for row in history)
+        assert list(rig.store.task_audit_events('provider.dispatch_qualification', TASK)) == []
+    finally:
+        rig.store.close()
+
+
+def test_missing_receipt_does_not_prevent_independently_qualified_fallback(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {'unqualified': 'ok', 'qualified': 'ok'})
+    bind_inputs(monkeypatch, rig, readiness=False)
+    _dispatch_receipt(rig.store, rig.pool.adapters['qualified'])
+    try:
+        rig.tick(2)
+        assert rig.store.latest_candidate(TASK)['produced_by'] == 'qualified'
+        history = [json.loads(row['payload']) for row in rig.store.task_audit_events(provider_operations.EVENT, TASK)]
+        intents = [row for row in history if row['event'] == 'intent']
+        assert len(intents) == 1 and intents[0]['attempt'] == 1
+        assert intents[0]['command']['provider'] == 'qualified'
+        qualifications = [json.loads(row['payload']) for row in rig.store.task_audit_events('provider.dispatch_qualification', TASK)]
+        assert [row['provider'] for row in qualifications] == ['qualified']
+    finally:
+        rig.store.close()
 
 
 def test_fallback_pool_has_two_total_starts_with_committed_intents(tmp_path, monkeypatch):
@@ -29,6 +101,10 @@ def test_fallback_pool_has_two_total_starts_with_committed_intents(tmp_path, mon
         assert not rig.store.conn.in_transaction
         execution = rig.store.conn.execute('SELECT * FROM executions WHERE id=?', (intent['execution_id'],)).fetchone()
         assert execution['status'] == ExecutionStatus.RUNNING
+        qualification = json.loads(list(rig.store.task_audit_events('provider.dispatch_qualification', TASK))[-1]['payload'])
+        assert qualification['intent_digest'] == intent['digest']
+        assert qualification['execution_id'] == intent['execution_id']
+        assert qualification['provider'] == intent['command']['provider']
         starts.append(intent)
         return launch(*args, **kwargs)
     monkeypatch.setattr(providers, '_launch_provider_process', observed)
@@ -81,6 +157,7 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
         providers.RuntimeCommandAdapter('first', command, recovery_setup_actions=(('missing_dependency', setup),))
         if runtime else SubprocessExecutor(command, name='first', recovery_setup_actions={'missing_dependency': list(setup)})
     )
+    _dispatch_receipt(rig.store, adapter)
     popen = providers.subprocess.Popen
 
     def interrupted(argv, *args, **kwargs):
@@ -245,6 +322,7 @@ def test_bare_subprocess_executor_cannot_reset_budget_by_changing_command(tmp_pa
         results = []
         for provider in ('first', 'second', 'third'):
             executor = SubprocessExecutor((sys.executable, str(tmp_path / 'provider.py'), 'weekly-limit', provider))
+            _dispatch_receipt(rig.store, executor)
             results.append(executor.run(rig.store, TASK, claim, rig.project))
         assert results[-1].failure_reason == 'operation_exhausted'
         intents = [json.loads(row[0]) for row in rig.store.conn.execute("SELECT payload FROM audit_events WHERE event_type=?", (provider_operations.EVENT,))]
@@ -351,6 +429,7 @@ def test_provable_no_start_failures_do_not_exhaust_started_process_budget(tmp_pa
     claim = rig.store.acquire_claim(TASK, 'worker')
     command = (sys.executable, str(tmp_path / 'provider.py'), 'ok', 'first')
     adapter = providers.RuntimeCommandAdapter('first', command) if adapter_kind == 'runtime' else SubprocessExecutor(command)
+    _dispatch_receipt(rig.store, adapter)
     original = subprocess.Popen
     refused = []
     def unavailable(argv, *args, **kwargs):

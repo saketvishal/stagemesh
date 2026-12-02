@@ -1329,7 +1329,7 @@ class Coordinator:
         kind = {Stage.VALIDATE: EvidenceKind.VALIDATION, Stage.REVIEW: EvidenceKind.REVIEW,
                 Stage.INTEGRATE: EvidenceKind.INTEGRATION}[failed_stage]
         evidence = self.store.conn.execute(
-            "SELECT payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? ORDER BY rowid DESC LIMIT 1",
+            "SELECT status,payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? ORDER BY rowid DESC LIMIT 1",
             (task_id, sha, kind),
         ).fetchone()
         if evidence is not None:
@@ -1364,6 +1364,8 @@ class Coordinator:
         if judgment_reason([str(f["message"]) for f in findings]) is not None:
             # A finding that says a decision is needed is not repaired by more attempts: ask the question now, not after the budget.
             return self._on_remediation_exhausted(task_id, sha, failed_stage, findings, None, "judgment_required")
+        if self._targeted_workflow_repair(task_id, sha, failed_stage, evidence, findings):
+            return 1
         diagnosis = self._diagnose(task_id, sha)
         if diagnosis is not None and self._auto_rebaseline(task_id, diagnosis):
             return 1
@@ -1400,6 +1402,29 @@ class Coordinator:
             return self._on_remediation_exhausted(task_id, sha, failed_stage, findings, diagnosis, "remediation_budget_exhausted")
         remediation_id = self.store.add_task_remediation(task_id, str(failed_stage), sha)
         return self._queue_remediation(task_id, sha, failed_stage, findings, remediation_id)
+
+    def _targeted_workflow_repair(self, task_id, sha, stage, evidence, findings) -> bool:
+        if stage is not Stage.VALIDATE or evidence is None or evidence["status"] != EvidenceStatus.FAILED:
+            return False
+        from .provider_operations import OperationRefusal
+        from .remediation import reserve_workflow_repair, workflow_proof_finding
+
+        try:
+            payload = _loads(evidence["payload"])
+            finding = workflow_proof_finding(payload)
+            if finding is None:
+                return False
+            reserve_workflow_repair(
+                self.store, self.project, task_id, sha, payload, finding,
+                self.remediation_policy.max_attempts,
+                lambda identity: self._queue_remediation(task_id, sha, stage, findings, identity),
+            )
+        except OperationRefusal as exc:
+            record_block(self.store, task_id, BlockKind.POLICY_SAFETY,
+                f"Targeted workflow repair refused: {exc.code}; exact candidate and findings retained.",
+                stage=str(stage), candidate_sha=sha,
+                detail={"failure_code": exc.code, "next_owner": "engineering"})
+        return True
 
     def _reroute_evidence_remediation(self, task_id: str) -> bool:
         latest = self.store.latest_task_remediation(task_id)

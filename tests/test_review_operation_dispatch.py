@@ -2,7 +2,8 @@
 import json
 
 import pytest
-from test_provider_pool import Rig, TASK, IMPLEMENT, REVIEW
+from test_provider_acceptance import _dispatch_receipt
+from test_provider_pool import IMPLEMENT, REVIEW, TASK, Rig
 
 from stagemesh import provider_operations, provider_review_operations, providers
 from stagemesh.config import AdverseReviewPolicy
@@ -16,10 +17,35 @@ def bind_review_inputs(monkeypatch, rig):
         return provider_operations.OperationInputs(task,'org/repo',rig.base,bound['digest'],'c'*64,
                                                    role,candidate,None,None,None)
     monkeypatch.setattr(provider_review_operations, 'current_review_inputs', current)
+    for adapter in rig.pool.adapters.values():
+        _dispatch_receipt(rig.store, adapter)
 
 
 def events(store, event='provider.operation'):
     return [json.loads(row[0]) for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (event,))]
+
+
+@pytest.mark.parametrize('role', ['normal', 'adverse'])
+def test_governed_review_requires_own_stage_readiness_before_intent(tmp_path, monkeypatch, role):
+    from stagemesh.provider_operations import OperationRefusal
+
+    rig = Rig(tmp_path, {'impl': 'ok', 'reviewer': 'ok'}, pools={IMPLEMENT: ('impl',), REVIEW: ('reviewer',)})
+    try:
+        rig.tick(3)
+        candidate = rig.store.latest_candidate(TASK)['sha']
+        bind_review_inputs(monkeypatch, rig)
+        adapter = rig.pool.adapters['reviewer']
+        _dispatch_receipt(rig.store, adapter, review_checked=False)
+        token = provider_review_operations.enter_review(rig.store, rig.project, TASK, candidate, role)
+        try:
+            with pytest.raises(OperationRefusal, match='provider_qualification_stage_unproven'):
+                provider_review_operations.reserve_review(rig.store, rig.project, TASK, candidate,
+                    command_snapshot(adapter.name, adapter.command), adapter=adapter)
+            assert events(rig.store) == []
+        finally:
+            provider_review_operations.leave_review(token)
+    finally:
+        rig.store.close()
 
 
 @pytest.mark.parametrize("conflict", ["provider", "command", "unverified_implementation"])
@@ -95,6 +121,10 @@ def test_normal_and_adverse_review_have_separate_code_owned_operations(tmp_path,
         assert [row['inputs']['role'] for row in intents]==['REVIEW_NORMAL','REVIEW_ADVERSE']
         assert len({row['operation_digest'] for row in intents})==2
         assert [row['attempt'] for row in intents]==[1,1]
+        qualifications = events(rig.store, 'provider.dispatch_qualification')
+        assert {row['intent_digest'] for row in qualifications} == {row['digest'] for row in intents}
+        assert {row['provider'] for row in qualifications} == {'normal', 'adverse'}
+        assert all(row['implementation_identity']['provider'] == 'impl' for row in qualifications)
         assert all(row['status']=='SUCCEEDED' for row in events(rig.store) if row['event']=='terminal')
     finally:
         rig.store.close()

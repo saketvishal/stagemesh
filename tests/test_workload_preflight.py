@@ -1079,6 +1079,9 @@ def test_tool_setup_refuses_workload_changed_by_initial_attempt(
         RuntimeCommandAdapter("test-provider", command, recovery_setup_actions=(("missing_dependency", setup),))
         if runtime else SubprocessExecutor(list(command), recovery_setup_actions={"missing_dependency": list(setup)})
     )
+    from test_provider_acceptance import _dispatch_receipt
+
+    _dispatch_receipt(workload.store, executor)
     with pytest.raises(WorkloadPreflightError) as refused:
         executor.run(workload.store, "task-0", None, workload.project)
     assert refused.value.code == "workload_selection_changed"
