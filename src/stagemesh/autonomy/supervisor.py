@@ -1078,6 +1078,11 @@ class Supervisor:
     # --- recovery policy (K) and destructive operations (L) -----------------------------------------------------------------------------
 
     def _assess_execution(self, task_id: str, execution_id: str, age_seconds: float) -> AutonomyDecision:
+        from ..provider_operations import recovery_problem
+        problem = recovery_problem(self.store, execution_id=execution_id)
+        if problem is not None:
+            return AutonomyDecision(Condition.EXECUTION_IDENTITY_UNKNOWN, "provider-operation/v1", Action.HOLD_FAIL_CLOSED,
+                task_id, observed={"execution": execution_id}, detail={"reason": problem, "automatic_replacement_allowed": False})
         saved = self.store.execution_process_identity(execution_id)
         state = classify_process(saved, process_identity(saved.pid))
         execution = self.store.conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
@@ -1113,6 +1118,9 @@ class Supervisor:
 
     def _fence(self, task_id: str, execution_id: str) -> dict[str, object]:
         """Preserve the old worktree untouched, release the claim without declaring death, continue on a new worktree generation."""
+        from ..provider_operations import recovery_problem
+        if problem := recovery_problem(self.store, execution_id=execution_id):
+            raise ValueError(problem)
         execution = self.store.conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
         if execution_tree_unresolved(execution):
             raise ValueError(tree_description(execution) + " cleanup unconfirmed; replacement refused")

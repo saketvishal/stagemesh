@@ -322,6 +322,8 @@ class RuntimeCommandAdapter:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=str(exc))
 
     def _execute_owned(self, store: Store, task_id: str, claim_id: str | None, project: Path, lease: WorkspaceLease) -> ExecutionResult:
+        from . import provider_operations
+
         run_path = lease.path
         baseline_sha = record_task_baseline(store, task_id, run_path)
         try:
@@ -474,6 +476,13 @@ class RuntimeCommandAdapter:
             from .workload_preflight import require_frozen_workload_selection
 
             require_frozen_workload_selection(project, store, task_id)
+            operation = None
+            try:
+                operation_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
+                if operation_inputs is not None:
+                    operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
+            except provider_operations.OperationRefusal as exc:
+                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code)
             try:
                 attempt_proc, temporary_settings = _launch_provider_process(
                     command,
@@ -489,6 +498,8 @@ class RuntimeCommandAdapter:
                     **popen_session_kwargs(),
                 )
             except ProviderValidationError:
+                if operation is not None:
+                    provider_operations.cancel_unstarted(store, operation, result=AGY_SETTINGS_UNAVAILABLE)
                 return None, ExecutionResult(
                     ExecutionStatus.FAILED,
                     capacity_failure=True,
@@ -496,18 +507,25 @@ class RuntimeCommandAdapter:
                 )
             except FileNotFoundError as exc:
                 is_capacity, launch_reason = classify_failure(1, exc=exc)
+                if operation is not None:
+                    provider_operations.cancel_unstarted(store, operation, result=launch_reason)
                 return None, ExecutionResult(
                     ExecutionStatus.FAILED, capacity_failure=is_capacity, failure_reason=launch_reason
                 )
-            attempt_execution_id: str | None = None
+            attempt_execution_id: str | None = operation.execution_id if operation is not None else None
+            attempt_cleanup_confirmed = False
             attempt_call: CallRecorder | None = None
             try:
                 identity = popen_identity(attempt_proc)
-                attempt_execution_id = store.start_execution(
-                    task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
-                    pid=identity.pid, process_create_time=identity.create_time, boot_id=identity.boot_id,
-                    executable=identity.executable,
-                )
+                if operation is not None:
+                    provider_operations.bind_process(store, operation, pid=identity.pid,
+                        process_create_time=identity.create_time, boot_id=identity.boot_id, executable=identity.executable)
+                else:
+                    attempt_execution_id = store.start_execution(
+                        task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
+                        pid=identity.pid, process_create_time=identity.create_time, boot_id=identity.boot_id,
+                        executable=identity.executable,
+                    )
                 store.add_audit_event(
                     "agent_policy.activated",
                     {
@@ -528,6 +546,7 @@ class RuntimeCommandAdapter:
                 out, err, attempt_timed_out = communicate_bounded(
                     attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
                 )
+                attempt_cleanup_confirmed = True
                 attempt_call.observe(out, err)
                 lease.after_agent()
             except Exception as exc:
@@ -535,7 +554,9 @@ class RuntimeCommandAdapter:
                 if attempt_call is not None:
                     attempt_call.finish("failed", failure)
                 if attempt_execution_id is not None:
-                    store.finish_execution(attempt_execution_id, ExecutionStatus.FAILED, result=failure)
+                    provider_operations.finish_execution(store, attempt_execution_id,
+                        ExecutionStatus.UNKNOWN if operation is not None and not (attempt_cleanup_confirmed or (isinstance(exc, OperatorStopRequested) and exc.cleanup_complete)) else ExecutionStatus.FAILED,
+                        result=failure)
                 raise
             finally:
                 _remove_temporary_provider_settings(temporary_settings)
@@ -555,7 +576,7 @@ class RuntimeCommandAdapter:
                 _proc, execution_id, call, stdout, stderr, timed_out, code = attempt
                 if not timed_out and _missing_provider_tool_host(stderr):
                     call.finish("failed", "provider_unavailable")
-                    store.finish_execution(execution_id, ExecutionStatus.FAILED, result="provider_unavailable")
+                    provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result="provider_unavailable")
                     output, _ = capacity_evidence("", stderr)
                     return ExecutionResult(
                         ExecutionStatus.FAILED, capacity_failure=True,
@@ -574,7 +595,7 @@ class RuntimeCommandAdapter:
                     store, task_id, execution_id, configured_command, run_path,
                     code, audit_stdout, stderr, reason, timed_out, self.recovery_actions(),
                 )
-                store.finish_execution(execution_id, ExecutionStatus.FAILED, result=reason)
+                provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
                 plan = evidence.get("recovery") if isinstance(evidence, dict) else None
                 if not retried and isinstance(plan, dict) and plan.get("action") in {"retry_once", "setup"}:
                     if budget_refusal := _provider_budget_refusal(store, task_id, project):
@@ -659,12 +680,12 @@ class RuntimeCommandAdapter:
                                 )
                                 lease.after_agent()
                             except Exception as exc:
-                                store.finish_execution(
+                                provider_operations.finish_execution(store,
                                     setup_execution_id, ExecutionStatus.FAILED, result=_execution_result(exc)
                                 )
                                 raise
                             setup_ok = not setup_timed_out and setup_proc.returncode == 0
-                            store.finish_execution(
+                            provider_operations.finish_execution(store,
                                 setup_execution_id,
                                 ExecutionStatus.SUCCEEDED if setup_ok else ExecutionStatus.FAILED,
                                 result="tool_recovery_setup_succeeded" if setup_ok else "tool_recovery_setup_failed",
@@ -719,7 +740,7 @@ class RuntimeCommandAdapter:
                         },
                     )
                     call.finish("failed", CAPABILITY_EVIDENCE_MISSING)
-                    store.finish_execution(execution_id, ExecutionStatus.FAILED, result=reason)
+                    provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
                     return ExecutionResult(ExecutionStatus.FAILED, failure_reason=reason)
             mcp_observation = None
             if mcp_requested:
@@ -750,7 +771,7 @@ class RuntimeCommandAdapter:
                         },
                     )
                     call.finish("failed", CAPABILITY_POLICY_VIOLATION)
-                    store.finish_execution(execution_id, ExecutionStatus.FAILED, result=reason)
+                    provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
                     return ExecutionResult(ExecutionStatus.FAILED, failure_reason=reason)
                 if mcp_observation.missing:
                     missing = ", ".join(mcp_observation.missing)
@@ -769,7 +790,7 @@ class RuntimeCommandAdapter:
                         },
                     )
                     call.finish("failed", CAPABILITY_EVIDENCE_MISSING)
-                    store.finish_execution(execution_id, ExecutionStatus.FAILED, result=reason)
+                    provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
                     return ExecutionResult(ExecutionStatus.FAILED, failure_reason=reason)
             sha = commit_implementation_candidate(
                 store,
@@ -797,7 +818,7 @@ class RuntimeCommandAdapter:
                     output = f"structured provider events: {event_count}; " + "; ".join(summaries)
                 failure_reason = _provider_permission_denial(stdout, stderr) or NO_IMPLEMENTATION_CHANGE
                 call.finish("failed", failure_reason)
-                store.finish_execution(execution_id, ExecutionStatus.FAILED, result=failure_reason)
+                provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=failure_reason)
                 return ExecutionResult(
                     ExecutionStatus.FAILED,
                     failure_reason=failure_reason,
@@ -807,11 +828,15 @@ class RuntimeCommandAdapter:
             record_implementation_identity(store, task_id, sha, execution_id, command_identity)
             lease.seal(sha)
             call.finish("succeeded", candidate=sha)
-            store.finish_execution(execution_id, ExecutionStatus.SUCCEEDED, sha)
+            provider_operations.finish_execution(store, execution_id, ExecutionStatus.SUCCEEDED, sha)
             return ExecutionResult(ExecutionStatus.SUCCEEDED, sha, durable_handoff=True)
         except Exception as exc:
             call.finish("failed", _execution_result(exc))
-            store.finish_execution(execution_id, ExecutionStatus.FAILED, result=_execution_result(exc))
+            # Recovery may fail after the provider attempt was already terminalized.
+            # Preserve that receipt and propagate the recovery failure unchanged.
+            row = store.conn.execute("SELECT status FROM executions WHERE id=?", (execution_id,)).fetchone()
+            if row is not None and row["status"] == ExecutionStatus.RUNNING:
+                provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=_execution_result(exc))
             if _is_external_workspace_mutation(exc):
                 return ExecutionResult(ExecutionStatus.FAILED, failure_reason=EXTERNAL_WORKSPACE_MUTATION)
             raise

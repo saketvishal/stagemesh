@@ -538,6 +538,8 @@ class SubprocessExecutor(Executor):
         )
 
     def _run_owned(self, store, task_id, claim_id, project, task, lease, build_prompt) -> ExecutionResult:  # type: ignore[no-untyped-def]
+        from . import provider_operations
+
         run_path = lease.path
         baseline_sha = record_task_baseline(store, task_id, run_path)
         try:
@@ -556,6 +558,13 @@ class SubprocessExecutor(Executor):
             from .workload_preflight import require_frozen_workload_selection
 
             require_frozen_workload_selection(project, store, task_id)
+            operation = None
+            try:
+                operation_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
+                if operation_inputs is not None:
+                    operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
+            except provider_operations.OperationRefusal as exc:
+                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code)
             try:
                 proc = subprocess.Popen(
                     configured_command,
@@ -571,34 +580,39 @@ class SubprocessExecutor(Executor):
                 )
             except FileNotFoundError as exc:
                 is_capacity, launch_reason = classify_failure(1, exc=exc)
+                if operation is not None:
+                    provider_operations.cancel_unstarted(store, operation, result=launch_reason)
                 return None, ExecutionResult(
                     ExecutionStatus.FAILED,
                     capacity_failure=is_capacity,
                     failure_reason=launch_reason,
                 )
             ident = popen_identity(proc)
-            attempt_execution_id = store.start_execution(
-                task_id=task_id,
-                claim_id=claim_id,
-                kind=ExecutionKind.IMPLEMENTATION,
-                actor=self.name,
-                pid=ident.pid,
-                process_create_time=ident.create_time,
-                boot_id=ident.boot_id,
-                executable=ident.executable,
-            )
+            if operation is not None:
+                provider_operations.bind_process(store, operation, pid=ident.pid,
+                    process_create_time=ident.create_time, boot_id=ident.boot_id, executable=ident.executable)
+                attempt_execution_id = operation.execution_id
+            else:
+                attempt_execution_id = store.start_execution(
+                    task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
+                    pid=ident.pid, process_create_time=ident.create_time, boot_id=ident.boot_id, executable=ident.executable,
+                )
             lease.bind_execution(attempt_execution_id)
             attempt_call = CallRecorder(store, task_id, "remediation" if remediation else "implementation", self.name)
+            attempt_cleanup_confirmed = False
             try:
                 out, err, attempt_timed_out = communicate_bounded(
                     proc, task_prompt, provider_timeout_seconds(self.timeout_seconds)
                 )
+                attempt_cleanup_confirmed = True
                 attempt_call.observe(out, err)
                 lease.after_agent()
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"[:200]
                 attempt_call.finish("failed", failure)
-                store.finish_execution(attempt_execution_id, ExecutionStatus.FAILED, result=failure)
+                provider_operations.finish_execution(store, attempt_execution_id,
+                    ExecutionStatus.UNKNOWN if operation is not None and not (attempt_cleanup_confirmed or (isinstance(exc, OperatorStopRequested) and exc.cleanup_complete)) else ExecutionStatus.FAILED,
+                    result=failure)
                 raise
             return (attempt_execution_id, attempt_call, out, err, attempt_timed_out, proc.returncode), None
 
@@ -620,7 +634,7 @@ class SubprocessExecutor(Executor):
             evidence = self._record_tool_evidence(
                 store, task_id, execution_id, run_path, code, stdout, stderr, reason, timed_out
             )
-            store.finish_execution(execution_id, ExecutionStatus.FAILED, result=reason)
+            provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
             plan = evidence.get("recovery") if isinstance(evidence, dict) else None
             if not retried and isinstance(plan, dict) and plan.get("action") == "retry_once":
                 if refusal := provider_budget_refusal(store, task_id, project):
@@ -702,14 +716,14 @@ class SubprocessExecutor(Executor):
                         )
                         lease.after_agent()
                     except Exception as exc:
-                        store.finish_execution(
+                        provider_operations.finish_execution(store,
                             setup_execution_id,
                             ExecutionStatus.FAILED,
                             result=f"{type(exc).__name__}: {exc}"[:200],
                         )
                         raise
                     setup_ok = not setup_timed_out and setup_proc.returncode == 0
-                    store.finish_execution(
+                    provider_operations.finish_execution(store,
                         setup_execution_id,
                         ExecutionStatus.SUCCEEDED if setup_ok else ExecutionStatus.FAILED,
                         result="tool_recovery_setup_succeeded" if setup_ok else "tool_recovery_setup_failed",
@@ -759,11 +773,11 @@ class SubprocessExecutor(Executor):
         )
         if sha is None:
             call.finish("failed", NO_IMPLEMENTATION_CHANGE)
-            store.finish_execution(execution_id, ExecutionStatus.FAILED, result=NO_IMPLEMENTATION_CHANGE)
+            provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=NO_IMPLEMENTATION_CHANGE)
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=NO_IMPLEMENTATION_CHANGE)
         store.add_candidate(task_id, sha, self.name, durable_handoff=True)
         record_implementation_identity(store, task_id, sha, execution_id, command_identity)
         lease.seal(sha)
         call.finish("succeeded", candidate=sha)
-        store.finish_execution(execution_id, ExecutionStatus.SUCCEEDED, sha)
+        provider_operations.finish_execution(store, execution_id, ExecutionStatus.SUCCEEDED, sha)
         return ExecutionResult(ExecutionStatus.SUCCEEDED, sha, durable_handoff=True)

@@ -490,7 +490,8 @@ class Coordinator:
             except OperatorStopRequested as exc:
                 if not exc.cleanup_complete:
                     execution = self.store.latest_execution_for_claim(claim_id)
-                    if execution is not None:
+                    from .provider_operations import recovery_problem
+                    if execution is not None and recovery_problem(self.store, execution_id=str(execution["id"])) is None:
                         self.store.retain_execution_for_cleanup(str(execution["id"]), str(exc))
                     raise
                 execution = self.store.latest_execution_for_claim(claim_id)
@@ -986,6 +987,9 @@ class Coordinator:
 
     def _implementation_may_still_run(self, task_id: str) -> bool:
         """True when a prior implementation process is LIVE or of UNKNOWN state; lease expiry is not proof of death."""
+        from .provider_operations import recovery_problem
+        if recovery_problem(self.store, task_id=task_id) is not None:
+            return True
         for execution in self.store.running_executions():
             if execution["task_id"] != task_id or execution["kind"] != "IMPLEMENTATION":
                 continue
@@ -1011,6 +1015,9 @@ class Coordinator:
         provider_attempts: list | None = None,
         provider_output: str | None = None,
     ) -> None:
+        from .provider_operations import recovery_problem
+        if recovery_problem(self.store, task_id=task_id) is not None:
+            return
         execution = self.store.latest_execution_for_claim(claim_id)
         if execution is not None and execution["status"] == ExecutionStatus.RUNNING:
             # The executor call has returned or raised, so its provider is no longer ours to wait on.
