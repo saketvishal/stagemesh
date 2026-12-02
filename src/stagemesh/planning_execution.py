@@ -530,9 +530,11 @@ def _ensure_executed_planning_owned(
         _challenger_prompt(
             task_id, frozen_spec.canonical_json, contract_json,
             automatic_planning_revision_count(store, task_id, frozen_spec.digest),
+            typed_requests=pool is not None,
         ),
         lambda adapter, payload: _freeze_challenge(
-            payload, frozen_spec.digest, str(planner["provider"]), adapter.name
+            payload, frozen_spec.digest, str(planner["provider"]), adapter.name,
+            typed_requests=pool is not None,
         ),
         protocol_role="challenger", pool=pool,
     )
@@ -545,7 +547,7 @@ def _ensure_executed_planning_owned(
         frozen_challenge.digest,
         execution,
         planning_spec_hash=frozen_spec.digest,
-        review_protocol_version=PLANNING_CHALLENGE_REVIEW_PROTOCOL_VERSION,
+        review_protocol_version=3 if frozen_challenge.version == 2 else PLANNING_CHALLENGE_REVIEW_PROTOCOL_VERSION,
     )
     _write_new(challenge_path, frozen_challenge.canonical_json)
     if (
@@ -1088,6 +1090,8 @@ def _challenger_prompt(
     planning_json: str,
     contract_json: str,
     revision_round: int = 0,
+    *,
+    typed_requests: bool = False,
 ) -> str:
     allowed_kinds = ", ".join(CHALLENGE_FINDING_KINDS)
     convergence = ""
@@ -1110,6 +1114,14 @@ def _challenger_prompt(
         "or governance choice that changes the implementation plan. "
         "Do not edit files. Reply with one JSON object and no progress text containing verdict "
         "(accept, revise, or needs-human-decision), findings (kind/summary objects), and required_decisions (list). "
+        + (
+            "Include decision_requests as a list of objects with exactly key and requirement_id. "
+            "Use only keys and requirements identified in the approved specification. Do not invent keys "
+            "or duplicate a typed request in required_decisions. For accept, all three lists must be empty. "
+            "For revise, give findings only. For needs-human-decision, give a typed request or a free-text question. "
+            if typed_requests else ""
+        )
+        +
         f"Every finding kind must be exactly one of: {allowed_kinds}. "
         f"Return at most {MAX_ITEMS} findings and keep every finding summary to "
         f"{MAX_TEXT_CHARS} characters or fewer. The complete canonical JSON must fit "
@@ -1201,8 +1213,12 @@ def _freeze_challenge(
     planning_spec_hash: str,
     planner_provider: str,
     challenger_provider: str,
+    *,
+    typed_requests: bool = False,
 ) -> Any:
     allowed = {"verdict", "findings", "required_decisions"}
+    if typed_requests:
+        allowed.add("decision_requests")
     unknown = set(payload) - allowed
     if unknown:
         raise PlanningExecutionError(
@@ -1211,7 +1227,7 @@ def _freeze_challenge(
             + ", ".join(sorted(map(str, unknown))),
         )
     challenge_payload = {
-        "version": 1,
+        "version": 2 if typed_requests else 1,
         "planning_spec_hash": planning_spec_hash,
         "planner_provider": planner_provider,
         "challenger_provider": challenger_provider,
@@ -1219,6 +1235,8 @@ def _freeze_challenge(
         "findings": _bounded_challenge_findings(payload.get("findings", [])),
         "required_decisions": payload.get("required_decisions", []),
     }
+    if typed_requests:
+        challenge_payload["decision_requests"] = payload.get("decision_requests", [])
     try:
         return fit_provider_planning_challenge(challenge_payload)
     except PlanningSpecError as exc:
