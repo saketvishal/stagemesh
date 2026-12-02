@@ -57,6 +57,7 @@ from .integration_recovery import (
 )
 from .lifecycle import evidence_allows_advance
 from .outbound_lifecycle import outcomes, sync_outbound_outcomes
+from .objective_delivery import check_objective_delivery
 from .persistence import Store
 from .process_identity import classify_process, process_identity
 from .provider_pool import pool_exhaustion_evidence
@@ -194,6 +195,15 @@ class Coordinator:
         self.outbound_sync = outbound_sync
         self.outbound_sources = outbound_sources
         self.last_approval_refusals: list[dict[str, Any]] = []
+        self.last_objective_refusals: list[dict[str, Any]] = []
+
+    def _objective_refused(self, task_id: str, candidate_sha: str | None, boundary: str) -> bool:
+        decision = check_objective_delivery(self.store, self.project, task_id, candidate_sha or "", boundary=boundary)
+        if decision is None or decision.allowed:
+            return False
+        self.last_objective_refusals.append({"task_id": task_id, "candidate_sha": candidate_sha, "reason": decision.reason,
+                                             "detail": decision.detail, "owner": decision.owner, "receipt_digest": decision.receipt_digest})
+        return True
 
     def _approval_refused(
         self,
@@ -291,6 +301,7 @@ class Coordinator:
         self.recover()
         self.last_execution_refusals: list[dict[str, Any]] = []
         self.last_approval_refusals = []
+        self.last_objective_refusals = []
         progressed = 0
         before = outcomes(self._selected_tasks()) if self.outbound_sync is not None else {}
         for task in self._selected_tasks():
@@ -513,6 +524,8 @@ class Coordinator:
                 self.store.release_claim(claim_id)
                 if self.guard is not None:
                     self.guard.execution_finished(task_id)
+                if self._objective_refused(task_id, result.candidate_sha, "delivery"):
+                    return 0
                 self.store.advance_task(task_id, Stage.DONE)
                 record_audit(
                     self.store,
@@ -906,6 +919,8 @@ class Coordinator:
                 return 0  # review infrastructure failure or unsatisfied independence: stay in REVIEW, no remediation
             return 0
         if stage is Stage.INTEGRATE:
+            if self._objective_refused(task_id, sha, "integration"):
+                return 0
             if self._approval_refused(task_id, BOUNDARY_INTEGRATION, candidate_sha=sha):
                 return 0  # stays in INTEGRATE with its candidate, evidence and worktree intact
             if self.adverse_policy is not None:
@@ -1109,6 +1124,8 @@ class Coordinator:
         return False
 
     def _advance_with_evidence(self, task_id: str, stage: Stage, sha: str, kind: EvidenceKind, contract_hash: str) -> int:
+        if kind is EvidenceKind.INTEGRATION and self._objective_refused(task_id, sha, "delivery"):
+            return 0
         if not self.store.has_bound_evidence(task_id, sha, kind, contract_hash, EvidenceStatus.PASSED):
             return 0
         if kind is EvidenceKind.INTEGRATION and not self._integration_durable(task_id, sha):

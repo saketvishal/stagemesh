@@ -737,6 +737,11 @@ class GitHubOutboundSync(OutboundSync):
 
         from . import exact_delivery
 
+        from .objective_delivery import objective_delivery_problem
+
+        latest = self.store.latest_candidate(task_id)
+        if objective_delivery_problem(self.store, task_id, str(latest["sha"]) if latest else None):
+            return False
         strict = exact_delivery.required(self.store, task_id)
         if not strict and task_delivery(self.store, task_id).state == "MERGED":
             return True
@@ -844,7 +849,7 @@ class GitHubOutboundSync(OutboundSync):
             )
         except (ValueError, TypeError, KeyError):
             return False
-        return exact_delivery.verified_merge(self.store, task_id, candidate) if strict else True
+        return task_delivery(self.store, task_id).state == "MERGED"
 
     def _github_approver(self) -> str | None:
         prefix, separator, value = str(self.approver_id or "").partition(":")
@@ -886,7 +891,19 @@ class GitHubOutboundSync(OutboundSync):
             )
         )
 
+    def _objective_outbound_refusal(self, issue_number: str, candidate_sha: str) -> str | None:
+        from .objective_delivery import objective_delivery_problem
+
+        tasks = self.store.conn.execute("SELECT id FROM tasks WHERE source='github' AND source_id=?", (issue_number,)).fetchall()
+        for task in tasks:
+            problem = objective_delivery_problem(self.store, str(task["id"]), candidate_sha)
+            if problem:
+                return self.publish("github", issue_number, "OBJECTIVE_BLOCKED", {"candidate_sha": candidate_sha, "reason": problem, "owner": "design_requirements"})
+        return None
+
     def publish_done(self, issue_number: str, candidate_sha: str) -> str:
+        if refusal := self._objective_outbound_refusal(issue_number, candidate_sha):
+            return refusal
         retry = RetryRegistry(self.store)
         key = f"github:{issue_number}:outbound"
         decision = retry.decision(key)
@@ -906,9 +923,15 @@ class GitHubOutboundSync(OutboundSync):
                 label.status,
                 {"candidate_sha": candidate_sha, "label": label.status},
             )
+        if refusal := self._objective_outbound_refusal(issue_number, candidate_sha):
+            return refusal
         comment = self.client.comment_issue(
             issue_number, f"StageMesh integrated candidate `{candidate_sha}`.")
+        if refusal := self._objective_outbound_refusal(issue_number, candidate_sha):
+            return refusal
         close = self.client.close_issue(issue_number) if comment.status == "OK" else comment
+        if refusal := self._objective_outbound_refusal(issue_number, candidate_sha):
+            return refusal
         status = "OK" if comment.status == "OK" and close.status == "OK" else close.status
         if status == "OK":
             retry.record_success(key)

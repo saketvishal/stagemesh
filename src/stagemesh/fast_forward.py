@@ -18,6 +18,7 @@ from .autonomy.supervisor import Supervisor
 from .concurrency import IntegrationLock
 from .contracts import ContractError, bound_contract_from_record
 from .git import GitWorkspace, validate_destructive_reason
+from .objective_delivery import objective_delivery_problem
 from .queue_control import QueueStopControl
 from .review import independent_review_verified
 from .spec_planning import BOUNDARY_PROMOTION, check_accountable_approval, record_promotion_evidence
@@ -41,7 +42,7 @@ def promotion_approval_problem(store, task_id, sha, project=None, *, record=Fals
         if db_path.parent.name != ".stagemesh":
             return None
         project = db_path.parent.parent
-    decision = check_accountable_approval(store, Path(project), task_id, BOUNDARY_PROMOTION, candidate_sha=sha)
+    decision = check_accountable_approval(store, Path(project), task_id, BOUNDARY_PROMOTION, candidate_sha=sha, record_refusal=record)
     if decision is None:
         return None
     if not decision.allowed:
@@ -53,6 +54,9 @@ def promotion_approval_problem(store, task_id, sha, project=None, *, record=Fals
 
 def landing_evidence_problem(store, task_id, sha, project=None, *, record_promotion=False):
     """Only the latest exact-bound successful evidence can authorize a landing."""
+    problem = objective_delivery_problem(store, task_id, sha, project, record=record_promotion)
+    if problem:
+        return problem
     approval_problem = promotion_approval_problem(store, task_id, sha, project, record=record_promotion)
     if approval_problem:
         return approval_problem

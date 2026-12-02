@@ -15,6 +15,7 @@ from .contracts import ContractError, _matches, changed_files
 from .domain import EvidenceStatus, ExecutionKind, Stage
 from .git import GitError, GitWorkspace
 from .integration import Integrator, _attribution_findings
+from .objective_delivery import objective_delivery_problem
 from .persistence import Store
 from .reattribution import reattribute_range
 from .review_identity import record_implementation_derivation
@@ -74,6 +75,8 @@ class SerializedIntegrator(Integrator):
 
     def integrate(self, store: Store, task_id: str, candidate_sha: str, project: Path) -> EvidenceStatus | None:  # type: ignore[override]
         with self.lock.hold(task_id):
+            if objective_delivery_problem(store, task_id, candidate_sha, project, boundary="integration"):
+                return EvidenceStatus.UNKNOWN
             self._typed_failure = None
             if self.integration_ref is not None and self._reattribute(store, task_id, candidate_sha, project):
                 return None  # sent back to VALIDATE with the same tree under the owner's identity

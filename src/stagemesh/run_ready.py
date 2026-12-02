@@ -1330,6 +1330,14 @@ def drive_task(
         except TargetSelectionError as exc:
             summary.stop_reason, summary.message = "TARGET_ERROR", str(exc)
             break
+        objective_refusals = [item for item in getattr(coordinator, "last_objective_refusals", []) if item["task_id"] == selected]
+        if objective_refusals:
+            latest = objective_refusals[-1]
+            summary.stop_reason, summary.message = f"REFUSED:{latest['reason']}", str(latest["detail"])
+            summary.detail["objective"] = latest
+            if not summary.steps:
+                summary.started = False
+            break
         approval_refusals = [
             item for item in getattr(coordinator, "last_approval_refusals", []) if item["task_id"] == selected
         ]

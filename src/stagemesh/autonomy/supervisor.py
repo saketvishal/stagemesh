@@ -17,15 +17,16 @@ from pathlib import Path
 from ..audit import record_audit
 from ..baseline import resolve_integration_ref
 from ..contract_binding import contract_for_candidate
-from ..domain import EvidenceKind, EvidenceStatus, Stage
+from ..domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus, Stage
 from ..execution_ownership import (
     execution_tree_unresolved,
     tree_description,
     validation_tree_unresolved,
 )
 from ..git import GitError
+from ..objective_delivery import objective_delivery_problem
 from ..persistence import Store
-from ..process_identity import classify_process, process_identity
+from ..process_identity import classify_process, owner_execution_fields, process_identity
 from ..review import independent_review_verified
 from ..serialized_integration import REBASED_EVENT
 from ..workspace_guard import record_supervised_move
@@ -719,6 +720,25 @@ class Supervisor:
 
     # --- capability 10: merge policy --------------------------------------------------------------------------------------------------
 
+    def _objective_refusal(self, task_id: str, candidate_sha: str | None = None) -> AutonomyDecision | None:
+        if candidate_sha is None:
+            latest = self.store.latest_candidate(task_id)
+            candidate_sha = str(latest["sha"]) if latest else None
+        problem = objective_delivery_problem(self.store, task_id, candidate_sha, self.project)
+        if problem is None:
+            return None
+        return self.record(AutonomyDecision(Condition.MERGE_POLICY_UNSATISFIED, POLICY, Action.WAIT, task_id,
+                                           {"reason": problem, "owner": "design_requirements"},
+                                           {"candidate": candidate_sha or "none"}, {"task_not_done": True}))
+
+    def _objective_landing_recovery_allowed(self, task_id: str, candidate: str | None = None) -> bool:
+        if self.post_merge_checks:
+            return False
+        if candidate is None:
+            latest = self.store.latest_candidate(task_id)
+            candidate = str(latest['sha']) if latest else None
+        return objective_delivery_problem(self.store, task_id, candidate, self.project, boundary='landing_verification') is None
+
     def evaluate_merge(
         self,
         task_id: str,
@@ -728,6 +748,9 @@ class Supervisor:
         mergeable: bool | None = None,
         fetch: bool = False,
     ) -> MergeVerdict:
+        refusal = self._objective_refusal(task_id)
+        if refusal is not None:
+            return MergeVerdict([], refusal)
         prov = self.provenance(task_id)
         ownership = load_ownership(self.store, task_id)
         mutations: list[Mutation] = []
@@ -842,6 +865,9 @@ class Supervisor:
 
     def _merge_when_ready(self, task_id: str, pr_number: int, ci: CIDiagnosis | None, method: str, remote: str | None) -> AutonomyDecision:
         assert self.pull_requests is not None
+        refusal = self._objective_refusal(task_id)
+        if refusal is not None and not self._objective_landing_recovery_allowed(task_id):
+            return refusal
         existing = self.pull_requests.get(pr_number)
         if existing is not None and existing.state is PRState.MERGED:
             # Already merged (a retry after the host merged but the landing was not yet observable): verify, never merge or refresh again.
@@ -874,6 +900,8 @@ class Supervisor:
                     )
                 )
             return self._finalize_landing(task_id, candidate, pr_number, existing.merge_commit_sha, method, remote)
+        if refusal is not None:
+            return refusal  # Recovery admits only verification of an already merged PR, never another merge.
         if remote:  # judge against the base as it is now, not as it was when this clone last looked
             fetched = self.facts.fetch_branch(remote, self._integration_branch())
             if fetched.returncode != 0:
@@ -923,6 +951,9 @@ class Supervisor:
             return verdict.decision
         if pr.head_sha != prov.candidate_sha:
             return self.record(self._pr_head_moved(task_id, pr_number, prov.candidate_sha, pr.head_sha))
+        refusal = self._objective_refusal(task_id, prov.candidate_sha)
+        if refusal is not None:
+            return refusal
         result = self.pull_requests.merge(pr_number, prov.candidate_sha, method)
         if not result.merged:
             if result.reason == "head_sha_mismatch":
@@ -937,6 +968,9 @@ class Supervisor:
     def _finalize_landing(self, task_id: str, candidate_sha: str, pr_number: int, merge_sha: str | None, method: str, remote: str | None) -> AutonomyDecision:
         """The host merged `candidate_sha`: observe the landing, verify its content, and only then record integration and DONE."""
 
+        refusal = self._objective_refusal(task_id, candidate_sha)
+        if refusal is not None and not self._objective_landing_recovery_allowed(task_id, candidate_sha):
+            return refusal
         result = MergeOutcome(True, merge_sha)
         if remote:
             fetched = self.facts.fetch_branch(remote, self._integration_branch())
@@ -952,25 +986,31 @@ class Supervisor:
                         {"fetch_error": fetched.stderr.strip()[:200], "merged": True, "retry": "run again: the PR is merged and will only be verified"},
                     )
                 )
-        post = self.verify_integration(task_id, candidate_sha, merge_sha=result.sha)
-        if not post.verified:
-            return post.decision  # type: ignore[return-value]
-        bound = contract_for_candidate(self.store, task_id, candidate_sha, self.project)
-        self.store.add_evidence(
-            task_id,
-            candidate_sha,
-            EvidenceKind.INTEGRATION,
-            EvidenceStatus.PASSED,
-            {
-                **bound.evidence_payload(),
-                "integrator": "pull_request_merge",
-                "pull_request": pr_number,
-                "merge_method": method,
-                "integration_ref": self.integration_ref,
-                "integration_ref_after": post.integration_sha,
-                "merge_commit_sha": result.sha,
-            },
-        )
+        refusal = self._objective_refusal(task_id, candidate_sha)
+        if refusal is not None and not self._objective_landing_recovery_allowed(task_id, candidate_sha):
+            return refusal
+        execution_id = self.store.start_execution(task_id=task_id, claim_id=None, kind=ExecutionKind.INTEGRATION,
+                                                  candidate_sha=candidate_sha, actor="stagemesh-supervisor", **owner_execution_fields())
+        try:
+            post = self.verify_integration(task_id, candidate_sha, merge_sha=result.sha)
+            if not post.verified:
+                self.store.finish_execution(execution_id, ExecutionStatus.FAILED, candidate_sha,
+                                              result="landing_checks_not_verified" if self.post_merge_checks else "landing_not_verified")
+                return post.decision  # type: ignore[return-value]
+            bound = contract_for_candidate(self.store, task_id, candidate_sha, self.project)
+            self.store.add_evidence(task_id, candidate_sha, EvidenceKind.INTEGRATION, EvidenceStatus.PASSED, {
+                **bound.evidence_payload(), "integrator": "pull_request_merge", "pull_request": pr_number,
+                "merge_method": method, "integration_ref": self.integration_ref, "integration_ref_after": post.integration_sha,
+                "merge_commit_sha": result.sha, "integration_execution_id": execution_id, "findings": [],
+                "independent_review_verified": self._review_independent(task_id, candidate_sha),
+            })
+            self.store.finish_execution(execution_id, ExecutionStatus.SUCCEEDED, candidate_sha)
+        except BaseException:
+            self.store.finish_execution(execution_id, ExecutionStatus.FAILED, candidate_sha, result="landing_verification_interrupted")
+            raise
+        refusal = self._objective_refusal(task_id, candidate_sha)
+        if refusal is not None:
+            return refusal
         self.store.advance_task(task_id, Stage.DONE)
         return self.record(
             AutonomyDecision(
@@ -1012,6 +1052,8 @@ class Supervisor:
 
     def finish_task(self, task_id: str, *, operational_interventions: int = 0, notes: str = "") -> bool:
         """After a verified DONE, record the outcome for the ten-task Founder Hands-Off streak. Refuses to record an unverified DONE."""
+        if self._objective_refusal(task_id) is not None:
+            return False
         task = self.store.get_task(task_id)
         prov = self.provenance(task_id)
         if task is None or task["stage"] != Stage.DONE or prov.integration_sha is None:
@@ -1027,7 +1069,9 @@ class Supervisor:
         if already is not None:
             previous = json.loads(already["payload"])
             if previous.get("completed") and previous.get("operational_interventions") == operational_interventions:
-                return True  # idempotent: recording the same completion again changes nothing
+                return self._objective_refusal(task_id) is None
+        if self._objective_refusal(task_id) is not None:
+            return False
         record_task_outcome(self.store, outcome)
         return True
 
