@@ -818,6 +818,44 @@ def test_execution_lane_planner_keeps_small_native_collection_in_one_serial_lane
     assert execution[0].files == orchestrator._canonical_nodeids
 
 
+def test_native_batch_planner_leaves_headroom_without_changing_coverage(monkeypatch):
+    native_file = "tests/test_native.py"
+    lane = Lane("native", TestTier.NATIVE_PLATFORM, False, (native_file,), 600.0)
+    monkeypatch.setitem(
+        __import__("stagemesh.regression_orchestrator", fromlist=["FILE_RUNTIME_SECONDS"]).FILE_RUNTIME_SECONDS,
+        native_file,
+        590.0,
+    )
+    nodeids = tuple(f"{native_file}::test_{index}" for index in range(20))
+    orchestrator = RegressionOrchestrator(lanes=(lane,), jobs=8)
+    orchestrator._canonical_nodeids = nodeids
+    try:
+        execution = orchestrator._build_execution_lanes()
+    finally:
+        orchestrator._pool_isolation.cleanup()
+
+    assert len(execution) == 2
+    assert tuple(target for batch in execution for target in batch.files) == nodeids
+    assert all(not batch.parallel_safe and batch.timeout_seconds == 600.0 for batch in execution)
+    assert all(batch.estimated_seconds == 295.0 for batch in execution)
+
+
+def test_windows_workload_preflight_cases_are_packed_separately():
+    from stagemesh.regression_orchestrator import NATIVE_NODE_RUNTIME_SECONDS
+
+    nodeids = tuple(NATIVE_NODE_RUNTIME_SECONDS)
+    lane = Lane("native", TestTier.NATIVE_PLATFORM, False, ("tests/test_workload_preflight.py",), 600.0)
+    orchestrator = RegressionOrchestrator(lanes=(lane,), jobs=1)
+    orchestrator._canonical_nodeids = nodeids
+    try:
+        execution = orchestrator._build_execution_lanes()
+    finally:
+        orchestrator._pool_isolation.cleanup()
+
+    assert [batch.files for batch in execution] == [(nodeid,) for nodeid in nodeids]
+    assert [batch.estimated_seconds for batch in execution] == list(NATIVE_NODE_RUNTIME_SECONDS.values())
+
+
 def test_collection_audit_rejects_duplicate_tier_union(monkeypatch: pytest.MonkeyPatch) -> None:
     unit_file = "tests/test_attribution_guards.py"
     integration_file = "tests/test_parallel.py"
@@ -1091,7 +1129,7 @@ def test_large_serial_collections_use_bounded_deterministic_batches(monkeypatch,
     finally:
         orchestrator._pool_isolation.cleanup()
     assert first == second
-    assert len(first) == 3  # ceil(1600 / min(600, tier timeout))
+    assert len(first) == (6 if tier is TestTier.NATIVE_PLATFORM else 3)
     assert all(not lane.parallel_safe and lane.timeout_seconds == contract.timeout_seconds for lane in first)
     assert all(lane.to_dict()["max_parallel_workers"] == 1 for lane in first)
     assert Counter(node for lane in first for node in lane.files) == Counter(orchestrator._canonical_nodeids)
@@ -1115,7 +1153,7 @@ def test_multiple_native_batches_execute_serially_in_the_runner(tmp_path, monkey
         return LaneResult(lane.lane_id, str(lane.tier), True, 0, 0.0, "", "", worker_id, passed_count=len(lane.files))
     monkeypatch.setattr(orchestrator, "_execute_lane", execute)
     assert orchestrator.run() == 0
-    assert calls == ["native-batch-01", "native-batch-02"]
+    assert calls == ["native-batch-01", "native-batch-02", "native-batch-03"]
     assert json.loads(report.read_text())["coverage"]["matches"] is True
 
 
