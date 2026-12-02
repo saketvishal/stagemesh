@@ -21,6 +21,7 @@ task's own counters; the window budget is scoped to the window by time.
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -277,6 +278,15 @@ def failure_class(reason: str | None) -> str | None:
     return _SPACE.sub(" ", text).strip().casefold()[:80] or None
 
 
+def _valid_duration(value: object) -> float | None:
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return float(value)
+    except OverflowError:
+        pass
+    return None
+
+
 def record_provider_call(
     store: Store,
     *,
@@ -292,11 +302,12 @@ def record_provider_call(
     """Record one provider invocation. Never raises: measurement must not change what it measures."""
     if purpose not in PURPOSES:
         purpose = "implementation"
+    duration = _valid_duration(duration_seconds)
     try:
         record_audit(store, PROVIDER_CALL, {
             "task_id": task_id, "candidate_sha": candidate_sha, "provider": provider[:80], "purpose": purpose, "outcome": outcome,
             "failure_class": None if outcome == "succeeded" else failure_class(reason),
-            "duration_seconds": None if duration_seconds is None else round(max(0.0, float(duration_seconds)), 3),
+            "duration_seconds": None if duration is None else round(duration, 3),
             "usage": (usage or Usage()).to_dict(),
         })
     except Exception:  # noqa: BLE001, S110 - measurement must never change provider execution
@@ -438,6 +449,31 @@ def usage_totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def invocation_elapsed(calls: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize local invocation durations; concurrent durations are not wall time."""
+    samples = []
+    for call in calls:
+        value = _valid_duration(call.get("duration_seconds"))
+        if value is not None:
+            samples.append(value)
+    samples.sort()
+    count = len(samples)
+    try:
+        total = math.fsum(samples) if samples else None
+    except OverflowError:
+        total = None
+    median = None
+    if count >= 2:
+        median = samples[count // 2] if count % 2 else samples[count // 2 - 1] / 2 + samples[count // 2] / 2
+    return {
+        "sample_count": count, "missing_count": len(calls) - count, "sum_seconds": total,
+        "p50_seconds": median, "p95_seconds": samples[(95 * count + 99) // 100 - 1] if count >= 20 else None,
+        "minimum_samples": {"p50": 2, "p95": 20}, "p95_method": "nearest_rank",
+        "source": "recorded_invocation_duration", "window_basis": "receipt_recorded_at",
+        "note": "sum of observed invocation durations, not wall time; missing durations and unrepresentable sums are unknown",
+    }
+
+
 def _grouped_usage(calls: list[dict[str, Any]], field: str, label: str) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for call in calls:
@@ -449,7 +485,7 @@ def _grouped_usage(calls: list[dict[str, Any]], field: str, label: str) -> list[
         key = str(value) if value is not None else "unknown"
         groups.setdefault(key, []).append(call)
     return [
-        {label: key, "provider_attempts": len(group), "usage": usage_totals(group)}
+        {label: key, "provider_attempts": len(group), "usage": usage_totals(group), "invocation_elapsed": invocation_elapsed(group)}
         for key, group in sorted(groups.items())
     ]
 
@@ -584,6 +620,7 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
         "usage_by_provider": _grouped_usage(calls, "provider", "provider"),
         "usage_by_model": _grouped_usage(calls, "model", "model"),
         "usage_by_outcome": _grouped_usage(calls, "outcome", "outcome"),
+        "invocation_elapsed": invocation_elapsed(calls),
         "equivalent_failure_retries": sum(count - 1 for count in failures.values() if count > 1),
         "current_equivalent_failure_streak": {"count": streak, "class": signature},
         "failure_classes": failures,
@@ -631,6 +668,7 @@ def efficiency_report(store: Store, task_ids: list[str] | None = None, since: fl
             "checks_reused": sum(t["checks_reused"] for t in tasks),
             "validation_seconds": round(sum(t["validation_seconds"] for t in tasks), 3),
             "usage": usage_totals(calls),
+            "invocation_elapsed": invocation_elapsed(calls),
         },
         "note": (
             "token, request and cost totals count only fields reported by providers; unknown fields are never counted as zero; "
@@ -639,6 +677,16 @@ def efficiency_report(store: Store, task_ids: list[str] | None = None, since: fl
             "invocation outcomes do not establish accepted delivery or retry attribution"
         ),
     }
+
+
+def _format_elapsed(summary: dict[str, Any]) -> str:
+    def seconds(key: str) -> str:
+        value = summary[key]
+        return "unknown" if value is None else f"{value:.3f}s"
+
+    return (f"observed invocation sum {seconds('sum_seconds')} (not wall time); "
+            f"{summary['sample_count']} duration sample(s), {summary['missing_count']} missing; "
+            f"p50 {seconds('p50_seconds')} (min 2), p95 {seconds('p95_seconds')} (nearest rank, min 20)")
 
 
 def format_efficiency(report: dict[str, Any]) -> list[str]:
@@ -658,6 +706,12 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
         + f"; {usage['cost_calls_reporting']} call(s) reported, {usage['cost_calls_unknown']} unknown"
         + ("; mixed currencies not summed" if len(usage["costs"]) > 1 else ""),
     ]
+    if "invocation_elapsed" in totals:
+        lines.append(_format_elapsed(totals["invocation_elapsed"]) + "; window: receipt recorded time")
+    for grouping, label in (("by_provider", "provider"), ("by_role", "role"), ("by_model", "model"), ("by_outcome", "outcome")):
+        for group in report.get(grouping, []):
+            if "invocation_elapsed" in group:
+                lines.append(f"  {label} {group[label]}: " + _format_elapsed(group["invocation_elapsed"]))
     for group in report.get("by_model", []):
         lines.append(f"reported model {group['model']}: {group['provider_attempts']} invocation(s)")
     for group in report.get("by_outcome", []):
@@ -669,6 +723,7 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
             f"  {task['task_id']}: {task['provider_attempts']} attempt(s) {task['attempts_by_purpose']}, "
             f"{task['equivalent_failure_retries']} equivalent retry(ies), {task['checks_executed']} ran/{task['checks_reused']} reused"
             + ("" if task["seconds_to_merge"] is None else f", {task['seconds_to_merge']:.0f}s to merge")
+            + ("; " + _format_elapsed(task["invocation_elapsed"]) if "invocation_elapsed" in task else "")
         )
     return lines
 

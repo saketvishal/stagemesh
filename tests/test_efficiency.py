@@ -316,6 +316,88 @@ def test_field_provenance_and_partial_coverage_remain_truthful() -> None:
     assert totals["field_coverage"]["output"] == {"calls_reporting": 0, "calls_unknown": 3}
 
 
+@pytest.mark.parametrize("count,p50,p95", [(0, None, None), (1, None, None), (2, 1.5, None), (19, 10, None), (20, 10.5, 19)])
+def test_invocation_elapsed_quantiles_require_explicit_sample_thresholds(count, p50, p95):
+    from stagemesh.efficiency import invocation_elapsed
+
+    summary = invocation_elapsed([{"duration_seconds": n} for n in range(1, count + 1)])
+    assert summary["sample_count"] == count and summary["missing_count"] == 0
+    assert summary["sum_seconds"] == (sum(range(1, count + 1)) if count else None)
+    assert summary["p50_seconds"] == p50 and summary["p95_seconds"] == p95
+    assert summary["minimum_samples"] == {"p50": 2, "p95": 20}
+
+
+def test_invocation_elapsed_rejects_invalid_values_without_inventing_zero():
+    from stagemesh.efficiency import invocation_elapsed
+
+    invalid = [None, True, False, -1, "2", float("inf"), -float("inf"), float("nan"), 10 ** 400]
+    summary = invocation_elapsed([{"duration_seconds": value} for value in [0, *invalid]])
+    assert summary["sample_count"] == 1 and summary["missing_count"] == len(invalid)
+    assert summary["sum_seconds"] == 0 and summary["p50_seconds"] is None
+    large = invocation_elapsed([{"duration_seconds": 1e308}] * 20)
+    assert large["sum_seconds"] is None
+    assert large["p50_seconds"] == large["p95_seconds"] == 1e308
+
+
+@pytest.mark.parametrize("duration", [True, False, -1, "2", "bad", float("nan"), float("inf"), -float("inf"), 10 ** 400, None])
+def test_recorded_invalid_elapsed_preserves_invocation_with_unknown_duration(tmp_path, duration):
+    store = Store(tmp_path / "invalid-duration.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    try:
+        record_provider_call(store, task_id="T1", purpose="implementation", provider="worker",
+                             outcome="failed", duration_seconds=duration)
+        calls = provider_calls(store, "T1")
+        assert len(calls) == 1 and calls[0]["duration_seconds"] is None
+        summary = efficiency_report(store)["totals"]["invocation_elapsed"]
+        assert summary["sample_count"] == 0 and summary["missing_count"] == 1
+        assert summary["sum_seconds"] is None
+    finally:
+        store.close()
+
+
+def test_invocation_elapsed_groups_use_recorded_window_and_survive_reopen(tmp_path):
+    from stagemesh.efficiency import format_efficiency
+
+    database = tmp_path / "elapsed.db"
+    store = Store(database)
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for at, seconds, purpose, outcome, model in [
+        (9, 1000, "implementation", "failed", "outside"),
+        (10, 0, "implementation", "succeeded", "m1"),
+        (20, 8, "review", "failed", None),
+        (21, 1000, "review", "failed", "outside"),
+    ]:
+        record_provider_call(store, task_id="T1", purpose=purpose, provider="worker", outcome=outcome,
+                             duration_seconds=seconds, usage=Usage(model=model))
+        store.conn.execute("UPDATE audit_events SET created_at=? WHERE rowid=(SELECT MAX(rowid) FROM audit_events)", (at,))
+    store.conn.commit()
+    before = list(store.conn.iterdump())
+    expected = efficiency_report(store, ["T1"], since=10, until=20)
+    assert list(store.conn.iterdump()) == before
+    store.close()
+    store = Store(database)
+    try:
+        report = efficiency_report(store, ["T1", "T1"], since=10, until=20)
+        assert report == expected
+        for summary in [report["totals"]["invocation_elapsed"], report["tasks"][0]["invocation_elapsed"], report["by_provider"][0]["invocation_elapsed"]]:
+            assert summary["sum_seconds"] == 8 and summary["p50_seconds"] == 4
+        assert {row["model"] for row in report["by_model"]} == {"m1", "unknown"}
+        for grouping in ("by_role", "by_model", "by_outcome"):
+            assert sum(row["invocation_elapsed"]["sample_count"] for row in report[grouping]) == 2
+        assert "not wall time" in "\n".join(format_efficiency(report))
+        assert efficiency_report(store, ["unrelated"])["totals"]["invocation_elapsed"]["sum_seconds"] is None
+    finally:
+        store.close()
+    other = Store(tmp_path / "other.db")
+    other.migrate()
+    try:
+        assert efficiency_report(other)["totals"]["invocation_elapsed"]["sample_count"] == 0
+    finally:
+        other.close()
+
+
 def test_partial_turns_cannot_claim_complete_provider_reported_totals() -> None:
     first = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}
     second = {"type": "turn.completed", "usage": {"output_tokens": 3}}
