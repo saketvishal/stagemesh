@@ -229,7 +229,9 @@ class ProviderPool:
         require_live_acceptance: bool = False,
         live_acceptance_ttl_seconds: float | None = None,
         block_unproven: bool = True,
+        project: Path | None = None,
     ):
+        self.project = project
         if policy not in SELECTION_POLICIES:
             raise ValueError(f"unknown provider selection policy: {policy}")
         self.policy = policy
@@ -252,13 +254,29 @@ class ProviderPool:
         return self.pools.get(stage, ())
 
     def evaluate(
-        self, store: Store, stage: str, task_id: str | None = None, implementer: str | None = None
+        self, store: Store, stage: str, task_id: str | None = None, implementer: str | None = None,
+        *, project: Path | None = None,
     ) -> list[Verdict]:
         """One verdict per pool member, in pool order, saying why it is or is not usable right now."""
+        from .workload_preflight import require_frozen_workload_selection
+
+        authority_project = project if project is not None else self.project
+
+        def check_authority() -> None:
+            if authority_project is not None and task_id is not None:
+                require_frozen_workload_selection(authority_project, store, task_id)
+
+        def stage_capacity(adapter: RuntimeCommandAdapter, capability: str) -> str:
+            check_authority()
+            result = _stage_capacity(adapter, capability)
+            check_authority()
+            return result
+
         capability = STAGE_CAPABILITY[stage]
         implementer_adapter = self.adapters.get(implementer) if implementer else None
         verdicts: list[Verdict] = []
         for name in self.pool(stage):
+            check_authority()
             adapter = self.adapters.get(name)
             if adapter is None:
                 verdicts.append(Verdict(name, False, "not_configured: no command configured for this provider"))
@@ -274,13 +292,14 @@ class ProviderPool:
                 verdicts.append(Verdict(name, False, f"not_authorized: {adapter.denied}"))
             elif capability not in adapter.capabilities:
                 verdicts.append(Verdict(name, False, f"missing_capability: does not support '{capability}'"))
-            elif (capacity := _stage_capacity(adapter, capability)) != CapacityKind.AVAILABLE:
+            elif (capacity := stage_capacity(adapter, capability)) != CapacityKind.AVAILABLE:
                 verdicts.append(Verdict(name, False, _capacity_reason(adapter, capacity, capability)))
             elif self.limiter is not None and self.limiter.cooling(name) is not None:
                 verdicts.append(Verdict(name, False, str(self.limiter.cooling(name))))
             else:
+                check_authority()
                 recent = self._recent_failure(store, stage, task_id, name)
-                if recent is not None and "provider_unavailable" in recent and _stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
+                if recent is not None and "provider_unavailable" in recent and stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
                     from .provider_cooldown import clear_cooldown
                     clear_cooldown(store, name, self.cooldown_seconds)
                     recent = self._recent_failure(store, stage, task_id, name)
@@ -713,8 +732,9 @@ class ProviderPool:
         self, store: Store, task_id: str, candidate_sha: str, implementer: str | None,
         *, excluded_providers: tuple[str, ...] = (), excluded_command_digests: tuple[str, ...] = (),
         preferred_providers: tuple[str, ...] = (),
+        project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
-        verdicts = self.evaluate(store, REVIEW, task_id, implementer)
+        verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project)
         if excluded_providers or excluded_command_digests:
             blocked_names = {name.casefold() for name in excluded_providers}
             blocked_commands = set(excluded_command_digests)
@@ -786,10 +806,14 @@ class FallbackReviewAdapter:
         self.last_response = None
 
     def review_candidate(self, prompt: str, project: Path, candidate_sha: str) -> str:
+        from .workload_preflight import require_frozen_workload_selection
+
+        require_frozen_workload_selection(project, self.store, self.task_id)
         previous: str | None = None
         limiter = self.pool.limiter
         response = self.last_response or json.dumps({"decision": INFRASTRUCTURE_FAILURE, "reason": "no_review_provider_available"})
         for adapter in self.adapters:
+            require_frozen_workload_selection(project, self.store, self.task_id)
             if adapter.name in self.outages:
                 continue
             held: str | None = None
@@ -912,9 +936,12 @@ class PooledExecutor(Executor):
         self.pool = pool
 
     def run(self, store: Store, task_id: str, claim_id: str | None, project: Path) -> ExecutionResult:
+        from .workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
+
+        require_frozen_workload_selection(project, store, task_id)
         log = self.pool.log
         worktree = task_workspace(project, task_id)
-        verdicts = self.pool.evaluate(store, IMPLEMENT, task_id)
+        verdicts = self.pool.evaluate(store, IMPLEMENT, task_id, project=project)
         eligible = self.pool.announce(
             store, IMPLEMENT, task_id, verdicts, f"; isolated worktree {worktree} (project checkout is never edited)"
         )
@@ -937,6 +964,7 @@ class PooledExecutor(Executor):
         index = 0
         previous_name = ""
         while remaining:
+            require_frozen_workload_selection(project, store, task_id)
             adapter = self.pool.reserve_next(store, IMPLEMENT, remaining)
             if adapter is None:
                 break
@@ -973,7 +1001,10 @@ class PooledExecutor(Executor):
                 self.name = adapter.name
                 try:
                     try:
+                        require_frozen_workload_selection(project, store, task_id)
                         result = adapter.execute(store, task_id, claim_id, project)
+                    except WorkloadPreflightError:
+                        raise
                     except Exception as exc:  # noqa: BLE001 - one provider crashing must not stop the fallback chain
                         reason = f"{type(exc).__name__}: {exc}"
                         result = ExecutionResult(

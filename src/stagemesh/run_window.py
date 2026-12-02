@@ -678,6 +678,7 @@ def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: b
         pool = ProviderPool(
             adapters,
             pools,
+            project=config.project,
             require_independent=config.require_independent_review,
             cooldown_seconds=config.provider_failure_cooldown_seconds,
             policy=config.provider_selection_policy,

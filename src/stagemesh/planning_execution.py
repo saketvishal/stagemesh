@@ -119,6 +119,7 @@ def governed_planning_pool(
     )
     return ProviderPool(
         adapters, pools, cooldown_seconds=config.provider_failure_cooldown_seconds,
+        project=config.project,
         require_live_acceptance=live_acceptance is not None, block_unproven=live_acceptance == "required",
         live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
     )
@@ -127,8 +128,14 @@ def governed_planning_pool(
 def _planning_candidates(
     store: Store, pool: ProviderPool, task_id: str | None, preferred: str | None,
     *, independent_of: dict[str, Any] | None = None, require_pair: bool = False,
+    project: Path | None = None,
 ) -> list[RuntimeCommandAdapter]:
-    verdicts = pool.evaluate(store, REVIEW, task_id)
+    from .workload_preflight import WorkloadPreflightError
+
+    try:
+        verdicts = pool.evaluate(store, REVIEW, task_id, project=project)
+    except WorkloadPreflightError as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
     eligible = [pool.adapters[v.provider] for v in verdicts if v.eligible]
     ordered = sorted(eligible, key=lambda adapter: adapter.name != preferred)
     if independent_of is not None:
@@ -159,6 +166,7 @@ def governed_planning_error(
         preferred = config.planner_provider if planner is None else config.challenger_provider
         _planning_candidates(
             store, pool, task_id, preferred, independent_of=planner, require_pair=planner is None,
+            project=config.project,
         )
     except PlanningExecutionError as exc:
         return exc
@@ -249,6 +257,15 @@ def _retire_stale_governed_plan(
     return True
 
 
+def _require_workload_selection(store: Store, project: Path, task_id: str) -> None:
+    from .workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
+
+    try:
+        require_frozen_workload_selection(project, store, task_id)
+    except WorkloadPreflightError as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+
+
 def ensure_executed_planning(
     store: Store,
     project: Path,
@@ -261,6 +278,7 @@ def ensure_executed_planning(
     live_acceptance: str | None = None,
 ) -> None:
     """Serialize and produce configured planning evidence for one task."""
+    _require_workload_selection(store, project, task_id)
     entered = False
     try:
         admission = nullcontext()
@@ -269,6 +287,7 @@ def ensure_executed_planning(
             admission = stage_dispatch_lock(database, task_id).hold(f"planning:{task_id}")
         with admission:
             entered = True
+            _require_workload_selection(store, project, task_id)
             _ensure_executed_planning_owned(
                 store,
                 project,
@@ -300,6 +319,7 @@ def _ensure_executed_planning_owned(
     pool: ProviderPool | None = None,
 ) -> None:
     """Produce missing evidence and preserve a governed plan when its bindings expire."""
+    _require_workload_selection(store, project, task_id)
     try:
         reconcile_automatic_planning_revision(store, project, task_id)
         reconcile_planning_challenge_retirement(store, project, task_id)
@@ -315,7 +335,7 @@ def _ensure_executed_planning_owned(
         frozen = validate_planning_spec(spec_payload)[0]
         stale = frozen is not None and (frozen.baseline_sha, frozen.contract_hash) != (baseline_sha, contract_hash)
         if stale:
-            _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True)
+            _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True, project=project)
             if _retire_stale_governed_plan(store, project, task_id, spec_payload, baseline_sha, contract_hash):
                 spec_payload = None
     if spec_payload is None and (pool is not None or config.planner_provider is not None):
@@ -325,7 +345,7 @@ def _ensure_executed_planning_owned(
                 raise error
             providers = [_role_adapter(config, str(config.planner_provider))]
         else:
-            providers = _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True)
+            providers = _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True, project=project)
         task = store.get_task(task_id)
         planned, execution = _run_planning_candidates(
             store, project, task_id, baseline_sha, providers, "planner",
@@ -410,6 +430,7 @@ def _ensure_executed_planning_owned(
             providers = (
                 _planning_candidates(
                     store, pool, task_id, str(planner["provider"]), independent_of=challenger, require_pair=True,
+                    project=project,
                 )
                 if pool is not None else [_role_adapter(config, str(config.planner_provider))]
             )
@@ -456,7 +477,7 @@ def _ensure_executed_planning_owned(
             )
         return
     providers = (
-        _planning_candidates(store, pool, task_id, config.challenger_provider, independent_of=planner)
+        _planning_candidates(store, pool, task_id, config.challenger_provider, independent_of=planner, project=project)
         if pool is not None else [_role_adapter(config, str(config.challenger_provider))]
     )
     if _identities_overlap(planner, _review_identity(providers[0])):
@@ -548,9 +569,11 @@ def _run_planning_candidates(
 ) -> tuple[Any, dict[str, Any]]:
     last: PlanningExecutionError | None = None
     for adapter in adapters:
+        _require_workload_selection(store, project, task_id)
         if pool is not None:
             available = _planning_candidates(
                 store, pool, task_id, adapter.name, require_pair=protocol_role == "planner",
+                project=project,
             )
             if not any(current.name == adapter.name for current in available):
                 continue
@@ -675,6 +698,7 @@ def _run_role_once(
     prompt: str,
     accept: Callable[[dict[str, Any]], Any],
 ) -> tuple[Any, dict[str, Any]]:
+    _require_workload_selection(store, project, task_id)
     temp_dir = Path(tempfile.mkdtemp(prefix=f"stagemesh-{purpose}-"))
     checkout = temp_dir / "snapshot"
     cleanup_confirmed = True
@@ -695,6 +719,7 @@ def _run_role_once(
         budget = _provider_budget_refusal(store, task_id, project)
         if budget:
             raise PlanningExecutionError("budget_exhausted", budget)
+        _require_workload_selection(store, project, task_id)
         execution_id = store.start_execution(
             task_id=task_id,
             claim_id=None,

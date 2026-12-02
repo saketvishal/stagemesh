@@ -75,6 +75,7 @@ from .step_progress import (
 from .task_selection import Candidate, Selection, SelectionRefusal, contract_state, select_next_task
 from .timing import execution_timings, format_duration, step_duration
 from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION
+from .workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
 from .workspaces import task_workspace, worktree_root
 
 # Task-local backlog problems: another task's failed execution or BLOCKED status says nothing about the selected task.
@@ -290,9 +291,17 @@ def select_task(store: Store, requested: str | None) -> str:
     return eligible[0]
 
 
+def _enforce_workload_selection(store: Store, project: Path, task_id: str) -> None:
+    try:
+        require_frozen_workload_selection(project, store, task_id)
+    except WorkloadPreflightError as exc:
+        raise RunReadyRefusal(exc.code, str(exc), task_id=task_id) from exc
+
+
 def _ensure_contract(
     store: Store, project: Path, task_id: str, auto_plan: bool, plan_info: dict[str, Any], note: Callable[[str], None]
 ) -> None:
+    _enforce_workload_selection(store, project, task_id)
     refreshed = refresh_stale_generated_contract(store, project, task_id)
     if refreshed is not None:
         plan_info.update(occurred=True, refreshed_existing=True, **refreshed.to_dict())
@@ -315,6 +324,7 @@ def _ensure_contract(
                 next_action=f"write .stagemesh/contracts/{task_id}.json or rerun without --no-auto-plan",
             )
         note(f"task {task_id}: auto-planning started (deterministic contract from the task objective)")
+        _enforce_workload_selection(store, project, task_id)
         try:
             result = create_contract(store, project, task_id)
         except AutoPlanError as exc:
@@ -365,6 +375,7 @@ def _enforce_planning_gate(
     *, runtime_config: StageMeshConfig | None = None, live_acceptance: str | None = None,
 ) -> None:
     """Opt-in: refuse to start implementation without an approved, identity-current planning spec."""
+    _enforce_workload_selection(store, project, task_id)
     require_challenge = False
     accountable = False
     if enabled is None or enabled:
@@ -408,6 +419,7 @@ def _enforce_planning_gate(
         # contract, baseline, authority, and successful planning identities.
         # A later adapter-command change must not invalidate that historical
         # evidence: no planner or challenger is being launched at pickup.
+        _enforce_workload_selection(store, project, task_id)
         approved = check_accountable_approval(
             store,
             project,
@@ -419,6 +431,7 @@ def _enforce_planning_gate(
         )
         if approved is not None and approved.allowed:
             return
+    _enforce_workload_selection(store, project, task_id)
     try:
         ensure_executed_planning(
             store,
@@ -431,6 +444,8 @@ def _enforce_planning_gate(
             live_acceptance=live_acceptance,
         )
     except PlanningExecutionError as exc:
+        if exc.code in {"workload_selection_missing", "workload_selection_changed"}:
+            raise RunReadyRefusal(exc.code, str(exc), task_id=task_id) from exc
         raise RunReadyRefusal(
             "planning_execution",
             f"task {task_id} planning execution failed: {exc}",
@@ -440,6 +455,7 @@ def _enforce_planning_gate(
         ) from exc
     spec_payload, approval = load_planning_artifacts(project, task_id)
     challenge_payload = load_planning_challenge(project, task_id)
+    _enforce_workload_selection(store, project, task_id)
     preapproval = evaluate_planning_gate(
         enabled=True,
         spec_payload=spec_payload,
@@ -492,6 +508,7 @@ def _enforce_planning_gate(
             planning_findings=planning_findings,
         )
     if accountable:
+        _enforce_workload_selection(store, project, task_id)
         approval_decision = check_accountable_approval(
             store, project, task_id, BOUNDARY_PICKUP, contract_hash=contract_hash, baseline_sha=baseline
         )
@@ -504,6 +521,7 @@ def _enforce_planning_gate(
                 approval=refusal_detail(approval_decision, BOUNDARY_PICKUP),
             )
         return
+    _enforce_workload_selection(store, project, task_id)
     decision = evaluate_planning_gate(
         enabled=True,
         spec_payload=spec_payload,
@@ -1167,9 +1185,16 @@ def run_ready(
 
     summary = RunSummary(True, "UNSET", task_id=selected, recovered=recovered, auto_plan=plan_info, selection=selection_info)
     try:
+        _enforce_workload_selection(store, project, selected)
         coordinator = make_coordinator(TargetSelection(selected))
         coordinator.required_label = policy.required_label if policy is not None else None
         coordinator.validate_target()
+    except WorkloadPreflightError as exc:
+        summary.started, summary.stop_reason, summary.message = False, f"REFUSED:{exc.code}", str(exc)
+        return summary
+    except RunReadyRefusal as exc:
+        summary.started, summary.stop_reason, summary.message = False, f"REFUSED:{exc.reason}", exc.message
+        return summary
     except TargetSelectionError as exc:
         summary.started, summary.stop_reason, summary.message = False, "REFUSED:target_not_runnable", str(exc)
         return summary

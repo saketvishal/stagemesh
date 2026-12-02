@@ -201,6 +201,9 @@ def freeze_workload_selection(
     selected: Mapping[str, object] | None,
 ) -> dict[str, str] | None:
     """Persist the selected queue identity before planning, claiming, or provider work."""
+    existing = _frozen_selection_rows(store, task_id)
+    if existing:
+        require_frozen_workload_selection(project, store, task_id)
     report = preflight_workload(project, store)
     if not report.get("configured"):
         return None
@@ -218,8 +221,21 @@ def freeze_workload_selection(
         raise WorkloadPreflightError(
             "selection_store", "workload selection cannot be persisted by this store"
         )
-    add_event(_SELECTION_EVENT, {"task_id": task_id, **current})
+    if not existing:
+        add_event(_SELECTION_EVENT, {"task_id": task_id, **current})
     return current
+
+
+def _frozen_selection_rows(store: SourceStateStore, task_id: str):
+    connection = getattr(store, "conn", None)
+    if connection is None:
+        return []
+    return connection.execute(
+        "SELECT payload FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+        "ORDER BY created_at DESC, rowid DESC",
+        (_SELECTION_EVENT, task_id),
+    ).fetchall()
 
 
 def frozen_workload_selection_problem(
@@ -229,26 +245,29 @@ def frozen_workload_selection_problem(
     report: Mapping[str, object] | None = None,
 ) -> str | None:
     """Require binding to use the exact queue identity frozen by task selection."""
-    report = report or preflight_workload(project, store)
-    if not report.get("configured"):
+    report = report if report is not None else preflight_workload(project, store)
+    rows = _frozen_selection_rows(store, task_id)
+    # Deleting the snapshot cannot turn a previously governed task into a legacy task.
+    if not report.get("configured") and not rows:
         return None
-    current = workload_identity(report, task_id)
-    connection = getattr(store, "conn", None)
-    if current is None or connection is None:
-        return "workload_preflight:selection_missing: no immutable workload selection is available"
-    row = connection.execute(
-        "SELECT payload FROM audit_events WHERE event_type=? "
-        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
-        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        (_SELECTION_EVENT, task_id),
-    ).fetchone()
-    try:
-        payload = json.loads(row["payload"]) if row is not None else None
-    except (KeyError, TypeError, ValueError):
-        payload = None
-    frozen = payload if isinstance(payload, dict) else None
-    if frozen is None:
+    if not rows:
         return "workload_preflight:selection_missing: task has no frozen workload selection"
+    fields = {"task_id", "snapshot_digest", "base_revision", "change_id", "manifest_blob"}
+    frozen = None
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (KeyError, TypeError, ValueError):
+            payload = None
+        if (not isinstance(payload, dict) or set(payload) != fields
+                or not all(isinstance(value, str) and value for value in payload.values())):
+            return "workload_preflight:selection_missing: task has a malformed frozen workload selection"
+        if frozen is not None and payload != frozen:
+            return "workload_preflight:selection_changed: conflicting frozen workload selection history"
+        frozen = payload
+    current = workload_identity(report, task_id)
+    if not report.get("ok") or current is None:
+        return "workload_preflight:selection_changed: selected workload is missing or no longer valid"
     expected = {"task_id": task_id, **current}
     if frozen != expected:
         return (
@@ -256,6 +275,14 @@ def frozen_workload_selection_problem(
             "or manifest changed after selection"
         )
     return None
+
+
+def require_frozen_workload_selection(project: Path, store: SourceStateStore, task_id: str) -> None:
+    """Re-read authority at every protected boundary without mutating prior evidence."""
+    problem = frozen_workload_selection_problem(project, store, task_id)
+    if problem is not None:
+        code = "workload_selection_missing" if ":selection_missing:" in problem else "workload_selection_changed"
+        raise WorkloadPreflightError(code, problem)
 
 
 def candidate_admission_problem(

@@ -1361,6 +1361,7 @@ def _build_coordinator(
         pool = ProviderPool(
             adapters,
             pools,
+            project=project,
             require_independent=require_independent_review,
             cooldown_seconds=config.provider_failure_cooldown_seconds,
             log=provider_log,
@@ -4927,6 +4928,7 @@ def command_capacity(args: argparse.Namespace) -> int:
     pool = ProviderPool(
         adapters,
         pools,
+        project=config.project,
         require_independent=config.require_independent_review,
         cooldown_seconds=config.provider_failure_cooldown_seconds,
         policy=config.provider_selection_policy,

@@ -731,6 +731,342 @@ def test_binding_requires_selection_for_configured_workload(
     assert "selection_missing" in str(refused.value)
 
 
+@pytest.mark.parametrize("boundary", ["contract_refresh", "planning"])
+@pytest.mark.parametrize("mutation", ["changed", "missing", "malformed", "removed"])
+def test_runner_refuses_stale_selection_before_mutation(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch, boundary: str, mutation: str,
+) -> None:
+    import importlib
+
+    runner = importlib.import_module("stagemesh.run_ready")
+    if mutation != "missing":
+        selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+        freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    if mutation == "changed":
+        changed = copy.deepcopy(workload.snapshot)
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        workload.write(changed)
+        assert preflight_workload(workload.project, workload.store)["ok"]
+    elif mutation == "malformed":
+        workload.store.add_audit_event("workload_preflight.selection", {"task_id": "task-0"})
+    elif mutation == "removed":
+        workload.path.unlink()
+    before = list(workload.store.conn.iterdump())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("protected boundary ran with stale or absent workload selection")
+
+    monkeypatch.setattr(runner, "refresh_stale_generated_contract", forbidden)
+    monkeypatch.setattr(runner, "create_contract", forbidden)
+    monkeypatch.setattr(runner, "load_config", forbidden)
+    with pytest.raises(runner.RunReadyRefusal) as refused:
+        if boundary == "contract_refresh":
+            runner._ensure_contract(workload.store, workload.project, "task-0", True, {}, lambda _: None)
+        else:
+            runner._enforce_planning_gate(workload.store, workload.project, "task-0", True)
+    assert refused.value.reason in {"workload_selection_missing", "workload_selection_changed"}
+    assert list(workload.store.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_mutation_after_freeze_refuses_serial_and_parallel_before_autoplan(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch, parallel: bool,
+) -> None:
+    import importlib
+
+    from test_run_ready import _register_workload_task
+
+    admission = importlib.import_module("stagemesh.workload_preflight")
+    runner = importlib.import_module("stagemesh.parallel" if parallel else "stagemesh.run_ready")
+    _register_workload_task(workload.store, "task-0", "1000")
+    contract = workload.project / ".stagemesh/contracts/task-0.json"
+
+    def freeze_then_mutate(*args, **kwargs):
+        frozen = freeze_workload_selection(*args, **kwargs)
+        changed = copy.deepcopy(workload.snapshot)
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        workload.write(changed)
+        contract.unlink()
+        return frozen
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("contract or coordinator created after workload identity changed")
+
+    monkeypatch.setattr(runner if parallel else admission, "freeze_workload_selection", freeze_then_mutate)
+    serial = importlib.import_module("stagemesh.run_ready")
+    monkeypatch.setattr(serial, "refresh_stale_generated_contract", forbidden)
+    monkeypatch.setattr(serial, "create_contract", forbidden)
+    if parallel:
+        summary = runner.ParallelRunner(
+            workload.store, workload.project, forbidden, concurrency=1,
+            poll_seconds=0.01, sweep_worktrees=False,
+        ).run()
+        result = next(item.summary for item in summary.tasks if item.task_id == "task-0")
+    else:
+        result = runner.run_ready(workload.store, workload.project, forbidden, task_id="task-0")
+    assert result.stop_reason == "REFUSED:workload_selection_changed"
+    assert not contract.exists()
+    assert workload.store.task_contract("task-0") is None
+    assert workload.store.conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0] == 0
+    assert workload.store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+
+
+def test_resume_cannot_replace_frozen_selection(workload: WorkloadFixture) -> None:
+    from stagemesh.workload_preflight import WorkloadPreflightError
+
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    before = list(workload.store.conn.iterdump())
+    changed = copy.deepcopy(workload.snapshot)
+    changed["changes"][0]["scenarios"] += 1
+    changed["changes"][1]["scenarios"] -= 1
+    workload.write(changed)
+    current = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    reopened = Store(workload.store.db_path)
+    try:
+        with pytest.raises(WorkloadPreflightError) as refused:
+            freeze_workload_selection(workload.project, reopened, "task-0", current)
+        assert refused.value.code == "workload_selection_changed"
+        assert list(reopened.conn.iterdump()) == before
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("boundary", ["implementation", "subprocess", "pool", "review", "review_adapter", "planning", "challenge"])
+def test_dispatch_boundaries_refuse_changed_selection_without_side_effects(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    from stagemesh.config import load_config
+    from stagemesh.execution import SubprocessExecutor
+    from stagemesh.planning_execution import (
+        PlanningExecutionError,
+        _run_planning_candidates,
+        ensure_executed_planning,
+    )
+    from stagemesh.provider_pool import PooledExecutor, ProviderPool
+    from stagemesh.providers import RuntimeCommandAdapter
+    from stagemesh.review import Reviewer
+    from stagemesh.workload_preflight import WorkloadPreflightError
+
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    changed = copy.deepcopy(workload.snapshot)
+    changed["changes"][0]["scenarios"] += 1
+    changed["changes"][1]["scenarios"] -= 1
+    workload.write(changed)
+    before = list(workload.store.conn.iterdump())
+    adapter = RuntimeCommandAdapter("synthetic", ("never-run",))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("provider readiness or process reached with stale authority")
+
+    monkeypatch.setattr(RuntimeCommandAdapter, "check_stage_capacity", forbidden)
+    monkeypatch.setattr("stagemesh.providers._launch_provider_process", forbidden)
+    args = (workload.store, "task-0", None, workload.project)
+    calls = {
+        "implementation": lambda: adapter.execute(*args),
+        "subprocess": lambda: SubprocessExecutor(["never-run"]).run(*args),
+        "pool": lambda: PooledExecutor(ProviderPool([adapter], {"IMPLEMENT": (adapter.name,)})).run(*args),
+        "review": lambda: Reviewer(adapter=adapter).review(workload.store, "task-0", workload.base, workload.project),
+        "review_adapter": lambda: adapter.review_candidate("", workload.project, workload.base, store=workload.store, task_id="task-0"),
+        "planning": lambda: ensure_executed_planning(workload.store, workload.project, "task-0", "digest", "{}", workload.base, load_config(workload.project)),
+        "challenge": lambda: _run_planning_candidates(workload.store, workload.project, "task-0", workload.base, [adapter], "challenge", "", forbidden, protocol_role="challenger", pool=None),
+    }
+    with pytest.raises((WorkloadPreflightError, PlanningExecutionError)) as refused:
+        calls[boundary]()
+    assert refused.value.code == "workload_selection_changed"
+    assert list(workload.store.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("boundary", ["claim", "implementation"])
+def test_coordinator_rechecks_selection_after_approval_and_claim(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    from test_run_ready import _register_workload_task
+
+    from stagemesh.coordinator import Coordinator
+
+    _register_workload_task(workload.store, "task-0", "1000")
+    with workload.store.conn:
+        workload.store.conn.execute("UPDATE tasks SET stage='IMPLEMENT' WHERE id='task-0'")
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    coordinator = Coordinator(workload.store, workload.project)
+    original_claim = workload.store.acquire_claim
+
+    def mutate():
+        changed = copy.deepcopy(workload.snapshot)
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        workload.write(changed)
+
+    def approved(*args, **kwargs):
+        if boundary == "claim":
+            mutate()
+        return False
+
+    def claim(*args, **kwargs):
+        result = original_claim(*args, **kwargs)
+        if boundary == "implementation":
+            mutate()
+        else:
+            pytest.fail("claim acquired after authority changed")
+        return result
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("implementation dispatched after authority changed")
+
+    monkeypatch.setattr(coordinator, "_approval_refused", approved)
+    monkeypatch.setattr(workload.store, "acquire_claim", claim)
+    monkeypatch.setattr(coordinator.executor, "run", forbidden)
+    assert coordinator._advance_task("task-0") == 0
+    assert coordinator.last_execution_refusals[0]["reason_code"] == "workload_selection_changed"
+    task = workload.store.get_task("task-0")
+    assert task["status"] == "OPEN" and task["stage"] == "IMPLEMENT"
+    assert workload.store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+
+
+def test_custom_reviewer_cannot_retry_after_authority_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_review_terminalization import TASK, _project_with_candidate
+
+    from stagemesh.review import Reviewer
+    from stagemesh.workload_preflight import WorkloadPreflightError
+
+    project, store, candidate = _project_with_candidate(tmp_path)
+    report = {
+        "configured": True, "ok": True, "snapshot_digest": "a" * 64,
+        "base_revision": "b" * 40,
+        "admissions": {TASK: {"change_id": "c", "status": "READY", "files": ["README.md"],
+                              "operations": [{"path": "README.md", "operation": "modify"}]}},
+        "manifest_blobs": {"c": "d" * 40},
+    }
+    monkeypatch.setattr("stagemesh.workload_preflight.preflight_workload", lambda *args, **kwargs: copy.deepcopy(report))
+    freeze_workload_selection(project, store, TASK, workload_identity(report, TASK))
+    calls = []
+
+    class Adapter:
+        name = "reviewer"
+
+        def review(self, prompt):
+            calls.append(report["snapshot_digest"])
+            report["snapshot_digest"] = "e" * 64
+            return json.dumps({"decision": "REVIEW_INCOMPLETE", "reason": "retry"})
+
+    try:
+        with pytest.raises(WorkloadPreflightError) as refused:
+            Reviewer(adapter=Adapter(), require_independent=True).review(store, TASK, candidate, project)
+        assert refused.value.code == "workload_selection_changed"
+        assert calls == ["a" * 64]
+        assert store.conn.execute("SELECT COUNT(*) FROM executions WHERE status='RUNNING'").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_frozen_history_cannot_be_replaced_by_a_later_receipt(
+    workload: WorkloadFixture, conflicting: bool,
+) -> None:
+    from stagemesh.workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
+
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    if conflicting:
+        changed = copy.deepcopy(workload.snapshot)
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        workload.write(changed)
+    current = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    workload.store.add_audit_event("workload_preflight.selection", {"task_id": "task-0", **current})
+    reopened = Store(workload.store.db_path)
+    try:
+        if conflicting:
+            with pytest.raises(WorkloadPreflightError, match="conflicting"):
+                require_frozen_workload_selection(workload.project, reopened, "task-0")
+            with pytest.raises(WorkloadPreflightError, match="conflicting"):
+                freeze_workload_selection(workload.project, reopened, "task-0", current)
+        else:
+            require_frozen_workload_selection(workload.project, reopened, "task-0")
+            freeze_workload_selection(workload.project, reopened, "task-0", current)
+            assert reopened.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='workload_preflight.selection'").fetchone()[0] == 2
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("stage", ["IMPLEMENT", "REVIEW"])
+def test_pool_stops_readiness_when_first_probe_changes_authority(
+    workload: WorkloadFixture, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    from stagemesh.provider_pool import PooledExecutor, ProviderPool
+    from stagemesh.providers import RuntimeCommandAdapter
+    from stagemesh.workload_preflight import WorkloadPreflightError
+
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    calls = []
+
+    def capacity(adapter, capability):
+        calls.append(adapter.name)
+        changed = copy.deepcopy(workload.snapshot)
+        changed["changes"][0]["scenarios"] += 1
+        changed["changes"][1]["scenarios"] -= 1
+        workload.write(changed)
+        return "AVAILABLE"
+
+    monkeypatch.setattr(RuntimeCommandAdapter, "check_stage_capacity", capacity)
+    adapters = [RuntimeCommandAdapter(name, ("never-run",)) for name in ("first", "second")]
+    pool = ProviderPool(adapters, {stage: ("first", "second")})
+    with pytest.raises(WorkloadPreflightError) as refused:
+        if stage == "IMPLEMENT":
+            PooledExecutor(pool).run(workload.store, "task-0", None, workload.project)
+        else:
+            pool.review_adapter(workload.store, "task-0", workload.base, None, project=workload.project)
+    assert refused.value.code == "workload_selection_changed"
+    assert calls == ["first"]
+    assert workload.store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+def test_tool_setup_refuses_workload_changed_by_initial_attempt(
+    workload: WorkloadFixture, tmp_path: Path, runtime: bool,
+) -> None:
+    import sys
+
+    from test_run_ready import _register_workload_task
+
+    from stagemesh.execution import SubprocessExecutor
+    from stagemesh.providers import RuntimeCommandAdapter
+    from stagemesh.workload_preflight import WorkloadPreflightError
+
+    _register_workload_task(workload.store, "task-0", "1000")
+    selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
+    freeze_workload_selection(workload.project, workload.store, "task-0", selected)
+    script = tmp_path / "synthetic-provider.py"
+    script.write_text(
+        "import json,pathlib,sys\nsys.stdin.read()\n"
+        f"p=pathlib.Path({str(workload.path)!r})\ns=json.loads(p.read_text())\n"
+        "s['changes'][0]['scenarios']+=1\ns['changes'][1]['scenarios']-=1\n"
+        "p.write_text(json.dumps(s))\nprint('No module named x',file=sys.stderr)\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    marker = tmp_path / "SETUP_RAN"
+    setup = (sys.executable, "-c", f"from pathlib import Path;Path({str(marker)!r}).write_text('ran')")
+    command = (sys.executable, str(script))
+    executor = (
+        RuntimeCommandAdapter("test-provider", command, recovery_setup_actions=(("missing_dependency", setup),))
+        if runtime else SubprocessExecutor(list(command), recovery_setup_actions={"missing_dependency": list(setup)})
+    )
+    with pytest.raises(WorkloadPreflightError) as refused:
+        executor.run(workload.store, "task-0", None, workload.project)
+    assert refused.value.code == "workload_selection_changed"
+    assert not marker.exists()
+    assert preflight_workload(workload.project, workload.store)["ok"]
+    assert workload.store.conn.execute("SELECT COUNT(*) FROM executions WHERE actor LIKE '%:tool-recovery-setup'").fetchone()[0] == 0
+
+
 def test_frozen_selection_survives_store_reopen(workload: WorkloadFixture) -> None:
     with workload.store.conn:
         workload.store.conn.execute(
