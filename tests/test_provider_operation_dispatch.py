@@ -139,6 +139,22 @@ def test_setup_path_resolution_preserves_launch_directory_and_explicit_paths(tmp
         providers.distinct_setup_command(tmp_path, launch, (str(fixture), '--version'), ((fixture.name, 'run'),))
 
 
+@pytest.mark.parametrize(
+    ("name", "contents"),
+    [
+        ("setup-tool", b"#!/bin/sh\nexit 0\n"),
+        ("setup-tool.CMD", b"@exit /b 0\r\n"),
+    ],
+)
+def test_governed_setup_refuses_script_entry_points(tmp_path, monkeypatch, name, contents):
+    setup = tmp_path / name
+    setup.write_bytes(contents)
+    monkeypatch.setattr(providers, "_setup_executables", lambda token, *dirs: (setup,) if token == name else ())
+
+    with pytest.raises(providers.ToolRecoveryRefused, match="setup_script_not_authorized"):
+        providers.distinct_setup_command(tmp_path, tmp_path, (name,), ())
+
+
 def test_successful_implementation_records_exact_candidate_in_terminal_receipt(tmp_path, monkeypatch):
     rig = Rig(tmp_path, {'first':'ok'})
     bind_inputs(monkeypatch, rig)
