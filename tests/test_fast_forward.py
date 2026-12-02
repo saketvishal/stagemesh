@@ -61,7 +61,8 @@ def rig(tmp_path, monkeypatch, independent=True, intermediate=False):
 
 def test_supervised_ff_preserves_sha_lands_and_syncs_without_merge_commit(tmp_path, monkeypatch):
     repo, remote, base, sha, store, _ci, _adapter, _pr = rig(tmp_path, monkeypatch)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
     result = merger(record, clock() + 20)
@@ -75,7 +76,8 @@ def test_supervised_ff_preserves_sha_lands_and_syncs_without_merge_commit(tmp_pa
 def test_supervisor_refuses_non_independent_review_before_push(tmp_path, monkeypatch):
     repo, remote, base, sha, store, _ci, _adapter, _pr = rig(tmp_path, monkeypatch, independent=False)
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     result = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)(record, clock() + 20)
     assert not result["merged"] and git(remote, "rev-parse", "main") == base
 
@@ -90,7 +92,8 @@ def test_landing_waits_for_mergeability_recalculation(tmp_path, monkeypatch):
         return replace(pr, mergeable=None) if len(calls) == 1 else pr
     monkeypatch.setattr(adapter, "get", get)
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     result = ff.make_merger(
         store, repo, "refs/heads/main", ("web",), clock=clock, sleeper=lambda _seconds: None
     )(
@@ -111,7 +114,8 @@ def test_conflicted_published_candidate_requests_refresh_before_missing_ci(tmp_p
     monkeypatch.setattr(adapter, "get", lambda number: replace(pr, mergeable=False))
     monkeypatch.setattr(ci, "run_for", lambda sha: pytest.fail("obsolete candidate waited for CI"))
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     lines = []
     merger.progress = lines.append
@@ -130,7 +134,8 @@ def test_conflict_with_ancestral_base_is_reported_not_blindly_refreshed(tmp_path
     repo, remote, base, sha, store, ci, adapter, pr = rig(tmp_path, monkeypatch)
     monkeypatch.setattr(adapter, "get", lambda number: replace(pr, mergeable=False))
     monkeypatch.setattr(ci, "run_for", lambda sha: pytest.fail("known conflict waited for CI"))
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     result = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)(
         TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha), clock() + 20,
     )
@@ -147,8 +152,10 @@ def test_missing_checks_and_unknown_mergeability_have_bounded_visible_waits(tmp_
         monkeypatch.setattr(adapter, "get", lambda number: replace(pr, mergeable=None))
     ci.runs.clear()
     now = [time.time()]
-    clock = lambda: now[0]
-    sleeper = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    def clock():
+        return now[0]
+    def sleeper(seconds):
+        return now.__setitem__(0, now[0] + seconds)
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock, sleeper=sleeper)
     lines = []
     merger.progress = lines.append
@@ -199,7 +206,8 @@ def test_native_merger_lands_stacked_candidates_in_sequence(tmp_path, monkeypatc
     repo, remote, _base, first, second, store, ci, _adapter, _prs, records = stacked_rig(tmp_path, monkeypatch)
     if red_second:
         ci.runs[second] = HostedCIRun(second, {"web": GateOutcome("web", Conclusion.FAILURE)})
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     assert merger.validate_records(records, clock() + 30) is None
     assert merger(records[0], clock() + 30)["merged"]
@@ -238,7 +246,8 @@ def test_entire_stack_validation_rejects_invalid_later_member(tmp_path, monkeypa
     else:
         kind = EvidenceKind.REVIEW if failure == "review" else EvidenceKind.INTEGRATION
         store.add_evidence("SECOND", second, kind, EvidenceStatus.FAILED)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     assert merger.validate_records(records, clock() + 30)
     assert git(remote, "rev-parse", "main") == base == git(repo, "rev-parse", "main")
@@ -360,7 +369,8 @@ def test_supervised_ff_accepts_publisher_retry_branch(tmp_path, monkeypatch):
     git(repo, "push", "origin", f"{sha}:refs/heads/{retry_branch}")
     monkeypatch.setattr(adapter, "get", lambda number: replace(pr, head_ref=retry_branch))
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     result = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)(record, clock() + 20)
     assert result["merged"], result
     assert git(remote, "rev-parse", "main") == sha == git(repo, "rev-parse", "main")
@@ -438,8 +448,10 @@ def test_already_merged_pr_cannot_bypass_current_policy(tmp_path, monkeypatch, p
         monkeypatch.setattr(adapter, "_request", lambda method, path: (200,
             {"check_runs": []} if "/check-runs?" in path else []))
     now = [100.0]
-    clock = lambda: now[0]
-    sleeper = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    def clock():
+        return now[0]
+    def sleeper(seconds):
+        return now.__setitem__(0, now[0] + seconds)
     result = ff.make_merger(
         store,
         repo,
@@ -467,7 +479,8 @@ def test_crash_after_push_is_journaled_and_resumable_after_pr_disappears(tmp_pat
             raise TimeoutError("lost acknowledgment after push")
         return result
     monkeypatch.setattr(adapter, "bounded_git", crash)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
     result = merger(record, clock() + 20)
@@ -515,7 +528,8 @@ def test_required_legacy_status_and_app_checks_are_not_replaced_by_named_green_c
 def test_recorded_landing_survives_subsequent_observation_failure(tmp_path, monkeypatch):
     repo, _remote, _base, sha, store, _ci, adapter, _pr = rig(tmp_path, monkeypatch)
     monkeypatch.setattr(adapter, "sync_local", lambda sha: "local sync deliberately blocked")
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
     first = merger(record, clock() + 20)
@@ -550,7 +564,8 @@ def test_lost_push_ack_reconstructs_store_and_adapter_without_repeating_push(tmp
         return result
 
     monkeypatch.setattr(adapter, "bounded_git", lost_ack)
-    clock = lambda: 100.0
+    def clock():
+        return 100.0
     record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
     merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
     first = merger(record, clock() + 20)
