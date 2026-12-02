@@ -595,8 +595,9 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 217
+    assert len(FILE_TIER_MAP) == 218
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
+    assert FILE_TIER_MAP["tests/test_workload_preflight.py"] is TestTier.INTEGRATION_PROCESS
 
     # All tiers must have represented tests
     tiers_represented = set(FILE_TIER_MAP.values())
@@ -617,7 +618,7 @@ def test_catalog_completeness_and_canonical_bijection() -> None:
     duplicated_files = {
         file_path for file_path, count in Counter(lane_files).items() if count > 1
     }
-    assert duplicated_files == {"tests/test_workspace_ownership.py"}
+    assert duplicated_files == {"tests/test_workspace_ownership.py", "tests/test_workload_preflight.py"}
 
 
 def test_catalog_rejects_unreviewed_or_invalid_runtime_weights(
@@ -655,20 +656,20 @@ def test_live_canonical_collection_equals_tier_union() -> None:
     lane_tier_by_nodeid = {
         nodeid: lane.tier for lane in execution_lanes for nodeid in lane.files
     }
-    workspace_nodeids = {
+    mixed_tier_nodeids = {
         nodeid
         for nodeid in orchestrator._canonical_nodeids
-        if nodeid.startswith("tests/test_workspace_ownership.py::")
+        if nodeid.startswith(("tests/test_workspace_ownership.py::", "tests/test_workload_preflight.py::"))
     }
-    assert workspace_nodeids & set(TEST_NODEID_OVERRIDES) == set(TEST_NODEID_OVERRIDES)
+    assert mixed_tier_nodeids & set(TEST_NODEID_OVERRIDES) == set(TEST_NODEID_OVERRIDES)
     assert {
         nodeid
-        for nodeid in workspace_nodeids
+        for nodeid in mixed_tier_nodeids
         if lane_tier_by_nodeid[nodeid] is TestTier.NATIVE_PLATFORM
     } == set(TEST_NODEID_OVERRIDES)
     assert all(
         lane_tier_by_nodeid[nodeid] is TestTier.INTEGRATION_PROCESS
-        for nodeid in workspace_nodeids - set(TEST_NODEID_OVERRIDES)
+        for nodeid in mixed_tier_nodeids - set(TEST_NODEID_OVERRIDES)
     )
     parallel_tiers = {
         lane.tier for lane in execution_lanes if lane.parallel_safe

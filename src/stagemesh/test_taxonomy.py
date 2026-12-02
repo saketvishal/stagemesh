@@ -154,6 +154,7 @@ TIER_ISOLATION_CONTRACTS: dict[TestTier, IsolationContract] = {
 # Explicit file classification: Every test file is mapped to exactly one tier.
 # Filenames are stored with forward slashes, relative to repo root.
 FILE_TIER_MAP: dict[str, TestTier] = {
+    "tests/test_workload_preflight.py": TestTier.INTEGRATION_PROCESS,
     # -------------------------------------------------------------------------
     # 1. Deterministic Unit (55 files)
     # -------------------------------------------------------------------------
@@ -845,6 +846,9 @@ FILE_RUNTIME_SECONDS: dict[str, float] = {
 
 
 TEST_NODEID_OVERRIDES: dict[str, TestTier] = {
+    # Recovery setup crosses native process/path boundaries on both supported hosts.
+    "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[False]": TestTier.NATIVE_PLATFORM,
+    "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[True]": TestTier.NATIVE_PLATFORM,
     # These contracts create, kill, and then classify a real owner process. High
     # Windows process churn can reuse the PID before identity observation, so
     # they belong with the explicit serial native process-liveness evidence.
