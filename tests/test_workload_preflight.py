@@ -191,7 +191,7 @@ def _source_state(
     }
 
 
-def _full_fixture(tmp_path: Path) -> WorkloadFixture:
+def _full_fixture(tmp_path: Path, *, setup_guard_only: bool = False) -> WorkloadFixture:
     project = tmp_path / "project"
     project.mkdir()
     git = GitWorkspace(project)
@@ -227,16 +227,17 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
         "        run: echo '${{ github.event.pull_request.head.sha }}'\n",
     )
 
-    child_ids = [f"child-{index:02d}" for index in range(89)]
+    child_ids = [] if setup_guard_only else [f"child-{index:02d}" for index in range(89)]
     parent_children: dict[str, list[str]] = {}
     offset = 0
-    for parent_index in range(33):
+    for parent_index in range(0 if setup_guard_only else 33):
         amount = 3 if parent_index < 23 else 2
         parent_children[f"change-{42 + parent_index:02d}"] = child_ids[offset : offset + amount]
         offset += amount
 
     manifest_files: dict[str, list[dict[str, str]]] = {}
-    for index in range(77):
+    change_count = 2 if setup_guard_only else 77
+    for index in range(change_count):
         change_id = f"change-{index:02d}"
         if index < 42:
             files = _direct_files(index)
@@ -267,7 +268,7 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
     store.migrate()
     changes: list[dict[str, object]] = []
     source_states: dict[str, dict[str, object]] = {}
-    for index in range(77):
+    for index in range(change_count):
         change_id = f"change-{index:02d}"
         implementation_id, specification_id = str(1000 + index), str(2000 + index)
         ready = index < 7
@@ -383,7 +384,10 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
     snapshot: dict[str, object] = {
         "schema_version": 1,
         "base_revision": base,
-        "expected": EXPECTED,
+        "expected": (
+            dict.fromkeys(EXPECTED, 0) | {"active_changes": 2, "direct": 2, "scenarios": 10, "task_types": 2}
+            if setup_guard_only else EXPECTED
+        ),
         "changes": changes,
         "children": children,
     }
@@ -395,6 +399,15 @@ def _full_fixture(tmp_path: Path) -> WorkloadFixture:
 @pytest.fixture
 def workload(tmp_path: Path) -> WorkloadFixture:
     fixture = _full_fixture(tmp_path)
+    yield fixture
+    fixture.store.close()
+
+
+@pytest.fixture
+def setup_guard_workload(tmp_path: Path) -> WorkloadFixture:
+    # Two direct changes are sufficient to mutate a frozen selection while
+    # keeping the snapshot valid and all aggregate scenario counts unchanged.
+    fixture = _full_fixture(tmp_path, setup_guard_only=True)
     yield fixture
     fixture.store.close()
 
@@ -1035,7 +1048,7 @@ def test_pool_stops_readiness_when_first_probe_changes_authority(
 
 @pytest.mark.parametrize("runtime", [False, True])
 def test_tool_setup_refuses_workload_changed_by_initial_attempt(
-    workload: WorkloadFixture, tmp_path: Path, runtime: bool,
+    setup_guard_workload: WorkloadFixture, tmp_path: Path, runtime: bool,
 ) -> None:
     import sys
 
@@ -1045,6 +1058,7 @@ def test_tool_setup_refuses_workload_changed_by_initial_attempt(
     from stagemesh.providers import RuntimeCommandAdapter
     from stagemesh.workload_preflight import WorkloadPreflightError
 
+    workload = setup_guard_workload
     _register_workload_task(workload.store, "task-0", "1000")
     selected = workload_identity(preflight_workload(workload.project, workload.store), "task-0")
     freeze_workload_selection(workload.project, workload.store, "task-0", selected)
@@ -1068,6 +1082,8 @@ def test_tool_setup_refuses_workload_changed_by_initial_attempt(
     with pytest.raises(WorkloadPreflightError) as refused:
         executor.run(workload.store, "task-0", None, workload.project)
     assert refused.value.code == "workload_selection_changed"
+    updated = json.loads(workload.path.read_text(encoding="utf-8"))
+    assert [change["scenarios"] for change in updated["changes"]] == [6, 4]
     assert not marker.exists()
     assert preflight_workload(workload.project, workload.store)["ok"]
     assert workload.store.conn.execute("SELECT COUNT(*) FROM executions WHERE actor LIKE '%:tool-recovery-setup'").fetchone()[0] == 0
