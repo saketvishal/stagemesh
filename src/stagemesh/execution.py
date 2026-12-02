@@ -507,9 +507,11 @@ class SubprocessExecutor(Executor):
         import shutil
 
         from . import provider_authorization
+        from .workload_preflight import require_frozen_workload_selection
 
         if provider_authorization.unattended():  # a bare command runner has no per-provider allowlist: never use it unattended
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason="provider_not_authorized: SubprocessExecutor is not available unattended")
+        require_frozen_workload_selection(project, store, task_id)
         executable = self.command[0] if self.command else ""
         if not executable or not shutil.which(executable):
             return ExecutionResult(
@@ -551,6 +553,9 @@ class SubprocessExecutor(Executor):
         from .efficiency import CallRecorder
 
         def launch_attempt():  # type: ignore[no-untyped-def]
+            from .workload_preflight import require_frozen_workload_selection
+
+            require_frozen_workload_selection(project, store, task_id)
             try:
                 proc = subprocess.Popen(
                     configured_command,
@@ -659,6 +664,9 @@ class SubprocessExecutor(Executor):
                     next_attempt: list[object] = next_attempt,
                     next_failure: list[ExecutionResult] = next_failure,
                 ) -> bool:
+                    from .workload_preflight import require_frozen_workload_selection
+
+                    require_frozen_workload_selection(project, store, task_id)
                     if refusal := provider_budget_refusal(store, task_id, project):
                         raise ToolRecoveryRefused(refusal)
                     try:

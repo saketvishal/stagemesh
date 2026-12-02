@@ -40,6 +40,7 @@ from .diagnosis import (
 from .domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus, Stage, TaskStatus
 from .efficiency import BudgetPolicy, record_provider_call, take_call_usage
 from .execution import Executor, FakeExecutor
+from .workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
 from .execution_ownership import execution_tree_unresolved
 from .git import GitError, GitWorkspace
 from .integration import Integrator
@@ -333,6 +334,12 @@ class Coordinator:
             with admission:
                 entered = True
                 return self._advance_task_owned(task_id)
+        except WorkloadPreflightError as exc:
+            self.last_execution_refusals = [{
+                "task_id": task_id, "execution_ids": [], "kinds": [],
+                "reason_code": exc.code, "reason": str(exc),
+            }]
+            return 0
         except (IntegrationLockTimeout, OSError):
             if entered:
                 raise  # a stage's own integration timeout is not an admission refusal
@@ -349,6 +356,7 @@ class Coordinator:
         from .auto_plan import task_labels
         from .selection_scope import ScopeError, drains_candidate, record_task, refresh
 
+        require_frozen_workload_selection(self.project, self.store, task_id)
         try:
             before_refresh = self.store.get_task(task_id)
             scope = getattr(self.store, "selection_scope", None)
@@ -445,6 +453,7 @@ class Coordinator:
             ):
                 return 0  # before the claim and before any process: nothing is acquired, started, or released
             worker_id = self.worker_id
+            require_frozen_workload_selection(self.project, self.store, task_id)
             claim_id = (self.store.acquire_claim(task_id, worker_id,
                 admission_check=lambda: not outside_label_selector(self.store, self.store.get_task(task_id), self.required_label))
                 if self.required_label or getattr(self.store, "selection_scope", None)
@@ -465,6 +474,7 @@ class Coordinator:
             previous_candidate = self.store.latest_candidate(task_id)
             previous_candidate_sha = None if previous_candidate is None else str(previous_candidate["sha"])
             try:
+                require_frozen_workload_selection(self.project, self.store, task_id)
                 result = self.executor.run(self.store, task_id, claim_id, self.project)
             except OperatorStopRequested as exc:
                 if not exc.cleanup_complete:
@@ -477,6 +487,9 @@ class Coordinator:
                     self.store.finish_execution(execution["id"], ExecutionStatus.FAILED, result="operator_stop")
                 self._release_unsuccessful_implementation(task_id, claim_id, status="STOPPED", reason="operator_stop",
                     candidate_sha=None, durable_handoff=False)
+                raise
+            except WorkloadPreflightError:
+                self.store.release_claim(claim_id)
                 raise
             except Exception as exc:  # noqa: BLE001 - provider crashes must release implementation claims.
                 self._release_unsuccessful_implementation(
@@ -793,6 +806,7 @@ class Coordinator:
                     )
                 if self._approval_refused(task_id, BOUNDARY_REVIEW, candidate_sha=sha, required_roles=("implementer",)):
                     return 0  # the reviewer is checked again once selected, still before its process starts
+                require_frozen_workload_selection(self.project, self.store, task_id)
                 review_status = (
                     self.reviewer.review(
                         self.store,

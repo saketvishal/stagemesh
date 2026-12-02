@@ -53,6 +53,7 @@ from .recovery import (
 from .run_ready import (
     RunReadyRefusal,
     RunSummary,
+    _enforce_workload_selection,
     _ensure_contract,
     _recover_dead,
     _stage_status,
@@ -749,6 +750,10 @@ class ParallelRunner:
 
     def _admit(self, task_id: str, contract: ChangeContract) -> RunReadyRefusal | None:
         """A last per-task gate before a task is started; return a refusal to keep it out of the run."""
+        try:
+            _enforce_workload_selection(self.store, self.project, task_id)
+        except RunReadyRefusal as exc:
+            return exc
         return None
 
     def _refuse_unrunnable(self, summary: ParallelSummary, skipped: list[dict[str, str]], attempted: set[str]) -> None:
@@ -816,6 +821,7 @@ class ParallelRunner:
             self._say(task_id, format_step_update(step, notices=notices))
 
         try:
+            _enforce_workload_selection(store, self.project, task_id)
             try:
                 coordinator = self.make_coordinator(TargetSelection(task_id), store, task_id)
                 coordinator.required_label = self.policy.required_label
@@ -854,6 +860,14 @@ class ParallelRunner:
             if summary.stop_reason == "DONE":
                 remove_task_workspace(self.project, task_id)
                 self.note(task_id, "worktree_removed")
+        except RunReadyRefusal as exc:
+            summary.started = False
+            summary.stop_reason = f"REFUSED:{exc.reason}"
+            summary.message = exc.message
+        except WorkloadPreflightError as exc:
+            summary.started = False
+            summary.stop_reason = f"REFUSED:{exc.code}"
+            summary.message = str(exc)
         except BaseException as exc:  # noqa: BLE001 - one task's crash must never reach the other tasks
             summary.stop_reason = "ERROR"
             summary.message = f"{type(exc).__name__}: {exc}"

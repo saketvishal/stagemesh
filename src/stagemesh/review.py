@@ -33,6 +33,7 @@ from .research_context import accepted_research_evidence
 from .review_disposition import record_review_findings, unresolved_adverse_review_findings
 from .review_identity import implementation_identity, take_review_identity, valid_command_snapshot
 from .review_remediation import REMEDIATION_KINDS
+from .workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
 from .spec_planning import (
     BOUNDARY_REVIEW,
     accepted_planning_context,
@@ -51,6 +52,17 @@ class ReviewFinding:
 
 INFRASTRUCTURE_FAILURE = "INFRASTRUCTURE_FAILURE"
 MAX_REVIEW_EXECUTION_RESULT_CHARS = 200
+
+
+def _pool_project_context(pool: object, project: Path) -> dict[str, Path]:
+    """Pass authority through native/scoped pools while retaining external pool protocols."""
+    try:
+        parameters = inspect.signature(pool.review_adapter).parameters.values()
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    if any(p.name == "project" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+        return {"project": project}
+    return {}
 
 
 def _reviewer_candidates(adapter: object | None, considered: list[dict[str, object]], default: str) -> tuple[str, ...]:
@@ -853,6 +865,7 @@ class Reviewer:
         *,
         preferred_providers: tuple[str, ...] = (),
     ) -> EvidenceStatus:
+        require_frozen_workload_selection(project, store, task_id)
         if not self.separate_roles:
             return self._review_role(
                 store,
@@ -889,6 +902,7 @@ class Reviewer:
         role: str | None = None, prior_roles: dict | None = None,
         preferred_providers: tuple[str, ...] = (),
     ) -> EvidenceStatus:
+        require_frozen_workload_selection(project, store, task_id)
         execution_id: str | None = None
         reviewer_provider = self.provider_name
 
@@ -943,6 +957,7 @@ class Reviewer:
                     else:
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
+                            **_pool_project_context(selection_pool, project),
                             excluded_providers=(normal["provider"],) if normal else (),
                             excluded_command_digests=tuple(excluded_commands),
                             preferred_providers=preferred_providers,
@@ -957,6 +972,7 @@ class Reviewer:
                         task_id,
                         candidate_sha,
                         implementer,
+                        **_pool_project_context(self.review_pool, project),
                         preferred_providers=preferred_providers,
                     )
                 considered = [v.to_dict() for v in verdicts]
@@ -986,6 +1002,7 @@ class Reviewer:
             if approval is not None and not approval.allowed:
                 # Refuse before creating execution/evidence or invoking any initial/fallback review provider.
                 return EvidenceStatus.CAPACITY
+            require_frozen_workload_selection(project, store, task_id)
             execution_id = store.start_execution(
                 task_id=task_id,
                 claim_id=None,
@@ -1184,6 +1201,7 @@ class Reviewer:
                     candidate_review = getattr(adapter, "review_candidate", None)
                     verdict = ReviewVerdict(VERDICT_REVIEW_INCOMPLETE, reason="review_not_attempted")
                     for attempt in range(1 + self.max_incomplete_retries):
+                        require_frozen_workload_selection(project, store, task_id)
                         if role is not None:
                             from .providers import _provider_budget_refusal
 
@@ -1305,6 +1323,8 @@ class Reviewer:
             except TimeoutError as exc:
                 infrastructure_failure = _review_exception_reason(exc) or "review_timeout"
                 review_payload["review_exception"] = infrastructure_failure
+            except WorkloadPreflightError:
+                raise
             except Exception as exc:  # noqa: BLE001 - review infrastructure failures must not strand RUNNING executions.
                 infrastructure_failure = _review_exception_reason(exc)
                 review_payload["review_exception"] = infrastructure_failure

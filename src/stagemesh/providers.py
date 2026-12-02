@@ -303,9 +303,12 @@ class RuntimeCommandAdapter:
         return CapacityKind.AVAILABLE
 
     def execute(self, store: Store, task_id: str, claim_id: str | None, project: Path) -> ExecutionResult:
+        from .workload_preflight import require_frozen_workload_selection
+
         refused = _authorization_refusal(self, project, "code")
         if refused:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=f"provider_not_authorized: {refused}")
+        require_frozen_workload_selection(project, store, task_id)
         capacity = self.check_stage_capacity("code")
         if capacity != CapacityKind.AVAILABLE:
             reason = "provider_permission_denied" if capacity == CapacityKind.PERMISSION else "provider_unavailable"
@@ -468,6 +471,9 @@ class RuntimeCommandAdapter:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=budget_problem)
         _record_capability_attachments(store, task_id, self.name, "IMPLEMENT", capability_audit)
         def launch_attempt():  # type: ignore[no-untyped-def]
+            from .workload_preflight import require_frozen_workload_selection
+
+            require_frozen_workload_selection(project, store, task_id)
             try:
                 attempt_proc, temporary_settings = _launch_provider_process(
                     command,
@@ -623,6 +629,9 @@ class RuntimeCommandAdapter:
                         )
                     else:
                         def run_setup(argv: tuple[str, ...]) -> bool:
+                            from .workload_preflight import require_frozen_workload_selection
+
+                            require_frozen_workload_selection(project, store, task_id)
                             if budget_refusal := _provider_budget_refusal(store, task_id, project):
                                 raise ToolRecoveryRefused(budget_refusal)
                             refused_setup = _authorization_refusal(self, project, "code", command=argv)
@@ -899,9 +908,13 @@ class RuntimeCommandAdapter:
         store: Store | None = None,
         task_id: str | None = None,
     ) -> str:
+        from .workload_preflight import require_frozen_workload_selection
+
         refused = _authorization_refusal(self, project, "review")
         if refused:
             return _review_infrastructure_failure("provider_not_authorized", refused)
+        if store is not None and task_id is not None:
+            require_frozen_workload_selection(project, store, task_id)
         capacity = self.check_stage_capacity("review")
         if capacity != CapacityKind.AVAILABLE:
             reason = "provider_permission_denied" if capacity == CapacityKind.PERMISSION else "provider_unavailable"
@@ -1070,6 +1083,7 @@ class RuntimeCommandAdapter:
             if refused:
                 return _review_infrastructure_failure("provider_not_authorized", refused)
             if store is not None and task_id is not None:
+                require_frozen_workload_selection(project, store, task_id)
                 _record_capability_attachments(store, task_id, self.name, "REVIEW", capability_audit)
             cleanup_confirmed = False  # an interrupted Popen attempt may already have created a child
             try:

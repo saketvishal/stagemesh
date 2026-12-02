@@ -630,12 +630,26 @@ def _governed_window_planning_block(
     if config.governance_profile != "governed-sdd":
         return None
     from .planning_execution import governed_pickup_error, governed_planning_pool
+    from .workload_preflight import (
+        WorkloadPreflightError,
+        preflight_workload,
+        require_frozen_workload_selection,
+        workload_selection_recorded,
+    )
 
     pool = governed_planning_pool(
         config, unattended=True, live_acceptance="required" if options.strict_live else "skip_failed",
     )
 
     def blocked(task_id: str) -> str | None:
+        # Queue previews are read-only. A fresh configured task is frozen by
+        # the runner, which performs task-bound readiness after selection.
+        if not workload_selection_recorded(store, task_id) and preflight_workload(project, store).get("configured"):
+            return None
+        try:
+            require_frozen_workload_selection(project, store, task_id)
+        except WorkloadPreflightError as exc:
+            return f"{exc.code}: {exc}"
         error = governed_pickup_error(store, project, task_id, config, pool, planned_baseline(task_id))
         return f"{error}; next: {_PLANNING_PROVIDER_FIX}" if error is not None else None
 
@@ -678,6 +692,7 @@ def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: b
         pool = ProviderPool(
             adapters,
             pools,
+            project=config.project,
             require_independent=config.require_independent_review,
             cooldown_seconds=config.provider_failure_cooldown_seconds,
             policy=config.provider_selection_policy,
