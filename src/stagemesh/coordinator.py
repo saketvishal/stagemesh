@@ -988,7 +988,7 @@ class Coordinator:
     def _implementation_may_still_run(self, task_id: str) -> bool:
         """True when a prior implementation process is LIVE or of UNKNOWN state; lease expiry is not proof of death."""
         from .provider_operations import recovery_problem
-        if recovery_problem(self.store, task_id=task_id) is not None:
+        if recovery_problem(self.store, task_id=task_id, project=self.project) is not None:
             return True
         for execution in self.store.running_executions():
             if execution["task_id"] != task_id or execution["kind"] != "IMPLEMENTATION":

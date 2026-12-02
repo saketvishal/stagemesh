@@ -31,9 +31,21 @@ class ReviewDispatch:
     role: str
     pending: DispatchIntent | None = None
     cleanup_confirmed: bool = False
+    lifecycle_execution_id: str | None = None
 
 
 _current: ContextVar[ReviewDispatch | None] = ContextVar('review_dispatch_operation', default=None)
+
+
+def bind_review_owner(execution_id: str) -> None:
+    scope = _current.get()
+    if scope is not None:
+        scope.lifecycle_execution_id = execution_id
+
+
+def is_current_review_owner(store: Store, execution_id: str) -> bool:
+    scope = _current.get()
+    return scope is not None and scope.store is store and scope.lifecycle_execution_id == execution_id
 
 
 def review_context(store: Store | None, project: Path, task: str | None, candidate: str) -> tuple[Store | None, str | None]:

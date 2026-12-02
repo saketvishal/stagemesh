@@ -1013,6 +1013,7 @@ class Reviewer:
                 actor=reviewer_provider,
                 **owner_execution_fields(),
             )
+            provider_review_operations.bind_review_owner(execution_id)
             if self.fail_capacity:
                 store.add_evidence(task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.CAPACITY, {"provider": "fake"})
                 finish_running(ExecutionStatus.FAILED, result="capacity")

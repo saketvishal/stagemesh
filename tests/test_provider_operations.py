@@ -294,7 +294,8 @@ def test_repair_authorization_requires_exact_consumed_allowance_and_successful_p
     if mutation != 'unknown_predecessor':
         finish_attempt(ledger, old, ExecutionStatus.FAILED if mutation == 'failed_predecessor' else ExecutionStatus.SUCCEEDED,
                        result='failed' if mutation == 'failed_predecessor' else None, candidate_sha='d'*40)
-    claim = None if mutation == 'no_allowance' else repair_allowance(ledger, 'e'*40 if mutation == 'wrong_candidate' else 'd'*40)
+    # An unresolved dispatch cannot even advance the task to acquire a repair claim.
+    claim = None if mutation in {'no_allowance', 'unknown_predecessor'} else repair_allowance(ledger, 'e'*40 if mutation == 'wrong_candidate' else 'd'*40)
     current = inputs(candidate_sha='d'*40, plan_digest='e'*64 if mutation == 'changed_plan' else None)
     with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
         reserve(ledger, current, claim=claim)

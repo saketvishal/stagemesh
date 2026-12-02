@@ -244,3 +244,89 @@ def test_workspace_owner_loss_cannot_overwrite_unknown_outcome_or_release_live_c
             child.kill()
             child.communicate(timeout=5)
         rig.store.close()
+
+
+@pytest.mark.parametrize('authority', ['profile', 'snapshot', 'prior_operation'])
+@pytest.mark.parametrize('owner', ['missing', 'dead', 'unknown_status', 'live'])
+@pytest.mark.parametrize('boundary', ['fence', 'expire', 'advance', 'dead_recovery', 'supervisor', 'dispatch', 'workspace_cleanup'])
+def test_governed_legacy_execution_without_terminal_proof_cannot_be_replaced(tmp_path, authority, owner, boundary):
+    from stagemesh.autonomy.decisions import Action
+    from stagemesh.autonomy.supervisor import Supervisor
+    from stagemesh.domain import ExecutionKind, Stage
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.process_identity import owner_execution_fields
+    from stagemesh.workload_preflight import DEFAULT_SNAPSHOT
+    rig = Rig(tmp_path, {'first':'ok'})
+    try:
+        rig.tick()
+        if authority == 'prior_operation':
+            initial = provider_operations.reserve_attempt(rig.store,
+                OperationInputs(TASK, 'org/repo', rig.base, 'b'*64, None, 'IMPLEMENT', None, None, None, None),
+                claim_id=None, command=command_snapshot('first', ['synthetic']))
+            provider_operations.finish_attempt(rig.store, initial, ExecutionStatus.FAILED, result='unavailable')
+        claim = rig.store.acquire_claim(TASK, 'legacy-worker')
+        fields = (dict(pid=99999999, process_create_time=42.0, boot_id='dead-boot', executable='/synthetic/provider')
+                  if owner == 'dead' else {})
+        if owner == 'live':
+            fields = owner_execution_fields()
+        execution = rig.store.start_execution(task_id=TASK, claim_id=claim, kind=ExecutionKind.IMPLEMENTATION, actor='legacy-worker', **fields)
+        if owner == 'unknown_status':
+            rig.store.conn.execute("UPDATE executions SET status='UNKNOWN' WHERE id=?", (execution,))
+            rig.store.conn.commit()
+        if authority == 'profile':
+            config = {'governance_profile':'governed-sdd', 'providers':{'planner':'planner','challenger':'challenger'},
+                      'authorization':{'unattended_providers':['planner','challenger']}, 'routing':{'require_independent_review':True},
+                      'planning_gate':{'planner_provider':'planner','challenger_provider':'challenger',
+                                       'approval_authority':{'version':1,'authority_id':'project-owner:fixture','approver_id':'owner:fixture'}},
+                      'merging':{'mode':'pr_only'}}
+            (rig.project / '.stagemesh' / 'config.json').write_text(json.dumps(config))
+        elif authority == 'snapshot':
+            (rig.project / DEFAULT_SNAPSHOT).write_text('{}')
+        expected = 'legacy_operation_live' if owner == 'live' else 'legacy_operation_unknown'
+        assert provider_operations.recovery_problem(rig.store, execution_id=execution) == expected
+        if boundary == 'fence':
+            assert not rig.store.fence_unknown_execution(execution, 'synthetic replacement')
+        elif boundary == 'expire':
+            rig.store.conn.execute('UPDATE claims SET lease_expires_at=0 WHERE id=?', (claim,))
+            rig.store.conn.commit()
+            assert rig.store.acquire_claim(TASK, 'replacement') is None
+        elif boundary == 'advance':
+            with pytest.raises(provider_operations.OperationRefusal, match=expected):
+                rig.store.advance_task(TASK, Stage.VALIDATE)
+            with pytest.raises(provider_operations.OperationRefusal, match=expected):
+                rig.store.advance_task_baseline(TASK, 'f'*40, {})
+        elif boundary == 'dead_recovery':
+            assert not rig.store.recover_stale_execution_claim(execution, 'DEAD_PROCESS_IDENTITY')
+            assert not rig.store.mark_orphan_running_execution_failed(execution, 'DEAD_PROCESS_IDENTITY')
+            assert rig.coordinator._implementation_may_still_run(TASK)
+        elif boundary == 'dispatch':
+            with pytest.raises(provider_operations.OperationRefusal, match=expected):
+                provider_operations.reserve_attempt(rig.store,
+                    OperationInputs(TASK, 'org/repo', rig.base, 'b'*64, None, 'IMPLEMENT', None, None, None, None),
+                    claim_id=claim, command=command_snapshot('replacement', ['synthetic']))
+        elif boundary == 'workspace_cleanup':
+            from types import SimpleNamespace
+            from stagemesh.workspace_guard import _fail_execution
+            _fail_execution(SimpleNamespace(store=rig.store, execution_id=execution))
+        else:
+            supervisor = Supervisor(rig.store, rig.project, integration_ref='integration')
+            assert supervisor.recover_execution(TASK, execution, age_seconds=100000).action == (Action.WAIT if owner == 'live' else Action.HOLD_FAIL_CLOSED)
+        rig.store.release_claim(claim)
+        assert rig.store.conn.execute('SELECT active FROM claims WHERE id=?', (claim,)).fetchone()[0] == 1
+        assert rig.store.conn.execute('SELECT status FROM executions WHERE id=?', (execution,)).fetchone()[0] == ('UNKNOWN' if owner == 'unknown_status' else 'RUNNING')
+    finally:
+        rig.store.close()
+
+
+def test_legacy_ungoverned_unknown_fencing_policy_is_preserved(tmp_path):
+    from stagemesh.domain import ExecutionKind
+    rig = Rig(tmp_path, {'first':'ok'})
+    try:
+        rig.tick()
+        claim = rig.store.acquire_claim(TASK, 'legacy-worker')
+        execution = rig.store.start_execution(task_id=TASK, claim_id=claim, kind=ExecutionKind.IMPLEMENTATION, actor='legacy-worker')
+        assert provider_operations.recovery_problem(rig.store, execution_id=execution) is None
+        assert rig.store.fence_unknown_execution(execution, 'existing legacy policy')
+        assert rig.store.conn.execute('SELECT active FROM claims WHERE id=?', (claim,)).fetchone()[0] == 0
+    finally:
+        rig.store.close()

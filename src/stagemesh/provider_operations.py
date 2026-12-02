@@ -14,6 +14,7 @@ import re
 import time
 import uuid
 import sqlite3
+from pathlib import Path
 
 from .domain import ExecutionKind, ExecutionStatus
 from .persistence import Store
@@ -281,6 +282,8 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         history = _history(store)
         _validate_claim(store, claim_id, inputs.task_id, active=True)
         inputs = _repair_inputs(store, inputs, claim_id, history)
+        if problem := recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
+            raise OperationRefusal(problem)
         intents = [r for r in history if r['event'] == 'intent']
         same_scope = [r for r in intents if r['operation_digest'] == inputs.operation_digest]
         candidates = sorted(row[0] for row in store.conn.execute('SELECT id FROM candidates WHERE task_id=?', (inputs.task_id,)))
@@ -447,7 +450,7 @@ def finish_execution(store: Store, execution_id: str, status: ExecutionStatus, c
                    status, candidate_sha=candidate_sha, result=result)
 
 
-def recovery_problem(store: Store, *, task_id: str | None = None, execution_id: str | None = None) -> str | None:
+def recovery_problem(store: Store, *, task_id: str | None = None, execution_id: str | None = None, project: Path | None = None, allow_review_owner: bool = False) -> str | None:
     """An unconfirmed dispatch remains held even when its process is now dead."""
     try:
         history = _history(store)
@@ -463,6 +466,36 @@ def recovery_problem(store: Store, *, task_id: str | None = None, execution_id: 
         terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == intent['digest']]
         if not terminal or terminal[0]['status'] == ExecutionStatus.UNKNOWN:
             return 'operation_unknown'
+    try:
+        return _legacy_recovery_problem(store, history, task_id, execution_id, project, allow_review_owner)
+    except (ValueError, TypeError, KeyError):
+        return 'operation_authority_invalid'
+
+
+def _legacy_recovery_problem(store: Store, history: list[JsonObject], task: str | None, execution: str | None, project: Path | None, allow_review_owner: bool) -> str | None:
+    from .config import load_config
+    from .exact_delivery import project_root, required
+    from .process_identity import classify_process, process_identity
+    from .provider_review_operations import is_current_review_owner
+    owned = {row['execution_id'] for row in history if row['event'] == 'intent'}
+    prior_tasks = {row['task_id'] for row in history}
+    rows = [row for row in store.conn.execute("SELECT * FROM executions WHERE status IN ('RUNNING','UNKNOWN') AND kind IN ('IMPLEMENTATION','REVIEW')")
+            if row['id'] not in owned and (task is None or row['task_id'] == task) and (execution is None or row['id'] == execution)]
+    if not rows:
+        return None
+    root = project_root(store, project)
+    governed = root is not None and load_config(root).governance_profile == 'governed-sdd'
+    for row in rows:
+        if not (governed or row['task_id'] in prior_tasks or required(store, row['task_id'], root)):
+            continue
+        saved = store.execution_process_identity(row['id'])
+        state = classify_process(saved, process_identity(saved.pid))
+        if allow_review_owner and row['status'] == ExecutionStatus.RUNNING and state == 'LIVE' and is_current_review_owner(store, row['id']):
+            continue
+        if row['status'] == ExecutionStatus.UNKNOWN or state != 'LIVE':
+            # A dead process without its original terminal proof is still an unknown side effect.
+            return 'legacy_operation_unknown'
+        return 'legacy_operation_live'
     return None
 
 
@@ -480,7 +513,7 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
     old = _input(latest['inputs'])
     if _raw_inputs(old) == _raw_inputs(inputs):
         return replace(inputs, authorization_digest=old.authorization_digest)
-    if recovery_problem(store, task_id=inputs.task_id):
+    if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')
     if inputs.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
         from .provider_review_operations import authorize_review_repair
