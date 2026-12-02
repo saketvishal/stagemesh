@@ -1445,3 +1445,40 @@ def test_scope_manifest_strict_shapes_and_paths() -> None:
                     }
                 )
             )
+
+
+@pytest.mark.parametrize('same_connection', [False, True])
+def test_verifier_refuses_source_records_combined_across_atomic_publication(setup_guard_workload, monkeypatch, same_connection):
+    fixture = setup_guard_workload
+    reader = fixture.store
+    writer = reader if same_connection else Store(reader.db_path)
+    change = fixture.snapshot['changes'][-1]
+    implementation_id = change['implementation_source']['id']
+    specification_id = change['specification_source']['id']
+    implementation = reader.source_state('github', implementation_id)
+    specification = reader.source_state('github', specification_id)
+    writer.cache_source('github', specification_id, {**specification, 'revision': 'other'}, 'OPEN')
+    assert not preflight_workload(fixture.project, reader)['ok']
+    original = reader.source_state
+    published = []
+
+    def read(source, source_id):
+        value = original(source, source_id)
+        if source_id == implementation_id and not published:
+            published.append(True)
+            with writer.conn.atomic():
+                writer.cache_source('github', implementation_id, {**implementation, 'revision': 'other'}, 'OPEN')
+                writer.cache_source('github', specification_id, specification, 'OPEN')
+        return value
+
+    try:
+        monkeypatch.setattr(reader, 'source_state', read)
+        report = preflight_workload(fixture.project, reader)
+        assert published
+        assert not report['ok'], 'no complete published source epoch supports this authority'
+        assert report['errors'][0]['code'] == 'source_snapshot_changed'
+        monkeypatch.undo()
+        assert not preflight_workload(fixture.project, reader)['ok']
+    finally:
+        if not same_connection:
+            writer.close()
