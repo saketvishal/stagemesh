@@ -188,6 +188,8 @@ def governed_pickup_error(
     )
     if approved is not None and approved.allowed:
         return None
+    if contract is None or baseline_sha is None:
+        return governed_planning_error(store, config, task_id=task_id, pool=pool)
 
     try:
         current = provider_planning_operations.current_planning_inputs(store, project, task_id, "planner")
