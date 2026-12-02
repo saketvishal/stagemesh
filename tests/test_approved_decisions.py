@@ -468,7 +468,7 @@ def test_incomplete_source_refresh_cannot_resolve_an_answer(approved_repo):
 
 
 @pytest.fixture
-def answered_planning_ledger(approved_repo, monkeypatch):
+def answered_planning_ledger(approved_repo, monkeypatch, request):
     from dataclasses import replace
 
     from test_planning_execution import _governed_config, _script
@@ -497,8 +497,10 @@ def answered_planning_ledger(approved_repo, monkeypatch):
     plan = {"behavior": ["Use approved schema"], "non_goals": [], "affected_paths": ["spec.md"],
                 "acceptance_checks": ["Inspect schema"], "decisions": [], "spec_refs": ["decisions.json"],
                 "baseline_sha": revision, "contract_hash": inputs.contract_digest}
-    planner = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
-    operations.publish_planning_success(store, planner, plan)
+    legacy = getattr(request, "param", None) == "legacy"
+    if not legacy:
+        planner = reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("planner", ["planner"]))
+        operations.publish_planning_success(store, planner, plan)
     plan_path, _ = planning_artifact_paths(root, task)
     plan_path.parent.mkdir()
     plan_path.write_text(json.dumps(plan), encoding="utf-8")
@@ -507,6 +509,26 @@ def answered_planning_ledger(approved_repo, monkeypatch):
                      "verdict": "needs-human-decision", "findings": [], "required_decisions": [],
                      "decision_requests": [{"key": "role.schema", "requirement_id": "REQ-5"}]}
     challenged_inputs = replace(inputs, role="CHALLENGER", plan_digest=challenge["planning_spec_hash"])
+    if legacy:
+        from stagemesh.domain import ExecutionKind, ExecutionStatus
+        from stagemesh.planning_execution import (
+            CHALLENGER_RECEIPT,
+            PLANNER_RECEIPT,
+            _record_receipt,
+        )
+        original = {key: value for key, value in challenge.items() if key != "decision_requests"}
+        original.update(version=1, required_decisions=["Use which schema?"])
+        for event, provider, digest in [(PLANNER_RECEIPT, "planner", challenge["planning_spec_hash"]),
+                                        (CHALLENGER_RECEIPT, "challenger", freeze_planning_challenge(original).digest)]:
+            execution = store.start_execution(task_id=task, claim_id=None, kind=ExecutionKind.REVIEW,
+                                              actor=provider, candidate_sha=revision)
+            store.finish_execution(execution, ExecutionStatus.SUCCEEDED, revision)
+            _record_receipt(store, event, task, revision, inputs.contract_digest, digest,
+                            {**command_snapshot(provider, [provider]), "execution_id": execution},
+                            planning_spec_hash=challenge["planning_spec_hash"] if provider == "challenger" else None,
+                            review_protocol_version=2 if provider == "challenger" else None)
+        planning_challenge_path(root, task).write_text(json.dumps(original), encoding="utf-8")
+        challenged_inputs = operations.current_planning_inputs(store, root, task, "challenger_migration")
     challenger = reserve_attempt(store, challenged_inputs, claim_id=None,
                                  command=command_snapshot("challenger", ["challenger"]))
     operations.publish_planning_success(store, challenger, challenge)
@@ -682,7 +704,8 @@ def test_answered_receipt_corruption_cannot_authorize_dispatch(answered_planning
 
 
 def test_answered_revision_source_drift_refuses_prelaunch_recheck(answered_planning_ledger):
-    from stagemesh import planning_execution, provider_planning_operations as operations
+    from stagemesh import planning_execution
+    from stagemesh import provider_planning_operations as operations
     root, store, task, _, challenge = answered_planning_ledger
     operations.prepare_answered_revision(store, root, task, challenge)
     store.cache_source("github", task, {"satisfied_dependencies": [
@@ -693,3 +716,26 @@ def test_answered_revision_source_drift_refuses_prelaunch_recheck(answered_plann
     assert refused.value.code == "planning_answer_not_authorized"
     assert operations.planning_authorizations(store) == []
     assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 2
+
+
+
+@pytest.mark.parametrize("answered_planning_ledger", ["legacy"], indirect=True)
+def test_preledger_migration_allows_answered_revision_and_independent_rechallenge(answered_planning_ledger):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import EVENT, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import freeze_planning_spec
+    root, store, task, _, frozen = answered_planning_ledger
+    revised = _complete_answered_revision(answered_planning_ledger)
+    current = operations.current_planning_inputs(store, root, task, "challenger")
+    rechallenge = reserve_attempt(store, current, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+    operations.publish_planning_success(store, rechallenge, {
+        **json.loads(frozen.canonical_json), "planning_spec_hash": freeze_planning_spec(revised).digest,
+        "verdict": "accept", "decision_requests": [],
+    })
+    assert [row["reason"] for row in operations.planning_authorizations(store)] == [
+        "MIGRATE_PROTOCOL3", "ANSWERED_REVISION", "RECHALLENGE"]
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 5
+    intents = [json.loads(row["payload"]) for row in store.task_audit_events(EVENT, task)
+               if json.loads(row["payload"])["event"] == "intent"]
+    assert len(intents) == 3  # Historical executions remain historical, not synthesized ledger intents.

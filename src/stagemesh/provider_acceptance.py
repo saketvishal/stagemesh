@@ -22,7 +22,7 @@ from .git import GitError, GitWorkspace
 from .persistence import Store
 from .provider_cooldown import DEFAULT_FAILURE_COOLDOWN_SECONDS, DEFAULT_QUOTA_COOLDOWN_SECONDS
 from .provider_readiness_time import valid_acceptance_time
-from .providers import record_provider_capacity
+from .providers import _setup_executable_digest, record_provider_capacity
 from .review import VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, classify_review_response
 from .routing import Provider, Router
 
@@ -105,7 +105,7 @@ class LiveProviderSmokeResult:
 
 
 def provider_command_fingerprint(adapter: object, capability: str, *, launch_cwd: Path | None = None) -> str | None:
-    """Bind readiness to exact stage argv and executable location without saving either."""
+    """Bind readiness to exact stage argv, launch path, and executable bytes."""
     identity = _provider_command_identity(adapter, capability, launch_cwd)
     return None if identity is None else identity[0]
 
@@ -121,9 +121,19 @@ def _provider_command_identity(adapter: object, capability: str, launch_cwd: Pat
     if executable is None:
         return None
     launch_path = str(Path(executable).absolute())
-    resolved = str(Path(launch_path).resolve())
-    identity = {"version": 2, "capability": capability, "argv": list(command),
-                "executable": resolved, "launch_executable": launch_path}
+    try:
+        target = Path(launch_path).resolve(strict=True)
+        if not target.is_file():
+            return None
+        executable_digest = _setup_executable_digest(target).hex()
+        if Path(launch_path).resolve(strict=True) != target:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    resolved = str(target)
+    # Older fingerprints deliberately require requalification; never upgrade a PASS.
+    identity = {"version": 3, "capability": capability, "argv": list(command),
+                "executable": resolved, "launch_executable": launch_path, "executable_sha256": executable_digest}
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), resolved, launch_path
 
 
@@ -229,7 +239,7 @@ def record_dispatch_qualification(
 ) -> dict[str, Any]:
     """Revalidate and bind readiness to a durable, still-unstarted operation intent."""
     from . import provider_operations as operations
-    from .review_identity import command_digest, implementation_identity
+    from .review_identity import command_digest, require_independent_implementation_lineage
 
     with store.conn.atomic():
         history = operations._history(store)
@@ -247,12 +257,9 @@ def record_dispatch_qualification(
             raise operations.OperationRefusal("provider_qualification_command_changed")
         independence = None
         if capability == "review":
-            independence = implementation_identity(store, reserved["task_id"], reserved["inputs"]["candidate_sha"])
-            if independence is None:
-                raise operations.OperationRefusal("operation_review_identity_unverified")
-            if (provider.casefold() == independence["provider"].casefold()
-                    or set(reserved["command"]["alias_digests"]) & set(independence["alias_digests"])):
-                raise operations.OperationRefusal("operation_review_not_independent")
+            independence = require_independent_implementation_lineage(
+                store, reserved["task_id"], reserved["inputs"]["candidate_sha"], reserved["command"],
+            )
         payload = {**proof, "task_id": reserved["task_id"], "inputs": reserved["inputs"],
                    "intent_digest": intent.intent_digest, "execution_id": intent.execution_id,
                    "operation_digest": intent.operation_digest, "command": reserved["command"],

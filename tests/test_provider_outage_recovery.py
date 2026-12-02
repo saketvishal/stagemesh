@@ -24,6 +24,55 @@ def pool_for(cooldown=0.2):
                         cooldown_seconds=cooldown, log=ProviderLog(echo=False))
 
 
+@pytest.mark.parametrize("stage", [IMPLEMENT, REVIEW])
+@pytest.mark.parametrize("later_short_wait", [False, True])
+@pytest.mark.parametrize("clear_provider", ["scripted", "*"])
+def test_recorded_weekly_deadline_survives_restart_and_fixed_lookback(tmp_path, monkeypatch, stage, later_short_wait, clear_provider):
+    from stagemesh.persistence import Store
+    from stagemesh.provider_cooldown import active_cooldowns
+
+    rig = Rig(tmp_path, ["A"])
+    pool = pool_for()
+    observed = time.time() - 86400
+    deadline = observed + 7 * 86400
+    rig.store.add_audit_event("provider.failure", {
+        "task_id": "A", "stage": stage, "provider": "scripted",
+        "reason": "quota_rate_limit", "retry_at": deadline,
+    })
+    rig.store.conn.execute("UPDATE audit_events SET created_at=? WHERE event_type='provider.failure'", (observed,))
+    rig.store.conn.commit()
+    if later_short_wait:
+        rig.store.add_audit_event("provider.failure", {
+            "task_id": "A", "stage": stage, "provider": "scripted",
+            "reason": "transient_provider_failure", "retry_at": observed + 3600,
+        })
+    path = rig.store.db_path
+    rig.store.close()
+    store = Store(path)
+    try:
+        before = list(store.conn.iterdump())
+        assert not pool.evaluate(store, stage, "A")[0].eligible
+        assert pool.next_retry_at(store, stage, "A") == deadline
+        if stage == REVIEW:
+            assert pool.next_retry_at(store, stage, "A", "scripted") is None
+        assert active_cooldowns(store, pool.cooldown_seconds)[0]["retry_at"] == deadline
+        assert list(store.conn.iterdump()) == before
+        monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: deadline))
+        assert pool.evaluate(store, stage, "A")[0].eligible
+        assert active_cooldowns(store, pool.cooldown_seconds, now=deadline) == []
+        monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: time.time()))
+        store.add_audit_event("provider.cooldown_cleared", {"provider": clear_provider})
+        for _ in range(201):
+            store.add_audit_event("provider.cooldown_cleared", {"provider": "unrelated"})
+        store.close()
+        store = Store(path)
+        assert pool.evaluate(store, stage, "A")[0].eligible
+        assert pool.next_retry_at(store, stage, "A") is None
+        assert active_cooldowns(store, pool.cooldown_seconds) == []
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("reason,temporary", [
     ("transient_provider_failure", True), ("quota_rate_limit", True),
     ("authentication_failure", False), ("provider_unavailable", False),

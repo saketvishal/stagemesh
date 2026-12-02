@@ -285,6 +285,68 @@ def test_governed_setup_preserves_direct_native_command(tmp_path, monkeypatch):
     ) == (executable, "--version")
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_governed_setup_refuses_renamed_copy_of_known_provider(tmp_path, monkeypatch, configured):
+    import shutil
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("stagemesh.config.load_config", lambda project: None)
+    monkeypatch.setattr(providers, "adapters_from_config", lambda config: ())
+    provider = Path(shutil.which("git")).resolve()
+    setup = tmp_path / ("setup-tool.exe" if provider.suffix == ".exe" else "setup-tool")
+    shutil.copy2(provider, setup)
+    assert not provider.samefile(setup)
+    commands = ((str(provider),),)
+    if configured:
+        monkeypatch.setattr(providers, "adapters_from_config", lambda config: (
+            SimpleNamespace(all_commands=lambda: commands),
+        ))
+    with pytest.raises(providers.ToolRecoveryRefused, match="setup_executable_is_provider"):
+        providers.distinct_setup_command(tmp_path, tmp_path, (str(setup), "--version"), () if configured else commands)
+
+
+@pytest.mark.parametrize("unreadable", ["setup", "provider"])
+def test_governed_setup_unreadable_content_identity_refuses(tmp_path, monkeypatch, unreadable):
+    from pathlib import Path
+
+    paths = {name: tmp_path / f"{name}.exe" for name in ("setup", "provider")}
+    for name, path in paths.items():
+        path.write_bytes(b"MZ" + name.encode())
+    monkeypatch.setattr("stagemesh.config.load_config", lambda project: None)
+    monkeypatch.setattr(providers, "adapters_from_config", lambda config: ())
+    monkeypatch.setattr(providers, "_setup_executables", lambda token, *dirs: (paths[token],))
+    original = Path.open
+
+    def guarded(path, *args, **kwargs):
+        if path == paths[unreadable]:
+            raise PermissionError("synthetic identity read denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded)
+    with pytest.raises(providers.ToolRecoveryRefused, match="setup_executable_identity_unverified"):
+        providers.distinct_setup_command(tmp_path, tmp_path, ("setup",), (("provider",),))
+
+
+def test_setup_content_digest_refuses_file_changed_during_read(tmp_path, monkeypatch):
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"MZoriginal")
+    original = providers.os.fstat
+    calls = 0
+
+    def changing(descriptor):
+        nonlocal calls
+        observed = original(descriptor)
+        calls += 1
+        if calls == 1:
+            path.write_bytes(b"MZchanged-size")
+        return observed
+
+    monkeypatch.setattr(providers.os, "fstat", changing)
+    with pytest.raises(OSError, match="changed during identity verification"):
+        providers._setup_executable_digest(path)
+
+
 @pytest.mark.parametrize("supplied,resolved", [("setup-tool", "python3"), ("python3", "setup-tool")])
 def test_governed_setup_checks_both_supplied_and_resolved_interpreter_names(tmp_path, monkeypatch, supplied, resolved):
     executable = tmp_path / resolved
