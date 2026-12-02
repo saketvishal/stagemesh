@@ -524,3 +524,75 @@ def test_recorded_landing_survives_subsequent_observation_failure(tmp_path, monk
     second = merger(record, clock() + 20)
     assert second["historical_remote_landed"] and second["remote_landed"] is True
     assert not second["merged"] and second["local_synced"] is False
+
+
+@pytest.mark.parametrize("initial_observation", ["visible", "unavailable"])
+def test_lost_push_ack_reconstructs_store_and_adapter_without_repeating_push(tmp_path, monkeypatch, initial_observation):
+    """Restart-only probe using the existing isolated policy fixture; Git/CAS remain real."""
+    from dataclasses import replace
+
+    from stagemesh.autonomy.dependencies import PRState
+    from stagemesh.persistence import Store
+    repo, remote, base, sha, store, ci, adapter, pr = rig(tmp_path, monkeypatch)
+    bounded = adapter.bounded_git
+    pushes = []
+    remote_changed = False
+
+    def lost_ack(*args, **kwargs):
+        nonlocal remote_changed
+        if remote_changed and initial_observation == "unavailable" and args[0] in {"ls-remote", "fetch"}:
+            raise TimeoutError("remote observation unavailable")
+        result = bounded(*args, **kwargs)
+        if args[0] == "push":
+            pushes.append(args)
+            remote_changed = True
+            raise TimeoutError("lost acknowledgement after real push")
+        return result
+
+    monkeypatch.setattr(adapter, "bounded_git", lost_ack)
+    clock = lambda: 100.0
+    record = TaskRecord(TASK, pr_url="https://github.com/owner/repo/pull/7", integrated_candidate=sha)
+    merger = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
+    first = merger(record, clock() + 20)
+    assert not first["merged"] and first["local_synced"] is False
+    assert first["remote_landed"] is (True if initial_observation == "visible" else None)
+    assert len(pushes) == 1 and git(remote, "rev-parse", "main") == sha
+    assert git(repo, "rev-parse", "main") == base
+    database = store.db_path
+    store.close()
+    store = Store(database)
+    # Reconstruct the adapter and orchestration closure, not just the SQLite connection.
+    reconstructed = FastForwardPullRequests("owner", "repo", None, ci)
+    observation = {"available": False}
+    def observed_pr(number):
+        if not observation["available"]:
+            raise TimeoutError("PR observation unavailable after restart")
+        return replace(pr, state=PRState.MERGED, merge_commit_sha=sha)
+    monkeypatch.setattr(reconstructed, "get", observed_pr)
+    # Retain the rig's isolated-host-policy scope; this is not a composed policy qualification.
+    monkeypatch.setattr(reconstructed, "host_policy", lambda head_ref=None: None)
+    monkeypatch.setattr(reconstructed, "bind_remote", lambda: None)
+    actual_git = reconstructed.bounded_git
+    def count_push(*args, **kwargs):
+        if args[0] == "push":
+            pushes.append(args)
+        return actual_git(*args, **kwargs)
+    monkeypatch.setattr(reconstructed, "bounded_git", count_push)
+    monkeypatch.setattr(ff, "FastForwardPullRequests", lambda *args: reconstructed)
+    try:
+        resumed = ff.make_merger(store, repo, "refs/heads/main", ("web",), clock=clock)
+        pending = resumed.pending_records()
+        assert len(pending) == 1 and pending[0].integrated_candidate == sha
+        unknown = resumed(pending[0], clock() + 20)
+        assert not unknown["merged"] and unknown["remote_landed"] is None
+        assert len(pushes) == 1 and git(repo, "rev-parse", "main") == base
+        assert len(resumed.pending_records()) == 1
+        observation["available"] = True
+        result = resumed(resumed.pending_records()[0], clock() + 20)
+        assert result["merged"] and result["local_synced"]
+        assert git(remote, "rev-parse", "main") == sha == git(repo, "rev-parse", "main")
+        assert len(pushes) == 1 and resumed.pending_records() == []
+        assert store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='window.fast_forward_push_intent'").fetchone()[0] == 1
+        assert store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='window.fast_forward_merged'").fetchone()[0] == 1
+    finally:
+        store.close()

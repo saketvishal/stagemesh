@@ -1101,3 +1101,62 @@ def test_survivor_wave_serializes_exclusive_resource_conflicts(tmp_path: Path) -
 
     assert overlaps == [], "Tasks sharing exclusive resource ran concurrently!"
     assert all(task.outcome == "done" for task in report.tasks)
+
+
+@pytest.mark.parametrize("observation", ["visible", "unavailable", "missing"])
+def test_ambiguous_pr_create_reopens_before_reconciling_host_state(tmp_path, monkeypatch, observation):
+    import subprocess as sp
+
+    from stagemesh import survivor_wave
+    from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
+    store, project = make_store(tmp_path, ["T-1"])
+    origin = _with_origin(tmp_path, project)
+    base_ref = _main_ref(project)
+    base = base_ref.removeprefix("refs/heads/")
+    before = _git(project, "rev-parse", base_ref)
+    survivor_wave.prepare_staging_ref(project, base_ref)
+    sha = _commit_on(project, survivor_wave.STAGING_REF, "verified publication")
+    host_state = tmp_path / "publication-host.json"
+    host_state.write_text(json.dumps({"created": False, "observation": "visible"}), encoding="utf-8")
+    calls = []
+    real_run = sp.run
+    url = "https://github.com/fixture/repo/pull/1"
+
+    def host_edge(argv, **kwargs):
+        calls.append(list(argv))
+        state = json.loads(host_state.read_text(encoding="utf-8"))
+        if list(argv[:3]) == ["gh", "pr", "list"]:
+            if state["created"] and state["observation"] == "unavailable":
+                return sp.CompletedProcess(argv, 1, "", "host lookup unavailable")
+            prs = [{"url": url, "state": "OPEN", "headRefOid": sha, "baseRefName": base}]
+            return sp.CompletedProcess(argv, 0, json.dumps(prs if state["created"] and state["observation"] == "visible" else []), "")
+        if list(argv[:3]) == ["gh", "pr", "create"]:
+            state["created"] = True
+            host_state.write_text(json.dumps(state), encoding="utf-8")
+            return sp.CompletedProcess(argv, 1, "", "lost acknowledgement after PR creation")
+        assert argv[0] != "gh"
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(survivor_wave.subprocess, "run", host_edge)
+    record = TaskRecord("T-1", integrated_candidate=sha)
+    try:
+        with pytest.raises(RuntimeError, match="lost acknowledgement"):
+            git_gh_pr_opener(project, base=base)(record)
+        database = store.db_path
+        store.close()
+        store = Store(database)
+        host_state.write_text(json.dumps({"created": True, "observation": observation}), encoding="utf-8")
+        reconstructed = git_gh_pr_opener(project, base=base)
+        if observation == "visible":
+            assert reconstructed(record) == url
+        else:
+            with pytest.raises(RuntimeError):
+                reconstructed(record)
+        assert sum(argv[:3] == ["gh", "pr", "create"] for argv in calls) == 1
+        assert sum(argv[:2] == ["git", "push"] for argv in calls) == 1
+        host_state.write_text(json.dumps({"created": True, "observation": "visible"}), encoding="utf-8")
+        assert git_gh_pr_opener(project, base=base)(record) == url
+        assert _git(origin, "rev-parse", "refs/heads/wave/task-T-1") == sha
+        assert _git(project, "rev-parse", base_ref) == before
+    finally:
+        store.close()
