@@ -8,13 +8,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from dataclasses import replace
+import json
+import time
+import uuid
 from pathlib import Path
 
 from .domain import ExecutionStatus
 from .persistence import Store
 from .provider_operations import (
     DispatchIntent, JsonObject, OperationRefusal, cancel_unstarted,
-    current_review_inputs, finish_attempt, reserve_attempt,
+    OperationInputs, current_review_inputs, finish_attempt, reserve_attempt,
 )
 
 
@@ -99,3 +103,123 @@ def finish_review(*, success: bool, reason: str | None = None, publish: Callable
         status = ExecutionStatus.UNKNOWN
     finish_attempt(scope.store, scope.pending, status, result=reason if status != ExecutionStatus.UNKNOWN else 'review_cleanup_unconfirmed', publish=publish)
     scope.pending = None
+
+
+REPAIR_EVENT = 'provider.review_repair_authorized'
+_REPAIR_FIELDS = {'version', 'reason', 'task_id', 'role', 'predecessor_operation',
+    'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'implementation_intent',
+    'implementation_terminal', 'implementation_authorization', 'allowance_digest', 'receipt_digest'}
+
+
+def review_authorizations(store: Store) -> list[JsonObject]:
+    """Review reuses the consumed implementation repair; it grants no new repair."""
+    from . import provider_operations as ledger
+    implementation = ledger._authorizations(store)
+    records: list[JsonObject] = []
+    consumed: set[tuple[str, str]] = set()
+    for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (REPAIR_EVENT,)):
+        value = json.loads(row[0], object_pairs_hook=ledger._unique)
+        _validate_review_receipt(value, implementation)
+        key = (str(value['implementation_intent']), str(value['role']))
+        if key in consumed:
+            raise OperationRefusal('operation_authorization_conflict')
+        consumed.add(key)
+        records.append(value)
+    return records
+
+
+def _validate_review_receipt(value: object, implementation: list[JsonObject]) -> None:
+    from . import provider_operations as ledger
+    if not isinstance(value, dict) or set(value) != _REPAIR_FIELDS:
+        raise OperationRefusal('operation_authorization_invalid')
+    if type(value['version']) is not int or value['version'] != 1 or value['reason'] != 'REVIEW_CANDIDATE_REPAIR':
+        raise OperationRefusal('operation_authorization_invalid')
+    if value['role'] not in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'} or not ledger._text(value['task_id']):
+        raise OperationRefusal('operation_authorization_invalid')
+    if any(not ledger._hex(value[key]) for key in _REPAIR_FIELDS - {'version', 'reason', 'task_id', 'role'}):
+        raise OperationRefusal('operation_authorization_invalid')
+    if value['receipt_digest'] != ledger._digest({key: val for key, val in value.items() if key != 'receipt_digest'}):
+        raise OperationRefusal('operation_authorization_invalid')
+    parents = [r for r in implementation if r['receipt_digest'] == value['implementation_authorization']]
+    if len(parents) != 1 or parents[0]['task_id'] != value['task_id'] or ledger._digest(parents[0]['allowance']) != value['allowance_digest']:
+        raise OperationRefusal('operation_allowance_invalid')
+
+
+def _review_repair_receipt(store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]) -> JsonObject:
+    from . import provider_operations as ledger
+    old = ledger._input(previous['inputs'])
+    if (old.role != inputs.role or old.candidate_sha == inputs.candidate_sha
+            or replace(old, candidate_sha=inputs.candidate_sha, authorization_digest=None) != replace(inputs, authorization_digest=None)):
+        raise OperationRefusal('operation_input_authorization_required')
+    _known_review_predecessor(previous, records)
+    implementation, terminal = _successful_repair(inputs, old, records)
+    parent = ledger._input(implementation['inputs'])
+    authorizations = [r for r in ledger._authorizations(store) if r['receipt_digest'] == parent.authorization_digest]
+    if len(authorizations) != 1:
+        raise OperationRefusal('operation_input_authorization_required')
+    candidates = store.conn.execute('SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?', (inputs.task_id, inputs.candidate_sha)).fetchall()
+    if len(candidates) != 1 or candidates[0][0] != 1:
+        raise OperationRefusal('operation_candidate_unproven')
+    value: JsonObject = dict(version=1, reason='REVIEW_CANDIDATE_REPAIR', task_id=inputs.task_id, role=inputs.role,
+        predecessor_operation=previous['operation_digest'], old_inputs_digest=ledger._digest(previous['inputs']),
+        new_inputs_digest=ledger._digest(ledger._raw_inputs(inputs)), authority_digest=ledger._repair_authority(inputs),
+        implementation_intent=implementation['digest'], implementation_terminal=terminal['digest'],
+        implementation_authorization=parent.authorization_digest, allowance_digest=ledger._digest(authorizations[0]['allowance']))
+    value['receipt_digest'] = ledger._digest(value)
+    return value
+
+
+def _known_review_predecessor(previous: JsonObject, records: list[JsonObject]) -> None:
+    from . import provider_operations as ledger
+    terminal = [r for r in records if r['event'] == 'terminal' and r['intent_digest'] == previous['digest']]
+    if (len(terminal) != 1 or terminal[0]['status'] not in {'SUCCEEDED', 'FAILED', 'NOT_STARTED'}
+            or terminal[0]['candidate_sha'] != ledger._input(previous['inputs']).candidate_sha):
+        raise OperationRefusal('operation_input_authorization_required')
+    for intent in records:
+        if intent['event'] != 'intent' or intent['task_id'] != previous['task_id']:
+            continue
+        outcomes = [r for r in records if r['event'] == 'terminal' and r['intent_digest'] == intent['digest']]
+        if len(outcomes) != 1 or outcomes[0]['status'] == 'UNKNOWN':
+            raise OperationRefusal('operation_input_authorization_required')
+
+
+def _successful_repair(inputs: OperationInputs, old: OperationInputs, records: list[JsonObject]) -> tuple[JsonObject, JsonObject]:
+    from . import provider_operations as ledger
+    implementations = [r for r in records if r['event'] == 'intent' and r['task_id'] == inputs.task_id and ledger._input(r['inputs']).role == 'IMPLEMENT']
+    if not implementations:
+        raise OperationRefusal('operation_input_authorization_required')
+    latest = implementations[-1]
+    parent = ledger._input(latest['inputs'])
+    if (parent.authorization_digest is None
+            or ledger._raw_inputs(parent) != ledger._raw_inputs(replace(inputs, role='IMPLEMENT', candidate_sha=old.candidate_sha))):
+        raise OperationRefusal('operation_input_authorization_required')
+    outcomes = [r for r in records if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']]
+    if len(outcomes) != 1 or outcomes[0]['status'] != 'SUCCEEDED' or outcomes[0]['candidate_sha'] != inputs.candidate_sha:
+        raise OperationRefusal('operation_input_authorization_required')
+    return latest, outcomes[0]
+
+
+def authorize_review_repair(store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]) -> OperationInputs:
+    value = _review_repair_receipt(store, inputs, previous, records)
+    existing = [r for r in review_authorizations(store) if (r['implementation_intent'], r['role']) == (value['implementation_intent'], value['role'])]
+    if existing and existing != [value]:
+        raise OperationRefusal('operation_authorization_conflict')
+    if not existing:
+        store.conn.execute('INSERT INTO audit_events VALUES (?,?,?,?)',
+                           (str(uuid.uuid4()), REPAIR_EVENT, json.dumps(value, sort_keys=True), time.time()))
+    return replace(inputs, authorization_digest=str(value['receipt_digest']))
+
+
+def validate_review_transition(store: Store, value: JsonObject, records: list[JsonObject]) -> None:
+    from . import provider_operations as ledger
+    current = ledger._input(value['inputs'])
+    receipts = [r for r in review_authorizations(store) if r['receipt_digest'] == current.authorization_digest]
+    previous = [r for r in records if r['event'] == 'intent' and ledger._input(r['inputs']).scope == current.scope and r['operation_digest'] != value['operation_digest']]
+    # A retry validates against the prefix before its first authorized dispatch.
+    prefix = []
+    for record in records:
+        if record['event'] == 'intent' and record['operation_digest'] == value['operation_digest']:
+            break
+        prefix.append(record)
+    if len(receipts) != 1 or not previous or receipts[0] != _review_repair_receipt(store, current, previous[-1], prefix):
+        raise OperationRefusal('operation_authorization_invalid')

@@ -331,3 +331,111 @@ def test_foreign_repair_allowance_cannot_authenticate_a_rehashed_operation(ledge
     ledger.conn.commit()
     with pytest.raises(OperationRefusal):
         reserve(ledger, inputs(candidate_sha='d'*40), claim=claim)
+
+
+def reviewed_repair(store, *, outcome=ExecutionStatus.SUCCEEDED, review_started=True, review_candidate=None):
+    first = reserve(store)
+    store.add_candidate('1', 'd'*40, 'first', True)
+    finish_attempt(store, first, ExecutionStatus.SUCCEEDED, candidate_sha='d'*40)
+    for role in ('REVIEW_NORMAL', 'REVIEW_ADVERSE'):
+        reviewed = reserve(store, inputs(role, candidate_sha='d'*40), provider=role)
+        if review_started:
+            finish_attempt(store, reviewed, ExecutionStatus.SUCCEEDED, candidate_sha=review_candidate)
+        else:
+            from stagemesh.provider_operations import cancel_unstarted
+            cancel_unstarted(store, reviewed, result='provider_unavailable')
+    claim = repair_allowance(store, 'd'*40)
+    repaired = reserve(store, inputs(candidate_sha='d'*40), claim=claim)
+    if outcome is not None:
+        if outcome == ExecutionStatus.SUCCEEDED:
+            store.add_candidate('1', 'e'*40, 'first', True)
+        finish_attempt(store, repaired, outcome, candidate_sha='e'*40 if outcome == ExecutionStatus.SUCCEEDED else None,
+                       result=None if outcome == ExecutionStatus.SUCCEEDED else 'synthetic repair failure')
+    return repaired
+
+
+@pytest.mark.parametrize('review_started', [True, False])
+def test_repaired_candidate_reviews_share_existing_repair_and_keep_each_role_budget(ledger, review_started):
+    reviewed_repair(ledger, review_started=review_started)
+    for role in ('REVIEW_NORMAL', 'REVIEW_ADVERSE'):
+        current = inputs(role, candidate_sha='e'*40)
+        first = reserve(ledger, current, provider='reviewer')
+        finish_attempt(ledger, first, ExecutionStatus.FAILED, result='unavailable')
+        reopened = Store(ledger.db_path)
+        try:
+            second = reserve(reopened, current, provider='fallback')
+            assert second.operation_digest == first.operation_digest and second.attempt == 2
+            finish_attempt(reopened, second, ExecutionStatus.SUCCEEDED)
+            with pytest.raises(OperationRefusal, match='operation_completed'):
+                reserve(reopened, current, provider='third')
+        finally:
+            reopened.close()
+    assert ledger.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.operation_authorized'").fetchone()[0] == 1
+    assert ledger.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.review_repair_authorized'").fetchone()[0] == 2
+    assert ledger.conn.execute('SELECT COUNT(*) FROM task_remediations').fetchone()[0] == 1
+
+
+def test_review_repair_refuses_predecessor_terminal_for_different_candidate(ledger):
+    reviewed_repair(ledger, review_candidate='f'*40)
+    with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
+        reserve(ledger, inputs('REVIEW_NORMAL', candidate_sha='e'*40), provider='reviewer')
+
+
+@pytest.mark.parametrize('outcome', [None, ExecutionStatus.FAILED, ExecutionStatus.UNKNOWN])
+def test_review_new_candidate_requires_proven_successful_repair(ledger, outcome):
+    reviewed_repair(ledger, outcome=outcome)
+    ledger.add_candidate('1', 'e'*40, 'unproven', True)
+    with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
+        reserve(ledger, inputs('REVIEW_NORMAL', candidate_sha='e'*40), provider='reviewer')
+    assert ledger.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.review_repair_authorized'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('change', ['plan', 'candidate', 'repository', 'old_candidate'])
+def test_review_repair_authorization_does_not_allow_unrelated_input_changes(ledger, change):
+    reviewed_repair(ledger)
+    current = inputs('REVIEW_NORMAL', candidate_sha='e'*40)
+    reviewed = reserve(ledger, current, provider='reviewer')
+    finish_attempt(ledger, reviewed, ExecutionStatus.FAILED, result='unavailable')
+    changes = {'plan': {'plan_digest':'f'*64}, 'candidate': {'candidate_sha':'f'*40},
+               'repository': {'repository':'org/other'}, 'old_candidate': {'candidate_sha':'d'*40}}
+    with pytest.raises(OperationRefusal):
+        reserve(ledger, replace(current, **changes[change]), provider='fallback')
+
+
+def test_cut_after_review_authorization_before_intent_rolls_back_both(ledger, monkeypatch):
+    import stagemesh.provider_operations as operations
+    reviewed_repair(ledger)
+    append = operations._append
+    def cut(*args, **kwargs):
+        if args[1] == 'intent':
+            raise RuntimeError('synthetic intent cut')
+        return append(*args, **kwargs)
+    monkeypatch.setattr(operations, '_append', cut)
+    with pytest.raises(RuntimeError, match='synthetic intent cut'):
+        reserve(ledger, inputs('REVIEW_NORMAL', candidate_sha='e'*40), provider='reviewer')
+    assert ledger.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.review_repair_authorized'").fetchone()[0] == 0
+    monkeypatch.setattr(operations, '_append', append)
+    first = reserve(ledger, inputs('REVIEW_NORMAL', candidate_sha='e'*40), provider='reviewer')
+    assert first.attempt == 1
+
+
+@pytest.mark.parametrize('corruption', ['duplicate', 'foreign_task', 'parent_authorization', 'terminal'])
+def test_review_authorization_replay_rejects_corruption_even_with_rehashed_receipt(ledger, corruption):
+    import stagemesh.provider_operations as operations
+    from stagemesh.provider_review_operations import REPAIR_EVENT
+    reviewed_repair(ledger)
+    current = inputs('REVIEW_NORMAL', candidate_sha='e'*40)
+    first = reserve(ledger, current, provider='reviewer')
+    finish_attempt(ledger, first, ExecutionStatus.FAILED, result='unavailable')
+    row = ledger.conn.execute('SELECT * FROM audit_events WHERE event_type=?', (REPAIR_EVENT,)).fetchone()
+    value = json.loads(row['payload'])
+    if corruption == 'duplicate':
+        ledger.add_audit_event(REPAIR_EVENT, value)
+    else:
+        field = {'foreign_task':'task_id', 'parent_authorization':'implementation_authorization', 'terminal':'implementation_terminal'}[corruption]
+        value[field] = '2' if corruption == 'foreign_task' else 'f'*64
+        value['receipt_digest'] = operations._digest({key: val for key, val in value.items() if key != 'receipt_digest'})
+        ledger.conn.execute('UPDATE audit_events SET payload=? WHERE id=?', (json.dumps(value),row['id']))
+        ledger.conn.commit()
+    with pytest.raises(OperationRefusal):
+        reserve(ledger, current, provider='fallback')
