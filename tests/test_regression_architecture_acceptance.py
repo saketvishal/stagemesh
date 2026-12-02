@@ -687,7 +687,7 @@ def test_live_canonical_collection_equals_tier_union() -> None:
             )
             for tier in parallel_tiers
         )
-        + len(serial_tiers)
+        + sum(1 for lane in execution_lanes if lane.tier in serial_tiers)
     )
     assert len(execution_lanes) < len(build_default_lanes())
     assert all(
@@ -794,7 +794,7 @@ def test_execution_lane_planner_splits_only_measured_hot_files(monkeypatch: pyte
     assert len(cold_lane_ids) == 1
 
 
-def test_execution_lane_planner_keeps_native_tests_in_one_serial_lane() -> None:
+def test_execution_lane_planner_keeps_small_native_collection_in_one_serial_lane() -> None:
     native_file = "tests/test_native.py"
     lane = Lane(
         "native",
@@ -1074,3 +1074,46 @@ def test_lane_result_report_omits_pass_output_and_bounds_failure_output() -> Non
     assert passed.to_dict()["test_durations"][0]["duration_seconds"] == 0.5
     assert len(failed.to_dict()["stdout"]) == 20_000
     assert len(failed.to_dict()["stderr"]) == 20_000
+
+
+@pytest.mark.parametrize("tier", [TestTier.NATIVE_PLATFORM, TestTier.SERIAL_TIMING])
+def test_large_serial_collections_use_bounded_deterministic_batches(monkeypatch, tier):
+    from stagemesh.regression_orchestrator import FILE_RUNTIME_SECONDS
+    files = tuple(f"tests/test_serial_{index}.py" for index in range(4))
+    for file in files:
+        monkeypatch.setitem(FILE_RUNTIME_SECONDS, file, 400.0)
+    contract = TIER_ISOLATION_CONTRACTS[tier]
+    orchestrator = RegressionOrchestrator(lanes=(Lane("serial", tier, False, files, contract.timeout_seconds),), jobs=8)
+    orchestrator._canonical_nodeids = tuple(f"{file}::test_{index}" for file in files for index in range(2))
+    try:
+        first = orchestrator._build_execution_lanes()
+        second = orchestrator._build_execution_lanes()
+    finally:
+        orchestrator._pool_isolation.cleanup()
+    assert first == second
+    assert len(first) == 3  # ceil(1600 / min(600, tier timeout))
+    assert all(not lane.parallel_safe and lane.timeout_seconds == contract.timeout_seconds for lane in first)
+    assert all(lane.to_dict()["max_parallel_workers"] == 1 for lane in first)
+    assert Counter(node for lane in first for node in lane.files) == Counter(orchestrator._canonical_nodeids)
+    assert orchestrator._execution_plan_digest(first) != orchestrator._execution_plan_digest(orchestrator.lanes)
+
+
+def test_multiple_native_batches_execute_serially_in_the_runner(tmp_path, monkeypatch):
+    from stagemesh.regression_orchestrator import FILE_RUNTIME_SECONDS
+    files = tuple(f"tests/test_serial_run_{index}.py" for index in range(3))
+    for file in files:
+        monkeypatch.setitem(FILE_RUNTIME_SECONDS, file, 400.0)
+    report = tmp_path / "report.json"
+    orchestrator = RegressionOrchestrator(lanes=(Lane("serial", TestTier.NATIVE_PLATFORM, False, files, 600.0),), jobs=8, report_path=report)
+    orchestrator._canonical_nodeids = tuple(f"{file}::test_case" for file in files)
+    monkeypatch.setattr(orchestrator, "_audit_collection", lambda: {"canonical_count": 3, "canonical_sha256": "fixture", "file_counts": {file: 1 for file in files}})
+    calls = []
+    def execute(lane, worker_id):
+        assert threading.current_thread() is threading.main_thread()
+        assert worker_id == 0
+        calls.append(lane.lane_id)
+        return LaneResult(lane.lane_id, str(lane.tier), True, 0, 0.0, "", "", worker_id, passed_count=len(lane.files))
+    monkeypatch.setattr(orchestrator, "_execute_lane", execute)
+    assert orchestrator.run() == 0
+    assert calls == ["native-batch-01", "native-batch-02"]
+    assert json.loads(report.read_text())["coverage"]["matches"] is True

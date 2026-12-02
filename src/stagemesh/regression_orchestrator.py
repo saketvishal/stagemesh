@@ -530,7 +530,7 @@ class RegressionOrchestrator:
         and creates a bounded number of parallel lanes per worker and tier. Files whose
         measured Windows runtime exceeds the batch target are split into a few
         stable node-ID ranges; the former blanket twelve-test sharding is not
-        used. Native platform tests retain one explicit serial lane.
+        used. Nonparallel tiers retain serial execution across bounded batches.
         """
         if not self._canonical_nodeids:
             return self.lanes
@@ -588,7 +588,10 @@ class RegressionOrchestrator:
                         planning_units.append((file_path, shard_index, shard, weight))
 
             bin_count = (
-                1
+                min(
+                    len(planning_units),
+                    max(1, math.ceil(sum(item[3] for item in planning_units) / min(TARGET_BATCH_SECONDS, contract.timeout_seconds))),
+                )
                 if not contract.parallel_safe
                 else min(
                     min(self.jobs, contract.max_parallel_workers)
@@ -948,7 +951,7 @@ class RegressionOrchestrator:
             key=lambda lane: len(lane.files),
             reverse=True,
         )
-        serial_lanes = [l for l in lanes_to_run if not l.parallel_safe]
+        serial_lanes = [lane for lane in lanes_to_run if not lane.parallel_safe]
 
         completed_count = resumed_count
         interrupted = False
