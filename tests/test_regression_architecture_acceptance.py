@@ -595,7 +595,7 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 219
+    assert len(FILE_TIER_MAP) == 237
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
     assert FILE_TIER_MAP["tests/test_workload_preflight.py"] is TestTier.INTEGRATION_PROCESS
 
@@ -618,7 +618,7 @@ def test_catalog_completeness_and_canonical_bijection() -> None:
     duplicated_files = {
         file_path for file_path, count in Counter(lane_files).items() if count > 1
     }
-    assert duplicated_files == {"tests/test_workspace_ownership.py", "tests/test_workload_preflight.py", "tests/test_exact_delivery.py"}
+    assert duplicated_files == {"tests/test_workspace_ownership.py", "tests/test_workload_preflight.py", "tests/test_exact_delivery.py", "tests/test_objective_attachment.py"}
 
 
 def test_catalog_rejects_unreviewed_or_invalid_runtime_weights(
@@ -659,7 +659,7 @@ def test_live_canonical_collection_equals_tier_union() -> None:
     mixed_tier_nodeids = {
         nodeid
         for nodeid in orchestrator._canonical_nodeids
-        if nodeid.startswith(("tests/test_workspace_ownership.py::", "tests/test_workload_preflight.py::", "tests/test_exact_delivery.py::"))
+        if nodeid.startswith(("tests/test_workspace_ownership.py::", "tests/test_workload_preflight.py::", "tests/test_exact_delivery.py::", "tests/test_objective_attachment.py::"))
     }
     assert mixed_tier_nodeids & set(TEST_NODEID_OVERRIDES) == set(TEST_NODEID_OVERRIDES)
     assert {
@@ -1117,3 +1117,80 @@ def test_multiple_native_batches_execute_serially_in_the_runner(tmp_path, monkey
     assert orchestrator.run() == 0
     assert calls == ["native-batch-01", "native-batch-02"]
     assert json.loads(report.read_text())["coverage"]["matches"] is True
+
+
+
+@pytest.mark.parametrize("selected", [None, WINDOWS_ESSENTIAL_TIERS])
+def test_default_inventory_rejects_omitted_test_before_collection(tmp_path, monkeypatch, selected):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_unclassified.py").write_text("def test_new(): pass\n", encoding="utf-8")
+    orchestrator = RegressionOrchestrator(repo_root=tmp_path, selected_tiers=selected)
+    def collect(*args):
+        raise AssertionError("collection must not run with an unclassified file")
+    monkeypatch.setattr(orchestrator, "_collect_nodeids", collect)
+    try:
+        with pytest.raises(ValueError, match="test_unclassified"):
+            orchestrator._audit_collection()
+    finally:
+        orchestrator._pool_isolation.cleanup()
+
+
+def test_repository_inventory_catches_absent_nested_and_suffix_test_files(tmp_path, monkeypatch):
+    from stagemesh.test_taxonomy import validate_repository_inventory
+    tests = tmp_path / "tests/subdirectory"
+    tests.mkdir(parents=True)
+    path = tests / "feature_test.py"
+    path.write_text("def test_feature(): pass\n", encoding="utf-8")
+    monkeypatch.setattr("stagemesh.test_taxonomy.FILE_TIER_MAP", {"tests/subdirectory/feature_test.py": TestTier.COMPONENT_CONTRACT})
+    first = validate_repository_inventory(tmp_path)
+    assert first["file_count"] == 1
+    assert first == validate_repository_inventory(tmp_path)
+    path.unlink()
+    with pytest.raises(ValueError, match="absent=.*feature_test"):
+        validate_repository_inventory(tmp_path)
+
+
+def test_custom_lanes_never_claim_complete_repository_coverage(monkeypatch):
+    lane = Lane("custom", TestTier.DETERMINISTIC_UNIT, True, ("tests/test_docs_links.py",), 60.0)
+    orchestrator = RegressionOrchestrator(lanes=(lane,))
+    monkeypatch.setattr(orchestrator, "_collect_nodeids", lambda *args: ("tests/test_docs_links.py::test_fixture",))
+    try:
+        evidence = orchestrator._audit_collection()
+    finally:
+        orchestrator._pool_isolation.cleanup()
+    assert evidence["scope"] == "custom_subset"
+    assert evidence["complete_catalog"] is False
+    assert evidence["repository_inventory"] is None
+
+
+
+def test_repository_inventory_refuses_symlinked_test_directory(tmp_path):
+    from stagemesh.test_taxonomy import validate_repository_inventory
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "test_hidden.py").write_text("def test_hidden(): pass\n", encoding="utf-8")
+    try:
+        (tests / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("host does not permit directory symlinks")
+    with pytest.raises(ValueError, match="unsafe directory"):
+        validate_repository_inventory(tmp_path)
+
+
+
+def test_ambient_pytest_selection_cannot_hide_a_node_from_collection_or_execution(monkeypatch):
+    target = "tests/test_docs_links.py::test_repository_markdown_links_and_anchors_resolve_without_network"
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--deselect=" + target)
+    monkeypatch.setenv("PYTEST_PLUGINS", "stagemesh_nonexistent_ambient_test_plugin")
+    orchestrator = RegressionOrchestrator(jobs=1)
+    try:
+        evidence = orchestrator._audit_collection()
+        assert evidence["complete_catalog"] is True
+        assert target in evidence["canonical_nodeids"]
+        result = orchestrator._execute_lane(Lane("exact", TestTier.DETERMINISTIC_UNIT, True, (target,), 60.0), 0)
+        assert result.passed and result.passed_count == 1
+    finally:
+        orchestrator._pool_isolation.cleanup()

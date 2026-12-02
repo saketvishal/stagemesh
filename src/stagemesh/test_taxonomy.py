@@ -11,7 +11,7 @@ import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from enum import Enum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 
 class TestTier(str, Enum):
@@ -154,6 +154,24 @@ TIER_ISOLATION_CONTRACTS: dict[TestTier, IsolationContract] = {
 # Explicit file classification: Every test file is mapped to exactly one tier.
 # Filenames are stored with forward slashes, relative to repo root.
 FILE_TIER_MAP: dict[str, TestTier] = {
+    "tests/test_objective_attachment.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_accountable_planning_approval.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_browser_evidence.py": TestTier.NATIVE_PLATFORM,
+    "tests/test_cli_command_catalog.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_driver_lifecycle_harness.py": TestTier.NATIVE_PLATFORM,
+    "tests/test_evidence_remediation_routing.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_github_label_client.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_objective_governance.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_operator_attention_api.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_operator_diagnostics_api.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_operator_doctor_api.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_operator_providers_api.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_provider_init_registry.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_pypi_release.py": TestTier.NATIVE_PLATFORM,
+    "tests/test_reviewer_unavailable_hold.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_validation_component_catalog.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_visual_reference_governance.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_windows_acceptance_contract.py": TestTier.COMPONENT_CONTRACT,
     "tests/test_exact_delivery.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_workload_preflight.py": TestTier.INTEGRATION_PROCESS,
     # -------------------------------------------------------------------------
@@ -847,6 +865,7 @@ FILE_RUNTIME_SECONDS: dict[str, float] = {
 
 
 TEST_NODEID_OVERRIDES: dict[str, TestTier] = {
+    "tests/test_objective_attachment.py::test_real_frozen_workload_is_bound_and_removal_never_becomes_legacy": TestTier.NATIVE_PLATFORM,
     "tests/test_exact_delivery.py::test_real_frozen_workload_and_contract_bind_external_delivery": TestTier.NATIVE_PLATFORM,
     # Recovery setup crosses native process/path boundaries on both supported hosts.
     "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[False]": TestTier.NATIVE_PLATFORM,
@@ -1012,3 +1031,27 @@ def policy_fingerprint() -> str:
     }
     hasher.update(json.dumps(contracts_payload, sort_keys=True).encode("utf-8"))
     return hasher.hexdigest()
+
+
+
+def validate_repository_inventory(repo_root: Path) -> dict[str, object]:
+    """Reject omitted or orphaned test files before any authoritative selection."""
+    root = repo_root.resolve()
+    tests = root / "tests"
+    if not tests.is_dir() or tests.is_symlink():
+        raise ValueError("repository test directory is absent or unsafe")
+    discovered = set()
+    for path in tests.rglob("*"):
+        if path.is_symlink() and path.is_dir():
+            raise ValueError("repository test inventory contains an unsafe directory")
+        if path.suffix != ".py" or not (path.name.startswith("test_") or path.name.endswith("_test.py")):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("repository test inventory contains an unsafe path")
+        discovered.add(path.relative_to(root).as_posix())
+    missing, orphaned = discovered - set(FILE_TIER_MAP), set(FILE_TIER_MAP) - discovered
+    if missing or orphaned:
+        raise ValueError(f"repository test inventory differs from catalog: unclassified={sorted(missing)} absent={sorted(orphaned)}")
+    files = sorted(discovered)
+    return {"file_count": len(files), "files": files,
+            "sha256": hashlib.sha256("\n".join(files).encode("utf-8")).hexdigest()}
