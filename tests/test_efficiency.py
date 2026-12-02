@@ -302,6 +302,74 @@ def test_report_groups_provider_receipts_by_objective_task_role_provider_and_win
     store.close()
 
 
+def test_field_provenance_and_partial_coverage_remain_truthful() -> None:
+    usage = Usage(0, None, 4, model="reported-model")
+    receipt = usage.to_dict()
+    assert receipt["provenance"]["input"] == "PROVIDER_REPORTED"
+    assert receipt["provenance"]["output"] == "UNAVAILABLE"
+    assert receipt["provenance"]["model"] == "PROVIDER_REPORTED"
+    assert receipt["provenance"]["cost"] == "UNAVAILABLE"
+    historical = {key: value for key, value in receipt.items() if key != "provenance"}
+    totals = usage_totals([{"usage": receipt}, {"usage": historical}, {}])
+    assert totals["input"] == 0 and totals["output"] is None
+    assert totals["field_coverage"]["input"] == {"calls_reporting": 2, "calls_unknown": 1}
+    assert totals["field_coverage"]["output"] == {"calls_reporting": 0, "calls_unknown": 3}
+
+
+def test_partial_turns_cannot_claim_complete_provider_reported_totals() -> None:
+    first = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}
+    second = {"type": "turn.completed", "usage": {"output_tokens": 3}}
+    usage = extract_usage("\n".join(map(json.dumps, [first, second])))
+    assert usage.input is None and usage.output == 5
+    assert usage.to_dict()["provenance"]["input"] == "UNAVAILABLE"
+    assert extract_usage("\n".join(map(json.dumps, [first, {"type": "turn.completed"}]))).input is None
+    final = {"type": "result", "usage": {"input_tokens": 15, "output_tokens": 5}}
+    assert extract_usage("\n".join(map(json.dumps, [first, second, final]))) == Usage(15, 5)
+
+
+def test_partial_turn_identity_cannot_allocate_unknown_model_usage() -> None:
+    first = {"type": "turn.completed", "model": "known-model", "usage": {"input_tokens": 10}}
+    second = {"type": "turn.completed", "usage": {"input_tokens": 20}}
+    usage = extract_usage("\n".join(map(json.dumps, [first, second])))
+    assert usage.input == 30 and usage.model is None
+    assert usage.to_dict()["provenance"]["model"] == "UNAVAILABLE"
+    second["model"] = "different-model"
+    assert extract_usage("\n".join(map(json.dumps, [first, second]))).model is None
+    second["model"] = "known-model"
+    assert extract_usage("\n".join(map(json.dumps, [first, second]))).model == "known-model"
+
+
+def test_model_and_recorded_outcome_rollups_survive_restart_without_acceptance_inference(tmp_path: Path) -> None:
+    from stagemesh.efficiency import format_efficiency
+
+    database = tmp_path / "receipts.sqlite3"
+    store = Store(database)
+    store.migrate()
+    store.upsert_task("first", source_id="T1")
+    for outcome, usage in [
+        ("succeeded", Usage(10, model="shared-model", cost_amount="0.20", cost_currency="USD")),
+        ("failed", Usage(5, model="shared-model", cost_amount="0.10", cost_currency="USD")),
+        ("cancelled", Usage(cost_amount="2", cost_currency="EUR")),
+    ]:
+        record_provider_call(store, task_id="T1", purpose="implementation", provider="transport",
+                             outcome=outcome, duration_seconds=1, usage=usage)
+    expected = efficiency_report(store)
+    store.close()
+    store = Store(database)
+    report = efficiency_report(store, task_ids=["T1", "T1"])
+    assert report == expected
+    models = {row["model"]: row for row in report["by_model"]}
+    assert models["shared-model"]["provider_attempts"] == 2
+    assert models["unknown"]["usage"]["input"] is None
+    outcomes = {row["outcome"]: row for row in report["by_outcome"]}
+    assert outcomes["failed"]["usage"]["costs"] == [{"currency": "USD", "amount": "0.10"}]
+    assert outcomes["succeeded"]["provider_attempts"] == 1
+    assert "model publisher" in report["note"]
+    assert any("invocation outcome failed" in line for line in format_efficiency(report))
+    assert efficiency_report(store, task_ids=["unrelated"])["by_model"] == []
+    store.close()
+
+
 def test_the_efficiency_command_prints_honest_totals(tmp_path: Path, capsys) -> None:
     rig = _repo_rig(tmp_path, REPORTING_PROVIDER)
     rig.tick(1)
