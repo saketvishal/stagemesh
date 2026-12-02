@@ -141,14 +141,30 @@ def pr_url_repository(url: str | None) -> str | None:
 
 def record_publication(
     store: Store, task_id: str, pr_url: str, head_sha: str, base: str, *, repository: str | None = None,
-    task_candidate_sha: str | None = None,
+    task_candidate_sha: str | None = None, delivery_policy: dict | None = None,
 ) -> None:
     """Record the PR's identity and the exact head it was opened for (and the repository, when known)."""
     repository = repository or pr_url_repository(pr_url)
-    record_audit(store, PR_PUBLISHED, {
+    from . import exact_delivery
+
+    candidate = task_candidate_sha or head_sha
+    if exact_delivery.required(store, task_id):
+        policy = exact_delivery.verify_policy(store, task_id, candidate, base, delivery_policy)
+        if head_sha != candidate or repository != policy["repository"]:
+            raise exact_delivery.ExactDeliveryError("delivery_publication_identity_changed")
+    payload = {
         "task_id": task_id, "pr_url": pr_url, "candidate_sha": task_candidate_sha or head_sha,
         "head_sha": head_sha, "base": base, "repository": repository,
-    })
+        **({"delivery_policy": delivery_policy} if delivery_policy is not None else {}),
+    }
+    if exact_delivery.required(store, task_id):
+        existing = publication_record(store, task_id, candidate)
+        if existing is not None:
+            exact_delivery.verify_publication(store, task_id, candidate, existing)
+            if existing != payload:
+                raise exact_delivery.ExactDeliveryError("delivery_publication_history_conflict")
+            return
+    record_audit(store, PR_PUBLISHED, payload)
 
 
 def publication_record(
@@ -169,11 +185,16 @@ def record_observed_merge(
     merge_commit_sha: str,
     base: str,
     merged_by: str,
+    delivery_policy_digest: str | None = None,
+    hosted_checks: dict | None = None,
 ) -> bool:
     """Record one externally completed, identity- and ancestry-verified delivery."""
-    if _latest(store, PR_MERGED_OBSERVED, task_id, candidate_sha, repository) is not None:
+    from . import exact_delivery
+
+    strict = exact_delivery.required(store, task_id)
+    if not strict and _latest(store, PR_MERGED_OBSERVED, task_id, candidate_sha, repository) is not None:
         return False
-    record_audit(store, PR_MERGED_OBSERVED, {
+    payload = {
         "task_id": task_id,
         "candidate_sha": candidate_sha,
         "repository": repository.casefold(),
@@ -185,8 +206,13 @@ def record_observed_merge(
         "merged_by": merged_by,
         "head_changed_after_publication": merged_head_sha != published_head_sha,
         "observed_external_merge": True,
+        **({"delivery_policy_digest": delivery_policy_digest} if delivery_policy_digest is not None else {}),
+        **({"hosted_checks": hosted_checks} if hosted_checks is not None else {}),
         "at": time.time(),
-    })
+    }
+    if strict and exact_delivery.validate_merge_observation(store, task_id, candidate_sha, payload):
+        return False
+    record_audit(store, PR_MERGED_OBSERVED, payload)
     return True
 
 
@@ -243,6 +269,10 @@ def task_delivery(store: Store, task_id: str, repository: str | None = None) -> 
         if pending is not None:
             return Delivery("DELIVERY_PENDING", False, f"verified work preserved; {pending.get('reason', 'publication deferred')}", None, sha)
         return Delivery("IN_PROGRESS", False, "the lifecycle has not finished", None, sha)
+    from .exact_delivery import required
+
+    if required(store, task_id):
+        return Delivery("DELIVERY_PENDING", False, "governed delivery requires verified exact-head publication and merge", None, sha)
     ref = _integration_ref(store, task_id, sha)
     if ref is not None and STAGING_MARKER in ref:
         return Delivery("STAGED", False, f"integrated on {ref}; no PR published and nothing merged", None, sha)
@@ -250,6 +280,10 @@ def task_delivery(store: Store, task_id: str, repository: str | None = None) -> 
 
 
 def _merged(store: Store, task_id: str, sha: str | None) -> bool:
+    from . import exact_delivery
+
+    if exact_delivery.required(store, task_id):
+        return exact_delivery.verified_merge(store, task_id, sha)
     return any(_latest(store, event, task_id, sha) is not None for event in MERGED_EVENTS)
 
 
