@@ -1093,6 +1093,8 @@ def test_claude_review_activates_validated_skills_only_plugin(
     )
     monkeypatch.setattr(providers_module, "_review_provider_environment", lambda *_args: {})
     monkeypatch.setattr(providers_module, "popen_session_kwargs", dict)
+    # This synthetic checkout has no remote; keep Git discovery outside the provider process stub.
+    monkeypatch.setattr("stagemesh.config.detect_github_repository", lambda _project: None)
     monkeypatch.setattr(providers_module.subprocess, "Popen", popen)
     monkeypatch.setattr(
         providers_module,
@@ -1233,6 +1235,8 @@ def test_claude_review_mcp_is_isolated_invoked_and_audited(
     )
     monkeypatch.setattr(providers_module, "_review_provider_environment", lambda *_args: {})
     monkeypatch.setattr(providers_module, "popen_session_kwargs", dict)
+    # This synthetic checkout has no remote; keep Git discovery outside the provider process stub.
+    monkeypatch.setattr("stagemesh.config.detect_github_repository", lambda _project: None)
     monkeypatch.setattr(providers_module.subprocess, "Popen", popen)
     monkeypatch.setattr(
         providers_module,
@@ -1373,6 +1377,8 @@ def test_observed_load_policy_enforces_review_skill_reads_and_records_redacted_r
     monkeypatch.setattr(providers_module, "_authorization_refusal", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(providers_module, "provider_environment", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(providers_module.shutil, "which", lambda _command: "codex")
+    # This synthetic checkout has no remote; keep Git discovery outside the provider process stub.
+    monkeypatch.setattr("stagemesh.config.detect_github_repository", lambda _project: None)
     monkeypatch.setattr(providers_module.subprocess, "Popen", popen)
     monkeypatch.setattr(providers_module, "communicate_bounded", communicate)
     try:

@@ -1,0 +1,235 @@
+"""Synthetic review processes share durable budgets across fallback and roles."""
+import json
+
+import pytest
+from test_provider_pool import Rig, TASK, IMPLEMENT, REVIEW
+
+from stagemesh import provider_operations, provider_review_operations, providers
+from stagemesh.config import AdverseReviewPolicy
+from stagemesh.review import Reviewer
+
+
+def bind_review_inputs(monkeypatch, rig):
+    def current(store, project, task, candidate, role):
+        bound = store.contract_binding(task, candidate) or store.task_contract(task)
+        return provider_operations.OperationInputs(task,'org/repo',rig.base,bound['digest'],'c'*64,
+                                                   role,candidate,None,None,None)
+    monkeypatch.setattr(provider_review_operations, 'current_review_inputs', current)
+
+
+def events(store, event='provider.operation'):
+    return [json.loads(row[0]) for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (event,))]
+
+
+def test_review_fallback_shares_two_starts_and_preserves_original_candidate(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {'impl':'ok','r1':'review-rate-limit','r2':'review-rate-limit','r3':'ok'},
+              pools={IMPLEMENT:('impl',), REVIEW:('r1','r2','r3')})
+    bind_review_inputs(monkeypatch, rig)
+    try:
+        rig.tick(4)
+        intents = [row for row in events(rig.store) if row['event']=='intent']
+        assert len(intents)==2 and [row['attempt'] for row in intents]==[1,2]
+        assert {row['inputs']['role'] for row in intents}=={'REVIEW_NORMAL'}
+        assert len({row['operation_digest'] for row in intents})==1
+        assert all(row['inputs']['candidate_sha']==rig.store.latest_candidate(TASK)['sha'] for row in intents)
+        assert rig.review_payload()['review_verdict']=='REVIEW_INCOMPLETE'
+    finally:
+        rig.store.close()
+
+
+def test_malformed_review_is_failed_before_fallback_and_valid_result_terminalizes_once(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {'impl':'ok','r1':'malformed-review','r2':'ok'},
+              pools={IMPLEMENT:('impl',), REVIEW:('r1','r2')})
+    bind_review_inputs(monkeypatch, rig)
+    try:
+        rig.tick(4)
+        terminals=[row for row in events(rig.store) if row['event']=='terminal']
+        assert [row['status'] for row in terminals]==['FAILED','SUCCEEDED']
+        assert rig.review_payload()['review_verdict']=='PASS'
+    finally:
+        rig.store.close()
+
+
+def test_normal_and_adverse_review_have_separate_code_owned_operations(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {'impl':'ok','normal':'ok','adverse':'ok'},
+              pools={IMPLEMENT:('impl',), REVIEW:('normal','adverse')})
+    bind_review_inputs(monkeypatch, rig)
+    rig.coordinator.reviewer=Reviewer(review_pool=rig.pool, require_independent=True, separate_roles=True,
+                                     adverse_policy=AdverseReviewPolicy())
+    try:
+        rig.tick(3)
+        candidate = rig.store.latest_candidate(TASK)['sha']
+        for _ in range(2):
+            rig.coordinator.reviewer.review(rig.store, TASK, candidate, rig.project)
+        intents=[row for row in events(rig.store) if row['event']=='intent']
+        assert [row['inputs']['role'] for row in intents]==['REVIEW_NORMAL','REVIEW_ADVERSE']
+        assert len({row['operation_digest'] for row in intents})==2
+        assert [row['attempt'] for row in intents]==[1,1]
+        assert all(row['status']=='SUCCEEDED' for row in events(rig.store) if row['event']=='terminal')
+    finally:
+        rig.store.close()
+
+
+def test_direct_governed_review_without_code_owned_role_context_cannot_launch(tmp_path, monkeypatch):
+    rig=Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig.tick(3)
+    bind_review_inputs(monkeypatch,rig)
+    candidate=rig.store.latest_candidate(TASK)['sha']
+    adapter=rig.pool.adapters['reviewer']
+    monkeypatch.setattr(providers,'_launch_provider_process',lambda *args,**kwargs: pytest.fail('unguarded process launch'))
+    try:
+        response=adapter.review_candidate('Review candidate',rig.project,candidate,store=rig.store,task_id=TASK)
+        assert 'operation_review_context_missing' in response
+        assert events(rig.store)==[]
+    finally:
+        rig.store.close()
+
+
+def test_review_intent_survives_interrupt_before_launch_and_context_is_reset(tmp_path, monkeypatch):
+    from stagemesh.queue_control import OperatorStopRequested
+    rig=Rig(tmp_path, {'impl':'ok','reviewer':'ok'},pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig.tick(3)
+    bind_review_inputs(monkeypatch,rig)
+    def cut(*args,**kwargs):
+        raise KeyboardInterrupt('after intent')
+    monkeypatch.setattr(providers,'_launch_provider_process',cut)
+    try:
+        with pytest.raises(OperatorStopRequested):
+            rig.tick()
+        terminal=[row for row in events(rig.store) if row['event']=='terminal']
+        assert len(terminal)==1 and terminal[0]['status']=='UNKNOWN'
+        assert provider_operations.recovery_problem(rig.store,task_id=TASK)=='operation_unknown'
+        assert provider_review_operations._current.get() is None
+    finally:
+        rig.store.close()
+
+
+def test_missing_executable_does_not_consume_started_review_budget(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {'impl':'ok','r1':'ok','r2':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('r1','r2')})
+    rig.tick(3)
+    bind_review_inputs(monkeypatch, rig)
+    launch = providers._launch_provider_process
+    calls = []
+    def missing_once(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise FileNotFoundError('synthetic executable disappeared')
+        return launch(*args, **kwargs)
+    monkeypatch.setattr(providers, '_launch_provider_process', missing_once)
+    try:
+        rig.tick()
+        assert [row['status'] for row in events(rig.store) if row['event']=='terminal'] == ['NOT_STARTED','SUCCEEDED']
+        assert rig.review_payload()['review_verdict'] == 'PASS'
+    finally:
+        rig.store.close()
+
+
+def test_successful_review_cannot_run_again_with_same_inputs(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    bind_review_inputs(monkeypatch, rig)
+    try:
+        rig.tick(4)
+        candidate = rig.store.latest_candidate(TASK)['sha']
+        rig.coordinator.reviewer.review(rig.store, TASK, candidate, rig.project)
+        assert len([row for row in events(rig.store) if row['event']=='intent']) == 1
+        assert 'operation_completed' in rig.review_payload()['review_response']
+    finally:
+        rig.store.close()
+
+
+def test_successful_review_evidence_is_owned_by_successful_operation_execution(tmp_path, monkeypatch):
+    from stagemesh.objective_delivery import _execution
+    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    bind_review_inputs(monkeypatch, rig)
+    try:
+        rig.tick(4)
+        evidence = rig.store.conn.execute("SELECT * FROM evidence WHERE kind='REVIEW' ORDER BY rowid DESC LIMIT 1").fetchone()
+        owned = _execution(rig.store, evidence, rig.review_payload()['review_provider'])
+        intent = next(row for row in events(rig.store) if row['event']=='intent')
+        assert owned['id'] == intent['execution_id']
+    finally:
+        rig.store.close()
+
+
+@pytest.mark.parametrize('cut', ['before_evidence', 'after_evidence', 'terminal'])
+def test_review_publication_failure_rolls_back_success_and_allows_bounded_retry(tmp_path, monkeypatch, cut):
+    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig.tick(3)
+    bind_review_inputs(monkeypatch, rig)
+    candidate = rig.store.latest_candidate(TASK)['sha']
+    add = rig.store.add_evidence
+    append = provider_operations._append
+    def add_cut(*args, **kwargs):
+        if cut == 'before_evidence':
+            raise RuntimeError('synthetic publication cut')
+        value = add(*args, **kwargs)
+        if cut == 'after_evidence':
+            raise RuntimeError('synthetic publication cut')
+        return value
+    def append_cut(*args, **kwargs):
+        if cut == 'terminal' and kwargs.get('status') == 'SUCCEEDED':
+            raise RuntimeError('synthetic publication cut')
+        return append(*args, **kwargs)
+    monkeypatch.setattr(rig.store, 'add_evidence', add_cut)
+    monkeypatch.setattr(provider_operations, '_append', append_cut)
+    try:
+        with pytest.raises(RuntimeError, match='synthetic publication cut'):
+            rig.coordinator.reviewer.review(rig.store, TASK, candidate, rig.project)
+        assert rig.store.conn.execute("SELECT COUNT(*) FROM evidence WHERE kind='REVIEW'").fetchone()[0] == 0
+        assert [row['status'] for row in events(rig.store) if row['event']=='terminal'] == ['FAILED']
+        monkeypatch.setattr(rig.store, 'add_evidence', add)
+        monkeypatch.setattr(provider_operations, '_append', append)
+        rig.coordinator.reviewer.review(rig.store, TASK, candidate, rig.project)
+        assert rig.review_payload()['review_verdict'] == 'PASS'
+        assert [row['attempt'] for row in events(rig.store) if row['event']=='intent'] == [1, 2]
+    finally:
+        rig.store.close()
+
+
+def test_unconfirmed_review_child_retains_operation_and_workspace(tmp_path, monkeypatch):
+    from stagemesh.queue_control import OperatorStopRequested
+    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig.tick(3)
+    bind_review_inputs(monkeypatch, rig)
+    children = []
+    def unconfirmed(proc, *args, **kwargs):
+        children.append(proc)
+        raise RuntimeError('synthetic cleanup unknown')
+    monkeypatch.setattr(providers, 'communicate_bounded', unconfirmed)
+    try:
+        with pytest.raises(OperatorStopRequested) as refused:
+            rig.tick()
+        assert refused.value.retained_workspace is not None
+        assert provider_operations.recovery_problem(rig.store, task_id=TASK) == 'operation_unknown'
+        intent = next(row for row in events(rig.store) if row['event']=='intent')
+        row = rig.store.conn.execute('SELECT * FROM executions WHERE id=?', (intent['execution_id'],)).fetchone()
+        assert row['status'] == 'RUNNING' and row['result'] == 'cleanup_incomplete'
+        assert provider_review_operations._current.get() is None
+    finally:
+        for proc in children:
+            proc.kill()
+            proc.communicate()
+        rig.store.close()
+
+
+@pytest.mark.parametrize('wrapper', ['runtime', 'scoped'])
+def test_review_wrappers_cannot_discard_protected_operation_context(tmp_path, monkeypatch, wrapper):
+    from stagemesh.autonomy.review_adapter import ScopedReviewAdapter
+    from stagemesh.autonomy.supervisor import Supervisor
+    from stagemesh.providers import RuntimeReviewAdapter
+    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig.tick(3)
+    bind_review_inputs(monkeypatch, rig)
+    candidate = rig.store.latest_candidate(TASK)['sha']
+    runtime = rig.pool.adapters['reviewer']
+    adapter = (RuntimeReviewAdapter(runtime, rig.project, candidate) if wrapper == 'runtime'
+               else ScopedReviewAdapter(runtime, Supervisor(rig.store, rig.project)))
+    reviewer = Reviewer(adapter=adapter, require_independent=True)
+    try:
+        reviewer.review(rig.store, TASK, candidate, rig.project)
+        assert rig.review_payload()['review_verdict'] == 'PASS'
+        reviewer.review(rig.store, TASK, candidate, rig.project)
+        assert len([row for row in events(rig.store) if row['event']=='intent']) == 1
+        assert 'operation_completed' in rig.review_payload()['review_response']
+    finally:
+        rig.store.close()
