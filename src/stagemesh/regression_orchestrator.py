@@ -43,6 +43,15 @@ ROOT = Path(__file__).resolve().parents[2]
 REPORT_SLOWEST_TEST_LIMIT = 50
 MAX_LOCAL_WORKERS = 8
 TARGET_BATCH_SECONDS = 600.0
+# Hosted Windows process and filesystem timings vary substantially between
+# runners. Plan native batches with headroom under their hard timeout.
+NATIVE_TARGET_BATCH_SECONDS = 300.0
+# Hosted run 46920502226, Windows attempt 2. These two cases are the only
+# native tests from this file, so a whole-file average would underweight them.
+NATIVE_NODE_RUNTIME_SECONDS = {
+    "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[False]": 179.0,
+    "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[True]": 177.0,
+}
 BATCHES_PER_WORKER_AND_TIER = 4
 INTEGRATION_BATCHES_PER_WORKER = 8
 WINDOWS_ESSENTIAL_TIERS = frozenset(
@@ -566,6 +575,9 @@ class RegressionOrchestrator:
         for tier in sorted(manifests_by_tier, key=lambda item: item.value):
             manifests = manifests_by_tier[tier]
             contract = TIER_ISOLATION_CONTRACTS[tier]
+            batch_target = (
+                NATIVE_TARGET_BATCH_SECONDS if tier is TestTier.NATIVE_PLATFORM else TARGET_BATCH_SECONDS
+            )
             planning_units: list[tuple[str, int, tuple[str, ...], float]] = []
             for manifest in manifests:
                 for file_path in manifest.files:
@@ -579,9 +591,17 @@ class RegressionOrchestrator:
                         raise ValueError(
                             f"manifest file {file_path} has no canonically collected nodeids for {tier.value}"
                         )
+                    if tier is TestTier.NATIVE_PLATFORM and all(
+                        nodeid in NATIVE_NODE_RUNTIME_SECONDS for nodeid in targets
+                    ):
+                        planning_units.extend(
+                            (file_path, index, (nodeid,), NATIVE_NODE_RUNTIME_SECONDS[nodeid])
+                            for index, nodeid in enumerate(targets, start=1)
+                        )
+                        continue
                     measured_seconds = FILE_RUNTIME_SECONDS.get(file_path)
                     shard_count = (
-                        min(len(targets), max(1, math.ceil(measured_seconds / TARGET_BATCH_SECONDS)))
+                        min(len(targets), max(1, math.ceil(measured_seconds / batch_target)))
                         if measured_seconds is not None
                         else 1
                     )
@@ -601,7 +621,7 @@ class RegressionOrchestrator:
             bin_count = (
                 min(
                     len(planning_units),
-                    max(1, math.ceil(sum(item[3] for item in planning_units) / min(TARGET_BATCH_SECONDS, contract.timeout_seconds))),
+                    max(1, math.ceil(sum(item[3] for item in planning_units) / min(batch_target, contract.timeout_seconds))),
                 )
                 if not contract.parallel_safe
                 else min(
