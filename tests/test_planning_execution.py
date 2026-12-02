@@ -1265,6 +1265,7 @@ def test_config_rejects_untrusted_or_same_provider_role_combinations(tmp_path: P
 
 def _governed_config(script: Path, *, challenger_mode: str = "challenger") -> dict:
     settings = _config(script, challenger_mode=challenger_mode)
+    settings['github'] = {'owner': 'fixture', 'repo': 'planning'}
     settings["governance_profile"] = "governed-sdd"
     settings["merging"] = {"mode": "pr_only"}
     settings["routing"] = {"require_independent_review": True}

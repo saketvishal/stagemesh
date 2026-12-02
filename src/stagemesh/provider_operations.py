@@ -118,8 +118,10 @@ def _input(value: object) -> OperationInputs:
 def _history(store: Store) -> list[JsonObject]:
     try:
         from .provider_review_operations import review_authorizations
+        from .provider_planning_operations import planning_authorizations
         _authorizations(store)
         review_authorizations(store)
+        planning_authorizations(store)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise OperationRefusal('operation_authorization_invalid') from exc
     records: list[JsonObject] = []
@@ -518,6 +520,9 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
     if inputs.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
         from .provider_review_operations import authorize_review_repair
         return authorize_review_repair(store, inputs, latest, history)
+    if inputs.role in {'PLANNER', 'CHALLENGER'}:
+        from .provider_planning_operations import authorize_planning_transition
+        return authorize_planning_transition(store, inputs, latest, history)
     if old.role != 'IMPLEMENT' or inputs.role != 'IMPLEMENT' or old.candidate_sha == inputs.candidate_sha:
         raise OperationRefusal('operation_input_authorization_required')
     if replace(old, candidate_sha=inputs.candidate_sha, authorization_digest=None) != replace(inputs, authorization_digest=None):
@@ -611,6 +616,10 @@ def _authorizations(store: Store) -> list[JsonObject]:
 
 def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject]) -> None:
     current = _input(value['inputs'])
+    if current.role in {'PLANNER', 'CHALLENGER'}:
+        from .provider_planning_operations import validate_planning_transition
+        validate_planning_transition(store, value, records)
+        return
     if current.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
         from .provider_review_operations import validate_review_transition
         validate_review_transition(store, value, records)

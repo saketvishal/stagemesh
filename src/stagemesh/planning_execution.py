@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from .execution import (
 from .execution_ownership import RESEARCH_PROCESS_TREE
 from .persistence import Store
 from .process_identity import owner_execution_fields, popen_identity
+from . import provider_operations, provider_planning_operations
 from .provider_pool import REVIEW, ProviderPool, default_pools, describe_verdicts
 from .providers import (
     RuntimeCommandAdapter,
@@ -186,28 +188,66 @@ def governed_pickup_error(
     )
     if approved is not None and approved.allowed:
         return None
+    if contract is None or baseline_sha is None:
+        return governed_planning_error(store, config, task_id=task_id, pool=pool)
 
-    planner = None
-    spec, _ = load_planning_artifacts(project, task_id)
-    if spec is not None and spec.get("baseline_sha") == baseline_sha and spec.get("contract_hash") == contract_hash:
-        try:
-            plan_digest = freeze_planning_spec(spec).digest
-            planner = _trusted_receipt(store, PLANNER_RECEIPT, task_id, plan_digest)
-            challenge = load_planning_challenge(project, task_id)
-            if planner is not None and challenge is not None:
-                frozen = freeze_planning_challenge(challenge)
-                receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task_id, frozen.digest)
-                if receipt is not None and receipt.get("planning_spec_hash") == plan_digest:
-                    if (
-                        frozen.challenge.verdict != "revise"
-                        or frozen.challenge.required_decisions
-                        or automatic_planning_revision_count(store, task_id, plan_digest) >= MAX_AUTOMATIC_PLANNING_REVISIONS
-                    ):
-                        return None
-                    planner = None  # an automatic revision needs a new independent pair
-        except PlanningSpecError:
-            return None  # the planning gate will give the specific artifact error
+    try:
+        current = provider_planning_operations.current_planning_inputs(store, project, task_id, "planner")
+        planner, complete = _projected_planning_state(store, project, task_id, current, baseline_sha, contract_hash)
+        if complete:
+            return None
+    except (PlanningSpecError, provider_operations.OperationRefusal, PlanningExecutionError):
+        return None  # execution reports the exact retained-evidence failure, without a capacity detour
     return governed_planning_error(store, config, task_id=task_id, pool=pool, planner=planner)
+
+
+def _projected_artifact(store, task, current, payload, event):
+    """Read-only preview of publication; never launches a provider or writes artifacts."""
+    if payload is not None:
+        frozen = freeze_planning_spec(payload) if event == PLANNER_RECEIPT else freeze_planning_challenge(payload)
+        receipt = _trusted_receipt(store, event, task, frozen.digest)
+        if receipt is None:
+            raise PlanningExecutionError("planning_execution_unverified", "Planning receipt is not proven")
+        return payload, receipt
+    result = provider_planning_operations.completed_planning_result(store, current) if current is not None else None
+    if result is None:
+        return None, None
+    return result.payload, {**result.command, "execution_id": result.execution_id,
+                           "baseline_sha": result.inputs.baseline_sha, "contract_digest": result.inputs.contract_digest,
+                           "planning_spec_hash": result.inputs.plan_digest}
+
+
+def _projected_planning_state(store, project, task, current, baseline, contract):
+    spec, _ = load_planning_artifacts(project, task)
+    challenge = load_planning_challenge(project, task)
+    if spec is not None and (spec.get("baseline_sha"), spec.get("contract_hash")) != (baseline, contract):
+        return None, False
+    for _ in range(MAX_AUTOMATIC_PLANNING_REVISIONS + 1):
+        spec, planner = _projected_artifact(store, task, current, spec, PLANNER_RECEIPT)
+        if spec is None:
+            return None, False
+        plan_hash = freeze_planning_spec(spec).digest
+        challenged_inputs = replace(current, role="CHALLENGER", plan_digest=plan_hash, challenge_digest=None) if current is not None else None
+        challenge, challenger = _projected_artifact(store, task, challenged_inputs, challenge, CHALLENGER_RECEIPT)
+        if challenge is None:
+            return planner, False
+        frozen = freeze_planning_challenge(challenge)
+        if (frozen.challenge.planning_spec_hash != plan_hash or
+            frozen.challenge.planner_provider != planner["provider"] or
+            frozen.challenge.challenger_provider != challenger["provider"] or
+            _identities_overlap(planner, challenger)):
+            raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
+        if (frozen.challenge.verdict != "revise" or frozen.challenge.required_decisions or
+            frozen.challenge.decision_requests or
+            automatic_planning_revision_count(store, task, plan_hash) >= MAX_AUTOMATIC_PLANNING_REVISIONS):
+            return planner, True
+        revised_inputs = replace(current, role="PLANNER", plan_digest=plan_hash, challenge_digest=frozen.digest) if current is not None else None
+        revised = provider_planning_operations.completed_planning_result(store, revised_inputs) if revised_inputs is not None else None
+        if revised is None:
+            return None, False
+        # The durable revision can publish locally; only its subsequent challenge may need a provider.
+        spec, challenge, current = revised.payload, None, revised_inputs
+    return None, False
 
 
 def _retire_stale_governed_plan(
@@ -325,6 +365,7 @@ def _ensure_executed_planning_owned(
         reconcile_planning_challenge_retirement(store, project, task_id)
     except (PlanningChallengeRefreshRefusal, PlanningRevisionRefusal) as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
+    _restore_completed_planning(store, project, task_id, baseline_sha, contract_hash)
     spec_payload, _approval = load_planning_artifacts(project, task_id)
     spec_path, _ = planning_artifact_paths(project, task_id)
     if spec_payload is None and spec_path.is_file():
@@ -542,6 +583,58 @@ def planning_execution_receipts(store: Store, task_id: str) -> dict[str, dict[st
     return result
 
 
+def _restore_completed_planning(store: Store, project: Path, task: str, baseline: str, contract: str) -> None:
+    """Reconcile durable success before asking whether a provider is available again."""
+    if not (list(store.task_audit_events(provider_operations.EVENT, task))
+            or list(store.task_audit_events(provider_planning_operations.RESULT_EVENT, task))):
+        return
+    spec_path, _ = planning_artifact_paths(project, task)
+    for purpose, path, event in (
+        ('planner', spec_path, PLANNER_RECEIPT),
+        ('challenger', planning_challenge_path(project, task), CHALLENGER_RECEIPT),
+    ):
+        if path.exists() or (purpose == 'challenger' and not spec_path.exists()):
+            continue
+        try:
+            current = provider_planning_operations.current_planning_inputs(store, project, task, purpose)
+            result = provider_planning_operations.completed_planning_result(store, current) if current is not None else None
+        except provider_operations.OperationRefusal as exc:
+            raise PlanningExecutionError(exc.code, str(exc)) from exc
+        if result is None:
+            continue
+        _record_receipt(store, event, task, baseline, contract, result.artifact_digest,
+            {**result.command, 'execution_id': result.execution_id},
+            planning_spec_hash=current.plan_digest if purpose == 'challenger' else None,
+            review_protocol_version=(3 if result.payload.get('version') == 2 else 2) if purpose == 'challenger' else None)
+        _write_new(path, json.dumps(result.payload, sort_keys=True, separators=(',', ':')))
+    _restore_completed_revision(store, project, task, baseline, contract)
+
+
+def _restore_completed_revision(store: Store, project: Path, task: str, baseline: str, contract: str) -> None:
+    spec, approval = load_planning_artifacts(project, task)
+    challenge = load_planning_challenge(project, task)
+    if spec is None or challenge is None or approval is not None:
+        return
+    frozen = freeze_planning_challenge(challenge)
+    if frozen.challenge.verdict != 'revise' or frozen.challenge.required_decisions:
+        return
+    try:
+        current = provider_planning_operations.current_planning_inputs(store, project, task, 'planner_revision')
+        result = provider_planning_operations.completed_planning_result(store, current) if current is not None else None
+    except provider_operations.OperationRefusal as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+    if result is None:
+        return
+    _record_receipt(store, PLANNER_RECEIPT, task, baseline, contract, result.artifact_digest,
+                    {**result.command, 'execution_id': result.execution_id})
+    try:
+        publish_automatic_planning_revision(store, project, task, current_spec_payload=spec,
+            challenge_payload=challenge, revised_spec_payload=result.payload)
+    except PlanningRevisionRefusal as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+    _restore_completed_planning(store, project, task, baseline, contract)
+
+
 def _verified_planning_receipt(
     store: Store, config: StageMeshConfig, pool: ProviderPool | None, event: str, task_id: str,
     artifact_digest: str, preference: str | None, baseline_sha: str, contract_hash: str,
@@ -713,10 +806,20 @@ def _run_role_once(
     accept: Callable[[dict[str, Any]], Any],
 ) -> tuple[Any, dict[str, Any]]:
     _require_workload_selection(store, project, task_id)
+    try:
+        operation_inputs = provider_planning_operations.current_planning_inputs(store, project, task_id, purpose)
+        replay = provider_planning_operations.completed_planning_result(store, operation_inputs) if operation_inputs is not None else None
+    except provider_operations.OperationRefusal as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+    if replay is not None:
+        restored = freeze_planning_challenge(replay.payload) if purpose == 'challenger' else (freeze_planning_spec(replay.payload), dict(replay.payload))
+        return restored, {**replay.command, 'execution_id': replay.execution_id}
     temp_dir = Path(tempfile.mkdtemp(prefix=f"stagemesh-{purpose}-"))
     checkout = temp_dir / "snapshot"
     cleanup_confirmed = True
     execution_id: str | None = None
+    operation: provider_operations.DispatchIntent | None = None
+    accepted_payload: dict[str, object] | None = None
     call: CallRecorder | None = None
     status = ExecutionStatus.FAILED
     failure: str | None = f"{purpose}_interrupted"
@@ -734,15 +837,20 @@ def _run_role_once(
         if budget:
             raise PlanningExecutionError("budget_exhausted", budget)
         _require_workload_selection(store, project, task_id)
-        execution_id = store.start_execution(
-            task_id=task_id,
-            claim_id=None,
-            kind=ExecutionKind.REVIEW,
-            actor=adapter.name,
-            candidate_sha=baseline_sha,
-            process_tree_scope=RESEARCH_PROCESS_TREE,
-            **owner_execution_fields(),
-        )
+        if operation_inputs is not None:
+            current = provider_planning_operations.current_planning_inputs(store, project, task_id, purpose)
+            if current != operation_inputs:
+                raise PlanningExecutionError('planning_operation_inputs_changed', 'Planning authority changed before dispatch')
+            try:
+                operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=None, command=identity)
+            except provider_operations.OperationRefusal as exc:
+                raise PlanningExecutionError(exc.code, str(exc)) from exc
+            execution_id = operation.execution_id
+        else:
+            execution_id = store.start_execution(
+                task_id=task_id, claim_id=None, kind=ExecutionKind.REVIEW, actor=adapter.name,
+                candidate_sha=baseline_sha, process_tree_scope=RESEARCH_PROCESS_TREE, **owner_execution_fields(),
+            )
         cleanup_confirmed = False
         try:
             proc = subprocess.Popen(
@@ -759,17 +867,25 @@ def _run_role_once(
             )
         except OSError as exc:
             cleanup_confirmed = True
+            if operation is not None:
+                provider_operations.cancel_unstarted(store, operation, result='provider_unavailable')
+                operation = None
+                execution_id = None
             raise PlanningExecutionError(
                 "planning_provider_unavailable", f"{purpose} provider could not start"
             ) from exc
         call = CallRecorder(store, task_id, f"planning_{purpose}", adapter.name)
         process = popen_identity(proc)
-        store.conn.execute(
-            "UPDATE executions SET pid=?, process_create_time=?, boot_id=?, executable=? "
-            "WHERE id=? AND status='RUNNING'",
-            (process.pid, process.create_time, process.boot_id, process.executable, execution_id),
-        )
-        store.conn.commit()
+        if operation is not None:
+            provider_operations.bind_process(store, operation, pid=process.pid,
+                process_create_time=process.create_time, boot_id=process.boot_id, executable=process.executable)
+        else:
+            store.conn.execute(
+                "UPDATE executions SET pid=?, process_create_time=?, boot_id=?, executable=? "
+                "WHERE id=? AND status='RUNNING'",
+                (process.pid, process.create_time, process.boot_id, process.executable, execution_id),
+            )
+            store.conn.commit()
         stdout, stderr, timed_out = communicate_bounded(
             proc, provider_input, provider_timeout_seconds(adapter.timeout_seconds)
         )
@@ -798,6 +914,8 @@ def _run_role_once(
             )
         payload = _provider_json_object(text, purpose)
         accepted = accept(payload)
+        if operation is not None:
+            accepted_payload = json.loads(accepted.canonical_json) if purpose == 'challenger' else accepted[1]
         status, failure = ExecutionStatus.SUCCEEDED, None
         return accepted, {**identity, "execution_id": execution_id}
     except BaseException as exc:
@@ -813,7 +931,15 @@ def _run_role_once(
                 failure,
                 candidate=baseline_sha,
             )
-        if execution_id is not None and cleanup_confirmed:
+        if operation is not None and cleanup_confirmed:
+            if status == ExecutionStatus.SUCCEEDED and accepted_payload is not None:
+                provider_planning_operations.publish_planning_success(store, operation, accepted_payload)
+            else:
+                provider_operations.finish_attempt(store, operation, ExecutionStatus.FAILED, result=failure)
+        elif operation is not None:
+            provider_operations.finish_attempt(store, operation, ExecutionStatus.UNKNOWN,
+                result=f'{purpose} process cleanup could not be confirmed')
+        elif execution_id is not None and cleanup_confirmed:
             store.finish_execution(execution_id, status, result=failure)
         elif execution_id is not None:
             store.retain_execution_for_cleanup(
@@ -1154,9 +1280,7 @@ def _record_receipt(
     planning_spec_hash: str | None = None,
     review_protocol_version: int | None = None,
 ) -> None:
-    store.add_audit_event(
-        event_type,
-        {
+    payload = {
             "task_id": task_id,
             "baseline_sha": baseline_sha,
             "contract_digest": contract_hash,
@@ -1168,8 +1292,14 @@ def _record_receipt(
             "execution_id": execution["execution_id"],
             "provider_invoked": True,
             "review_protocol_version": review_protocol_version,
-        },
-    )
+        }
+    existing = [json.loads(row['payload']) for row in store.task_audit_events(event_type, task_id)
+                if json.loads(row['payload']).get('execution_id') == execution['execution_id']]
+    if existing:
+        if any(row != payload for row in existing):
+            raise PlanningExecutionError('planning_receipt_conflict', 'Execution already has a different planning receipt')
+        return
+    store.add_audit_event(event_type, payload)
 
 
 def _trusted_receipt(
@@ -1188,6 +1318,9 @@ def _trusted_receipt(
         or execution["task_id"] != task_id
         or execution["actor"] != receipt.get("provider")
     ):
+        return None
+    if not provider_planning_operations.planning_receipt_matches_result(
+        store, task_id, "PLANNER" if event_type == PLANNER_RECEIPT else "CHALLENGER", receipt):
         return None
     return receipt
 
