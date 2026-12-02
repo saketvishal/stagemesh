@@ -787,6 +787,10 @@ class Store:
         before = self.conn.execute("SELECT stage, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         now = time.time()
         with self.conn:
+            from .provider_operations import OperationRefusal, recovery_problem
+            self.conn.execute("UPDATE tasks SET updated_at=updated_at WHERE id=?", (task_id,))
+            if problem := recovery_problem(self, task_id=task_id):
+                raise OperationRefusal(problem)
             self.conn.execute(
                 "UPDATE tasks SET stage=?, status=?, updated_at=? WHERE id=?", (stage, status, now, task_id)
             )
@@ -934,6 +938,10 @@ class Store:
         now = time.time()
         task = self.conn.execute("SELECT stage, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         with self.conn:
+            from .provider_operations import OperationRefusal, recovery_problem
+            self.conn.execute("UPDATE tasks SET updated_at=updated_at WHERE id=?", (task_id,))
+            if problem := recovery_problem(self, task_id=task_id):
+                raise OperationRefusal(problem)
             self.conn.execute(
                 "INSERT INTO task_baselines(task_id, baseline_sha, created_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(task_id) DO UPDATE SET baseline_sha=excluded.baseline_sha",
@@ -1281,6 +1289,10 @@ class Store:
         reason = _validate_text(reason, "fence reason")
         now = time.time()
         with self.conn:
+            from .provider_operations import recovery_problem
+            self.conn.execute("UPDATE executions SET updated_at=updated_at WHERE id=?", (execution_id,))
+            if recovery_problem(self, execution_id=execution_id) is not None:
+                return False
             execution = self.conn.execute("SELECT * FROM executions WHERE id=? AND status=?", (execution_id, ExecutionStatus.RUNNING)).fetchone()
             if execution is None or execution_tree_unresolved(execution):
                 return False

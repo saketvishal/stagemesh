@@ -734,7 +734,7 @@ def acquire_workspace(store: Store, project: Path, task_id: str, kind: str, *, c
 
         prepare_task_environment(root, task_id, path)
         return lease
-    except BaseException:
+    except BaseException as exc:
         if lease is not None:
             lease.release()
         else:
@@ -745,7 +745,7 @@ def acquire_workspace(store: Store, project: Path, task_id: str, kind: str, *, c
                         "workspace": str(path),
                         "token": token,
                         "reason": "owner_mutex_timeout",
-                    })
+                    }) from exc
                 _safe_cleanup_created_owner(gitdir / OWNER_FILE, token)
         raise
 def _establish(lease: WorkspaceLease, existed: bool) -> None:
@@ -830,6 +830,9 @@ def _seal_or_fail(lease: WorkspaceLease) -> None:
 def _fail_execution(lease: WorkspaceLease) -> None:
     if lease.execution_id is None:
         return
+    from .provider_operations import recovery_problem
+    if recovery_problem(lease.store, execution_id=lease.execution_id) is not None:
+        return  # workspace damage does not prove provider termination or cleanup
     row = lease.store.conn.execute("SELECT status FROM executions WHERE id=?", (lease.execution_id,)).fetchone()
     if row is not None and row["status"] == ExecutionStatus.RUNNING:
         lease.store.finish_execution(lease.execution_id, ExecutionStatus.FAILED, result="external_workspace_mutation")

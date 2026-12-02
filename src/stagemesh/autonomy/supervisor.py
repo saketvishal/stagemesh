@@ -1079,8 +1079,11 @@ class Supervisor:
 
     def _assess_execution(self, task_id: str, execution_id: str, age_seconds: float) -> AutonomyDecision:
         from ..provider_operations import recovery_problem
-        problem = recovery_problem(self.store, execution_id=execution_id)
+        problem = recovery_problem(self.store, execution_id=execution_id, project=getattr(self, "project", None))
         if problem is not None:
+            if problem == 'legacy_operation_live':
+                return AutonomyDecision(Condition.EXECUTION_IDENTITY_LIVE, "provider-operation/v1", Action.WAIT,
+                    task_id, observed={"execution": execution_id}, detail={"reason": problem, "automatic_replacement_allowed": False})
             return AutonomyDecision(Condition.EXECUTION_IDENTITY_UNKNOWN, "provider-operation/v1", Action.HOLD_FAIL_CLOSED,
                 task_id, observed={"execution": execution_id}, detail={"reason": problem, "automatic_replacement_allowed": False})
         saved = self.store.execution_process_identity(execution_id)
@@ -1119,7 +1122,7 @@ class Supervisor:
     def _fence(self, task_id: str, execution_id: str) -> dict[str, object]:
         """Preserve the old worktree untouched, release the claim without declaring death, continue on a new worktree generation."""
         from ..provider_operations import recovery_problem
-        if problem := recovery_problem(self.store, execution_id=execution_id):
+        if problem := recovery_problem(self.store, execution_id=execution_id, project=getattr(self, "project", None)):
             raise ValueError(problem)
         execution = self.store.conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
         if execution_tree_unresolved(execution):
