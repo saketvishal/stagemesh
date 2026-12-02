@@ -121,6 +121,34 @@ def test_turn_costs_sum_only_when_every_turn_reports_the_same_currency() -> None
     assert extract_usage(mixed).cost_amount is None
 
 
+def test_provider_cost_sums_preserve_precision_across_turns_and_invocations() -> None:
+    large = "9876543210987654321098765432101234567890.1234"
+    small = "0.000000000000000000000000000000000000005"
+    expected = "9876543210987654321098765432101234567890.123400000000000000000000000000000000005"
+    records = [
+        {"type": "turn.completed", "usage": {"cost": {"amount": amount, "currency": "USD"}}}
+        for amount in (large, small)
+    ]
+    receipt = extract_usage("\n".join(json.dumps(record) for record in records))
+    assert receipt.cost_amount == expected
+    calls = [{"usage": Usage(cost_amount=amount, cost_currency="USD").to_dict()} for amount in (large, small)]
+    assert usage_totals(calls)["costs"] == [{"currency": "USD", "amount": expected}]
+
+
+def test_a_large_turn_rollup_remains_an_exact_reported_cost() -> None:
+    amounts = ("9" * 80, "0." + "0" * 76 + "1")
+    records = [
+        {"type": "turn.completed", "usage": {"cost": {"amount": amount, "currency": "USD"}}}
+        for amount in amounts
+    ]
+    receipt = extract_usage("\n".join(json.dumps(record) for record in records))
+    exact = amounts[0] + amounts[1][1:]
+    assert receipt.cost_amount == exact
+    totals = usage_totals([{"usage": receipt.to_dict()}])
+    assert totals["cost_calls_reporting"] == 1
+    assert totals["costs"] == [{"currency": "USD", "amount": exact}]
+
+
 def test_totals_count_only_reported_calls_and_say_how_many_were_unknown() -> None:
     calls = [
         {"usage": Usage(100, 20, 60).to_dict()}, {"usage": Usage().to_dict()}, {"usage": Usage(50, None, None).to_dict()}, {},

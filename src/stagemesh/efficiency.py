@@ -26,7 +26,8 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
+from functools import reduce
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +118,9 @@ _CACHED_KEYS = ("cached_input_tokens", "cache_read_input_tokens", "cached_tokens
 _REQUEST_KEYS = ("requests", "request_count")
 _CURRENCY = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,15}$")
 _DECIMAL_AMOUNT = re.compile(r"^(?:0|[1-9]\d*)(?:\.\d+)?$")
+_PROVIDER_AMOUNT_LENGTH = 80
+# A turn subtotal can combine the full integer and fractional widths, plus carry from a bounded list.
+_RECEIPT_AMOUNT_LENGTH = 2 * _PROVIDER_AMOUNT_LENGTH + 20
 _IDENTITY = re.compile(r"^[^\x00-\x1f\x7f]{1,160}$")
 
 
@@ -147,7 +151,7 @@ def _reported_cost(source: dict[str, Any]) -> tuple[str | None, str | None]:
     if isinstance(raw_amount, bool) or not isinstance(raw_amount, (str, int)):
         return None, None
     rendered_amount = str(raw_amount)
-    if len(rendered_amount) > 80 or not _DECIMAL_AMOUNT.fullmatch(rendered_amount):
+    if len(rendered_amount) > _PROVIDER_AMOUNT_LENGTH or not _DECIMAL_AMOUNT.fullmatch(rendered_amount):
         return None, None
     if not isinstance(raw_currency, str) or not _CURRENCY.fullmatch(raw_currency):
         return None, None
@@ -184,6 +188,13 @@ def _consistent_identity(items: list[Usage], name: str) -> str | None:
     return next(iter(values)) if len(values) == 1 and None not in values else None
 
 
+def _add_cost(left: Decimal, right: Decimal) -> Decimal:
+    # Retain the widest integer and fractional positions with one extra digit for a carry.
+    leftmost = max(left.adjusted(), right.adjusted())
+    rightmost = min(int(left.as_tuple().exponent), int(right.as_tuple().exponent))
+    return Context(prec=leftmost - rightmost + 2).add(left, right)
+
+
 def _sum_turn_usage(turns: list[Usage]) -> Usage:
     def total(name: str) -> int | None:
         values = [getattr(item, name) for item in turns]
@@ -195,7 +206,7 @@ def _sum_turn_usage(turns: list[Usage]) -> Usage:
     amount = None
     currency = None
     if complete_costs and len(currencies) == 1:
-        amount = format(sum((Decimal(str(value)) for value, _currency in costs), Decimal(0)), "f")
+        amount = format(reduce(_add_cost, (Decimal(str(value)) for value, _currency in costs), Decimal(0)), "f")
         currency = next(iter(currencies))
     return Usage(
         total("input"),
@@ -411,7 +422,7 @@ def usage_totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
             currency = cost.get("currency")
             amount = cost.get("amount")
             rendered_amount = str(amount)
-            if len(rendered_amount) > 80 or not _DECIMAL_AMOUNT.fullmatch(rendered_amount):
+            if len(rendered_amount) > _RECEIPT_AMOUNT_LENGTH or not _DECIMAL_AMOUNT.fullmatch(rendered_amount):
                 continue
             try:
                 decimal_amount = Decimal(rendered_amount)
@@ -425,7 +436,7 @@ def usage_totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
             ):
                 cost_reported += 1
                 key = currency.upper()
-                costs[key] = costs.get(key, Decimal(0)) + decimal_amount
+                costs[key] = _add_cost(costs.get(key, Decimal(0)), decimal_amount)
     cost_rows = [
         {"currency": currency, "amount": format(amount, "f")}
         for currency, amount in sorted(costs.items())
