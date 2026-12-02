@@ -20,6 +20,7 @@ from .provider_operations import (
     DispatchIntent, JsonObject, OperationRefusal, cancel_unstarted,
     OperationInputs, current_review_inputs, finish_attempt, reserve_attempt,
 )
+from .review_identity import implementation_identity, valid_command_snapshot
 
 
 @dataclass
@@ -86,6 +87,12 @@ def reserve_review(store: Store, project: Path, task: str, candidate: str, comma
         raise OperationRefusal('operation_review_context_missing')
     if scope.pending is not None:
         raise OperationRefusal('operation_unknown')
+    implementer = implementation_identity(store, task, candidate)
+    if implementer is None or not valid_command_snapshot(command):
+        raise OperationRefusal('operation_review_identity_unverified')
+    if (str(command['provider']).casefold() == str(implementer['provider']).casefold()
+            or set(implementer['alias_digests']).intersection(command['alias_digests'])):
+        raise OperationRefusal('operation_review_not_independent')
     scope.pending = reserve_attempt(store, inputs, claim_id=None, command=command)
     scope.cleanup_confirmed = False
     return scope.pending
