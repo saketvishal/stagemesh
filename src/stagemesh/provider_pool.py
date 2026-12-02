@@ -867,6 +867,9 @@ class FallbackReviewAdapter:
                                          duration_seconds=time.monotonic() - started, usage=take_call_usage())
                     raise
                 reason = _infrastructure_reason(response)
+                if reason is not None:
+                    from .provider_review_operations import finish_review
+                    finish_review(success=False, reason=reason)
                 record_provider_call(self.store, task_id=self.task_id, purpose="review", provider=adapter.name,
                                      candidate_sha=candidate_sha, outcome="failed" if reason else "succeeded", reason=reason,
                                      duration_seconds=time.monotonic() - started, usage=take_call_usage())

@@ -919,6 +919,8 @@ class Reviewer:
                     result=_review_execution_result(result) if result else None,
                 )
 
+        from . import provider_review_operations
+        review_operation_token = provider_review_operations.enter_review(store, project, task_id, candidate_sha, role)
         try:
             produced = store.conn.execute(
                 "SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (task_id, candidate_sha)
@@ -1271,6 +1273,8 @@ class Reviewer:
                         if (role is not None and verdict.kind != VERDICT_REVIEW_INCOMPLETE
                                 and (final_identity is None or not _same_provider(str(final_identity.get("provider", "")), str(final_provider)))):
                             verdict = ReviewVerdict(VERDICT_REVIEW_INCOMPLETE, reason="review_role_identity_unavailable", provider_failure=True)
+                        if verdict.kind == VERDICT_REVIEW_INCOMPLETE:
+                            provider_review_operations.finish_review(success=False, reason=verdict.reason)
                         if not getattr(adapter, "records_provider_calls", False):
                             record_provider_call(
                                 store, task_id=task_id, purpose="review", provider=str(final_provider), candidate_sha=candidate_sha,
@@ -1361,6 +1365,8 @@ class Reviewer:
                         infrastructure_failure = "review_role_identity_unavailable"
                         if review_payload["review_execution_invoked"]:
                             findings.clear()  # an invalid role's answer is infrastructure trouble, not a candidate defect
+            if infrastructure_failure is not None:
+                provider_review_operations.finish_review(success=False, reason=infrastructure_failure)
             if infrastructure_failure is not None and not findings:
                 # Not a code defect: no findings, so no implementation remediation; the task stays in REVIEW.
                 review_payload["review_infrastructure_failure"] = infrastructure_failure
@@ -1387,30 +1393,35 @@ class Reviewer:
                     }
                     for finding in findings
                 ]
-                for finding in findings:
-                    identity = finding.identity or finding_identity(candidate_sha, finding.message)
-                    store.upsert_finding(identity, task_id, candidate_sha, finding.severity, finding.message)
-                failed_id = store.add_evidence(
-                    task_id,
-                    candidate_sha,
-                    EvidenceKind.REVIEW,
-                    EvidenceStatus.FAILED,
-                    {**review_payload, "finding_count": len(findings)},
-                )
-                record_review_findings(
-                    store, task_id, candidate_sha, reviewer_provider,
-                    [(f.identity or finding_identity(candidate_sha, f.message), f.severity, f.message) for f in findings],
-                    contract_hash=str(review_payload.get("contract_hash") or "") or None,
-                    baseline_sha=str(review_payload.get("baseline_sha") or "") or None,
-                    review_evidence_id=failed_id,
-                )
-                finish_running(ExecutionStatus.FAILED, actor=reviewer_provider, result="findings")
+                def publish_findings() -> None:
+                    for finding in findings:
+                        identity = finding.identity or finding_identity(candidate_sha, finding.message)
+                        store.upsert_finding(identity, task_id, candidate_sha, finding.severity, finding.message)
+                    failed_id = store.add_evidence(
+                        task_id,
+                        candidate_sha,
+                        EvidenceKind.REVIEW,
+                        EvidenceStatus.FAILED,
+                        {**review_payload, "finding_count": len(findings)},
+                    )
+                    record_review_findings(
+                        store, task_id, candidate_sha, reviewer_provider,
+                        [(f.identity or finding_identity(candidate_sha, f.message), f.severity, f.message) for f in findings],
+                        contract_hash=str(review_payload.get("contract_hash") or "") or None,
+                        baseline_sha=str(review_payload.get("baseline_sha") or "") or None,
+                        review_evidence_id=failed_id,
+                    )
+                    finish_running(ExecutionStatus.FAILED, actor=reviewer_provider, result="findings")
+                provider_review_operations.finish_review(success=True, publish=publish_findings)
                 return EvidenceStatus.FAILED
-            review_id = store.add_evidence(task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload)
-            _resolve_classified_prose_failures(store, task_id, candidate_sha, review_payload, review_id)
-            finish_running(ExecutionStatus.SUCCEEDED, actor=reviewer_provider)
+            def publish_pass() -> None:
+                review_id = store.add_evidence(task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload)
+                _resolve_classified_prose_failures(store, task_id, candidate_sha, review_payload, review_id)
+                finish_running(ExecutionStatus.SUCCEEDED, actor=reviewer_provider)
+            provider_review_operations.finish_review(success=True, publish=publish_pass)
             return EvidenceStatus.PASSED
         except BaseException as exc:
+            provider_review_operations.finish_review(success=False, reason="review_interrupted")
             if isinstance(exc, OperatorStopRequested) and not exc.cleanup_complete and execution_id is not None:
                 store.retain_execution_for_cleanup(execution_id, str(exc)[:200])
                 if exc.retained_workspace is not None:
@@ -1422,3 +1433,5 @@ class Reviewer:
             finish_running(ExecutionStatus.FAILED, actor=reviewer_provider,
                            result="operator_stop" if isinstance(exc, OperatorStopRequested) else _review_exception_reason(exc))
             raise
+        finally:
+            provider_review_operations.leave_review(review_operation_token)

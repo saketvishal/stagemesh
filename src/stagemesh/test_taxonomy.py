@@ -158,6 +158,7 @@ FILE_TIER_MAP: dict[str, TestTier] = {
     "tests/test_objective_delivery.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_provider_operations.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_provider_operation_dispatch.py": TestTier.NATIVE_PLATFORM,
+    "tests/test_review_operation_dispatch.py": TestTier.NATIVE_PLATFORM,
     "tests/test_objective_runtime_gates.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_accountable_planning_approval.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_browser_evidence.py": TestTier.NATIVE_PLATFORM,

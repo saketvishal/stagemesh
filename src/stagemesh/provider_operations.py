@@ -5,6 +5,7 @@ launch; neither process death nor missing output proves that it is safe to retry
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -330,7 +331,7 @@ def bind_process(store: Store, receipt: DispatchIntent, *, pid: int, process_cre
         _validate_outcome(store, value, intent)
 
 
-def finish_attempt(store: Store, receipt: DispatchIntent, status: ExecutionStatus, *, result: str | None = None, candidate_sha: str | None = None) -> None:
+def finish_attempt(store: Store, receipt: DispatchIntent, status: ExecutionStatus, *, result: str | None = None, candidate_sha: str | None = None, publish: Callable[[], None] | None = None) -> None:
     """Called only after runtime confirms process cleanup; UNKNOWN retains ownership."""
     with store.conn.atomic():
         history = _history(store)
@@ -345,6 +346,7 @@ def finish_attempt(store: Store, receipt: DispatchIntent, status: ExecutionStatu
             raise OperationRefusal('operation_terminal_conflict')
         if execution['status'] != ExecutionStatus.RUNNING:
             raise OperationRefusal('operation_execution_not_running')
+        _publish_outcome(publish, status)
         if status == ExecutionStatus.UNKNOWN:
             if not _text(result) or candidate != execution['candidate_sha']:
                 raise OperationRefusal('operation_unknown_outcome_invalid')
@@ -355,7 +357,14 @@ def finish_attempt(store: Store, receipt: DispatchIntent, status: ExecutionStatu
         _validate_outcome(store, value, intent)
 
 
-def current_implementation_inputs(store: Store, project: object, task: str) -> OperationInputs | None:
+def _publish_outcome(publish: Callable[[], None] | None, status: ExecutionStatus) -> None:
+    if publish is not None:
+        if status == ExecutionStatus.UNKNOWN:
+            raise OperationRefusal('operation_publication_unconfirmed')
+        publish()
+
+
+def _current_delivery_inputs(store: Store, project: object, task: str, role: str) -> OperationInputs | None:
     """Bind an implementation dispatch to current protected authority, not argv."""
     from pathlib import Path
     from .config import load_config
@@ -386,20 +395,21 @@ def current_implementation_inputs(store: Store, project: object, task: str) -> O
         raise OperationRefusal('operation_contract_changed')
     if not config.github.owner or not config.github.repo:
         raise OperationRefusal('operation_repository_missing')
-    plan, challenge, approval = _implementation_planning(store, project, task, str(baseline), str(bound.digest))
+    plan, challenge, approval = _implementation_planning(store, project, task, str(baseline), str(bound.digest),
+        boundary='review_dispatch' if role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'} else 'implementation_dispatch')
     candidate = store.latest_candidate(task)
     result = OperationInputs(task, f'{config.github.owner}/{config.github.repo}'.casefold(), str(baseline), str(bound.digest),
-        None if workload is None else _digest({'task_id': task, **workload}), 'IMPLEMENT',
+        None if workload is None else _digest({'task_id': task, **workload}), role,
         None if candidate is None else str(candidate['sha']), plan, challenge, approval)
     result.validate()
     return result
 
 
-def _implementation_planning(store: Store, project: object, task: str, baseline: str, contract: str) -> tuple[str | None, str | None, str | None]:
+def _implementation_planning(store: Store, project: object, task: str, baseline: str, contract: str, *, boundary: str) -> tuple[str | None, str | None, str | None]:
     from pathlib import Path
     from .config import load_config
     from .spec_planning import (
-        BOUNDARY_IMPLEMENTATION, check_accountable_approval, evaluate_planning_gate,
+        check_accountable_approval, evaluate_planning_gate,
         freeze_planning_spec, freeze_planning_challenge, load_planning_artifacts, load_planning_challenge,
     )
     if not isinstance(project, Path):
@@ -412,7 +422,7 @@ def _implementation_planning(store: Store, project: object, task: str, baseline:
                                  require_challenge=config.require_plan_challenge, challenge_payload=challenge)
     if not gate.allowed:
         raise OperationRefusal('operation_planning_not_approved')
-    accountable = check_accountable_approval(store, project, task, BOUNDARY_IMPLEMENTATION,
+    accountable = check_accountable_approval(store, project, task, boundary,
                                              contract_hash=contract, baseline_sha=baseline, record_refusal=False)
     if accountable is not None and not accountable.allowed:
         raise OperationRefusal('operation_approval_not_current')
@@ -619,3 +629,16 @@ def may_terminalize_execution(store: Store, execution_id: str, receipt_digest: s
     if intent['digest'] != receipt_digest:
         raise OperationRefusal('operation_intent_mismatch')
     return not any(r['event'] == 'terminal' and r['intent_digest'] == receipt_digest for r in history)
+
+
+def current_implementation_inputs(store: Store, project: object, task: str) -> OperationInputs | None:
+    return _current_delivery_inputs(store, project, task, 'IMPLEMENT')
+
+
+def current_review_inputs(store: Store, project: object, task: str, candidate: str, role: str) -> OperationInputs | None:
+    if role not in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
+        raise OperationRefusal('operation_role_invalid')
+    inputs = _current_delivery_inputs(store, project, task, role)
+    if inputs is not None and inputs.candidate_sha != candidate:
+        raise OperationRefusal('operation_candidate_changed')
+    return inputs

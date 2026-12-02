@@ -934,7 +934,12 @@ class RuntimeCommandAdapter:
         task_id: str | None = None,
     ) -> str:
         from .workload_preflight import require_frozen_workload_selection
+        from . import provider_operations, provider_review_operations
 
+        try:
+            store, task_id = provider_review_operations.review_context(store, Path(project), task_id, candidate_sha)
+        except provider_operations.OperationRefusal as exc:
+            return _review_infrastructure_failure(exc.code)
         refused = _authorization_refusal(self, project, "review")
         if refused:
             return _review_infrastructure_failure("provider_not_authorized", refused)
@@ -948,6 +953,7 @@ class RuntimeCommandAdapter:
         review_path = Path(temp_dir) / "candidate"
         provider_prompt_file: Path | None = None
         cleanup_confirmed = True  # no provider owns the checkout until Popen succeeds
+        operation = None
         try:
             setup_error = _prepare_review_checkout(Path(project), review_path, candidate_sha)
             if setup_error:
@@ -1110,6 +1116,11 @@ class RuntimeCommandAdapter:
             if store is not None and task_id is not None:
                 require_frozen_workload_selection(project, store, task_id)
                 _record_capability_attachments(store, task_id, self.name, "REVIEW", capability_audit)
+            if store is not None and task_id is not None:
+                try:
+                    operation = provider_review_operations.reserve_review(store, Path(project), task_id, candidate_sha, command_identity)
+                except provider_operations.OperationRefusal as exc:
+                    return _review_infrastructure_failure(exc.code)
             cleanup_confirmed = False  # an interrupted Popen attempt may already have created a child
             try:
                 proc, temporary_settings = _launch_provider_process(
@@ -1127,11 +1138,17 @@ class RuntimeCommandAdapter:
                 )
             except ProviderValidationError:
                 cleanup_confirmed = True
+                provider_review_operations.cancel_review_start(AGY_SETTINGS_UNAVAILABLE)
                 return _review_infrastructure_failure(AGY_SETTINGS_UNAVAILABLE)
             except FileNotFoundError:
                 cleanup_confirmed = True  # construction failed without returning a child
+                provider_review_operations.cancel_review_start("provider_unavailable")
                 return _review_infrastructure_failure("provider_unavailable")
             try:
+                if operation is not None and store is not None:
+                    identity = popen_identity(proc)
+                    provider_operations.bind_process(store, operation, pid=identity.pid,
+                        process_create_time=identity.create_time, boot_id=identity.boot_id, executable=identity.executable)
                 if store is not None and task_id is not None:
                     _record_capability_activations(
                         store, task_id, self.name, "REVIEW", capability_audit
@@ -1143,6 +1160,7 @@ class RuntimeCommandAdapter:
             finally:
                 _remove_temporary_provider_settings(temporary_settings)
             cleanup_confirmed = True
+            provider_review_operations.note_review_cleanup()
             note_call_usage(extract_usage(stdout, stderr))  # the caller records the call (it owns the store and the purpose)
             if timed_out:
                 return _review_infrastructure_failure(PROVIDER_TIMEOUT)
@@ -1242,6 +1260,9 @@ class RuntimeCommandAdapter:
                 return response
             return _review_provider_response(stdout)
         except BaseException as exc:
+            if isinstance(exc, OperatorStopRequested) and exc.cleanup_complete:
+                provider_review_operations.note_review_cleanup()
+            provider_review_operations.finish_review(success=False, reason="review_interrupted")
             if not cleanup_confirmed:
                 if isinstance(exc, OperatorStopRequested) and exc.cleanup_complete:
                     cleanup_confirmed = True
