@@ -138,6 +138,86 @@ def test_cut_after_intent_before_launch_keeps_unknown_ownership(tmp_path, monkey
         rig.store.close()
 
 
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_cut_after_real_provider_exit_keeps_unresolved_ownership_on_reopen(tmp_path, monkeypatch, exit_code):
+    from contextlib import closing
+
+    from stagemesh.autonomy.decisions import Action
+    from stagemesh.autonomy.supervisor import Supervisor
+    from stagemesh.coordinator import Coordinator
+    from stagemesh.persistence import Store
+    from stagemesh.workspaces import task_workspace
+
+    rig = Rig(tmp_path, {"first": "ok", "replacement": "ok"})
+    script = tmp_path / "provider.py"
+    script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.stdin.read()\n"
+        "with Path('docs/a.md').open('a', encoding='utf-8') as file:\n"
+        "    file.write('provider ran\\n')\n"
+        "print('provider output')\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    bind_inputs(monkeypatch, rig)
+    launch = providers._launch_provider_process
+    communicate = providers.communicate_bounded
+    children = []
+
+    def capture_launch(*args, **kwargs):
+        proc, settings = launch(*args, **kwargs)
+        children.append(proc)
+        return proc, settings
+
+    def cut_after_exit(proc, *args, **kwargs):
+        stdout, _stderr, timed_out = communicate(proc, *args, **kwargs)
+        assert not timed_out and stdout.strip() == "provider output"
+        assert proc.poll() == exit_code
+        raise KeyboardInterrupt("cut after provider exit")
+
+    monkeypatch.setattr(providers, "_launch_provider_process", capture_launch)
+    database = rig.store.db_path
+    try:
+        with closing(rig.store), monkeypatch.context() as interrupted:
+            interrupted.setattr(providers, "communicate_bounded", cut_after_exit)
+            with pytest.raises(KeyboardInterrupt, match="cut after provider exit"):
+                rig.tick(2)
+        with closing(Store(database)) as reopened:
+            history = [json.loads(row["payload"]) for row in reopened.task_audit_events(provider_operations.EVENT, TASK)]
+            intent, process = history
+            assert [intent["event"], process["event"]] == ["intent", "process"]
+            assert len(children) == 1 and process["pid"] == children[0].pid
+            assert process["intent_digest"] == intent["digest"]
+            execution_id, claim_id = intent["execution_id"], intent["claim_id"]
+            assert provider_operations.recovery_problem(reopened, execution_id=execution_id) == "operation_unknown"
+
+            with reopened.conn:
+                reopened.conn.execute("UPDATE claims SET lease_expires_at=0 WHERE id=?", (claim_id,))
+            supervisor = Supervisor(reopened, rig.project, integration_ref="integration")
+            decision = supervisor.recover_execution(TASK, execution_id, age_seconds=100000)
+            assert decision.action == Action.HOLD_FAIL_CLOSED
+            assert decision.detail["reason"] == "operation_unknown"
+            assert not reopened.recover_stale_execution_claim(execution_id, "DEAD_PROCESS_IDENTITY")
+            assert not reopened.mark_orphan_running_execution_failed(execution_id, "DEAD_PROCESS_IDENTITY")
+            assert reopened.acquire_claim(TASK, "replacement-worker") is None
+            restarted = Coordinator(reopened, rig.project, executor=rig.coordinator.executor)
+            restarted.tick()
+
+            (owned,) = tuple(reopened.running_executions())
+            assert owned["id"] == execution_id and owned["claim_id"] == claim_id
+            assert reopened.conn.execute("SELECT active FROM claims WHERE id=?", (claim_id,)).fetchone()[0] == 1
+            assert [json.loads(row["payload"]) for row in reopened.task_audit_events(provider_operations.EVENT, TASK)] == history
+            assert len(children) == 1
+            assert reopened.latest_candidate(TASK) is None
+            assert (task_workspace(rig.project, TASK) / "docs/a.md").read_text(encoding="utf-8") == "a\nprovider ran\n"
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
 @pytest.mark.parametrize('runtime', [False, True])
 @pytest.mark.parametrize('disguised', [False, True])
 def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monkeypatch, runtime, disguised):
