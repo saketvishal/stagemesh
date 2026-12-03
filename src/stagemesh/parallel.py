@@ -9,10 +9,12 @@ their claims and discards uncommitted partial edits, so a restart resumes from c
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -335,6 +337,14 @@ def _kill_pid(pid: int, expected: ProcessIdentity) -> bool:
         time.sleep(0.05)
 
 
+@dataclass
+class _ProviderWait:
+    deadline: float
+    stage: str
+    began_at: float
+    receipt_id: str | None = None
+
+
 class ParallelRunner:
     def __init__(
         self,
@@ -354,6 +364,7 @@ class ParallelRunner:
         sweep_worktrees: bool = True,
         clock: Callable[[], float] = time.time,
         provider_waiter: Callable[[float], bool] | None = None,
+        provider_wait_clock: Callable[[], float] = time.monotonic,
     ):
         if concurrency < 1:
             raise ValueError("concurrency must be at least 1")
@@ -372,7 +383,8 @@ class ParallelRunner:
         self.wait_for_providers = wait_for_providers
         self.sweep_worktrees = sweep_worktrees
         self.clock = clock
-        self._provider_waits: dict[str, float] = {}
+        self._provider_waits: dict[str, _ProviderWait] = {}
+        self._provider_wait_clock = provider_wait_clock
         self._exhaustion_said: set[str] = set()
         self.stop = threading.Event()
         self.provider_waiter = provider_waiter or self.stop.wait
@@ -589,7 +601,7 @@ class ParallelRunner:
             running = [task_id for task_id, thread in self._threads.items() if thread.is_alive()]
             if not running:
                 if self._provider_waits:
-                    deadline = min(self._provider_waits.values())
+                    deadline = min(wait.deadline for wait in self._provider_waits.values())
                     self._refresh_control_state()
                     if self.stop.is_set() or self._admission_paused.is_set() or self._admission_stopped.is_set():
                         continue
@@ -620,7 +632,7 @@ class ParallelRunner:
     def _resume_provider_waits(self, attempted: set[str]) -> None:
         with self._lock:
             waits = list(self._provider_waits.items())
-        for task_id, deadline in waits:
+        for task_id, wait in waits:
             thread = self._threads.get(task_id)
             if thread is not None and thread.is_alive():
                 continue
@@ -629,17 +641,30 @@ class ParallelRunner:
                 with self._lock:
                     self._provider_waits.pop(task_id, None)
                 continue
-            if self.clock() < deadline:
+            if self.clock() < wait.deadline:
                 continue
             with self._lock:
                 self._provider_waits.pop(task_id, None)
             attempted.discard(task_id)
+            self._record_provider_wait_finished(task_id, wait)
             self.note(task_id, "provider_retry_ready")
             self._say(task_id, "provider cooldown ended; resuming automatic selection")
         with self._lock:
             self.summary.control["waiting_for_providers"] = [
-                {"task_id": task_id, "retry_at": deadline} for task_id, deadline in self._provider_waits.items()
+                {"task_id": task_id, "retry_at": wait.deadline} for task_id, wait in self._provider_waits.items()
             ]
+
+    def _record_provider_wait_finished(self, task_id: str, wait: _ProviderWait) -> None:
+        elapsed = self._provider_wait_clock() - wait.began_at
+        if wait.receipt_id is None or not math.isfinite(elapsed) or elapsed < 0:
+            return
+        try:
+            record_audit(self.store, "queue.provider_wait_finished", {
+                "task_id": task_id, "stage": wait.stage, "wait_event_id": wait.receipt_id, "duration_seconds": elapsed,
+            })
+        except (sqlite3.Error, ValueError, OSError):
+            # A lost measurement must not alter the retry decision.
+            return
 
     def _select_batch(self, summary: ParallelSummary, free: int, running: list[str], attempted: set[str]) -> list[str]:
         from .selection_scope import ScopeError, refresh
@@ -852,9 +877,12 @@ class ParallelRunner:
                     implementer = str(candidate["produced_by"]) if candidate is not None else None
                     deadline = pool.next_retry_at(store, stage, task_id, implementer)
                     if deadline is not None:
+                        wait = _ProviderWait(deadline, stage, self._provider_wait_clock())
                         with self._lock:
-                            self._provider_waits[task_id] = deadline
-                        record_audit(store, "queue.provider_wait", {"task_id": task_id, "stage": stage, "retry_at": deadline})
+                            self._provider_waits[task_id] = wait
+                        wait.receipt_id = record_audit(store, "queue.provider_wait", {
+                            "task_id": task_id, "stage": stage, "retry_at": deadline,
+                        })
                         self.note(task_id, "waiting_for_provider", retry_at=deadline)
                         self._say(task_id, "waiting for temporary provider capacity; automatic recovery is scheduled")
             if summary.stop_reason == "DONE":

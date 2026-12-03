@@ -857,7 +857,230 @@ def _recorded_retry_requests(store: Store, task_id: str, since: float, until: fl
     return _retry_groups(requests)
 
 
+def _review_pair_totals(passed: int, findings: int) -> dict[str, Any]:
+    return {
+        "completed_pair_count": passed + findings,
+        "passed_pair_count": passed,
+        "findings_pair_count": findings,
+        "window_basis": "first_complete_pair_recorded_at",
+        "scope": "first_recorded_normal_adverse_pair_per_task_candidate_baseline_contract_and_policy",
+    }
+
+
+def _review_pair_scope(
+    store: Store, task_id: str, candidate: object, payload: dict[str, Any],
+) -> tuple[str, str, str, str] | None:
+    from .contracts import ContractError, bound_contract_from_record
+    from .review import independent_review_verified
+
+    if (
+        not independent_review_verified(payload) or payload.get("review_infrastructure_failure")
+        or payload.get("role_evidence_errors") or candidate != payload.get("candidate_sha")
+    ):
+        return None
+    baseline, contract, policy = (payload.get(key) for key in ("baseline_sha", "contract_hash", "adverse_policy_digest"))
+    commit_pattern = r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
+    if not all(isinstance(value, str) and re.fullmatch(commit_pattern, value) for value in (candidate, baseline)):
+        return None
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (contract, policy)):
+        return None
+    record = store.contract_binding(task_id, candidate)
+    if record is None:
+        return None
+    try:
+        binding = bound_contract_from_record(dict(record)).evidence_payload()
+    except (ContractError, TypeError, ValueError):
+        return None
+    if any(payload.get(key) != value for key, value in binding.items()):
+        return None
+    return candidate, baseline, contract, policy
+
+
+def _recorded_role_matches(
+    store: Store, task_id: str, scope: tuple[str, str, str, str], role: str, item: object, expected_status: str,
+) -> bool:
+    if not isinstance(item, dict) or item.get("role") != role or item.get("executed") is not True:
+        return False
+    candidate, _baseline, contract, policy = scope
+    if (item.get("candidate_sha"), item.get("contract_hash"), item.get("policy_digest")) != (candidate, contract, policy):
+        return False
+    digest, aliases, execution_id = (item.get(key) for key in ("command_digest", "alias_digests", "execution_id"))
+    if (
+        not isinstance(digest, str) or item.get("command") != f"sha256:{digest}"
+        or not isinstance(aliases, list) or digest not in aliases
+        or not all(isinstance(alias, str) and re.fullmatch(r"[0-9a-f]{64}", alias) for alias in aliases)
+        or not isinstance(execution_id, str) or not execution_id
+    ):
+        return False
+    row = store.conn.execute(
+        "SELECT task_id,candidate_sha,kind,status,actor,result FROM executions WHERE id=?", (execution_id,),
+    ).fetchone()
+    return bool(
+        row is not None and
+        (row["task_id"], row["candidate_sha"], row["kind"], row["status"], row["actor"]) ==
+        (task_id, candidate, "REVIEW", expected_status, item.get("provider")) and
+        (expected_status != "FAILED" or row["result"] == "findings")
+    )
+
+
+def _recorded_adverse_completion(
+    payload: dict[str, Any], adverse: dict[str, Any], normal: dict[str, Any], outcome: str,
+) -> bool:
+    from .review import LEGACY_FAIL, VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, _complete_findings, _same_provider
+
+    verdict = adverse.get("verdict")
+    if adverse.get("provider") != payload.get("review_provider") or verdict != payload.get("review_verdict"):
+        return False
+    if verdict == VERDICT_PASS:
+        if outcome != "PASSED" or adverse.get("findings") != []:
+            return False
+    elif verdict not in (VERDICT_FAIL_WITH_FINDINGS, LEGACY_FAIL) or not _complete_findings(adverse.get("findings")):
+        return False
+    return (
+        not _same_provider(adverse["provider"], normal["provider"])
+        and adverse["execution_id"] != normal["execution_id"]
+        and not set(adverse["alias_digests"]).intersection(normal["alias_digests"])
+    )
+
+
+def _recorded_review_implementation(
+    store: Store, task_id: str, candidate: str, implementation: tuple[Any, ...],
+    normal: dict[str, Any], adverse: dict[str, Any],
+) -> bool:
+    from .review_identity import implementation_identity
+
+    actor, command, execution_id, origin = implementation
+    identity = implementation_identity(store, task_id, candidate)
+    return bool(
+        identity is not None and actor == identity["provider"] and command == f"sha256:{identity['command_digest']}"
+        and {"execution_id": execution_id, "candidate_sha": origin} in identity["origins"]
+        and set(identity["alias_digests"]).isdisjoint(set(normal["alias_digests"]).union(adverse["alias_digests"]))
+    )
+
+
+def _recorded_review_pairs(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
+    from .exact_delivery import _unique_object
+    from .review import ROLE_ADVERSE, ROLE_NORMAL, VERDICT_PASS
+
+    normal_records = {}
+    completed = {}
+    observed_completions = set()
+    rows = store.conn.execute(
+        "SELECT candidate_sha,status,payload,created_at FROM evidence "
+        "WHERE task_id=? AND kind='REVIEW' AND status IN ('PASSED','FAILED') ORDER BY rowid", (task_id,),
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"], object_pairs_hook=_unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        scope = _review_pair_scope(store, task_id, row["candidate_sha"], payload)
+        roles = payload.get("review_roles")
+        if scope is None or scope in completed or not isinstance(roles, dict):
+            continue
+        role = payload.get("review_role")
+        implementation = (payload.get("implementer_provider"), payload.get("implementer_command"),
+                          payload.get("implementer_execution_id"), payload.get("implementer_origin_candidate"))
+        if role == ROLE_NORMAL and set(roles) == {ROLE_NORMAL} and row["status"] == "PASSED":
+            normal = roles[ROLE_NORMAL]
+            if (_recorded_role_matches(store, task_id, scope, ROLE_NORMAL, normal, "SUCCEEDED")
+                and normal["provider"] == payload.get("review_provider") and normal.get("verdict") == VERDICT_PASS
+                and payload.get("review_verdict") == VERDICT_PASS and normal.get("findings") == []
+                and normal["execution_id"] not in observed_completions):
+                normal_records.setdefault(normal["execution_id"], (scope, normal, implementation))
+        elif role == ROLE_ADVERSE and set(roles) == {ROLE_NORMAL, ROLE_ADVERSE}:
+            normal, adverse = roles[ROLE_NORMAL], roles[ROLE_ADVERSE]
+            proof_id = normal.get("execution_id") if isinstance(normal, dict) else None
+            expected_execution = "SUCCEEDED" if row["status"] == "PASSED" else "FAILED"
+            if (isinstance(proof_id, str) and normal_records.get(proof_id) == (scope, normal, implementation)
+                and _recorded_role_matches(store, task_id, scope, ROLE_ADVERSE, adverse, expected_execution)
+                and _recorded_adverse_completion(payload, adverse, normal, row["status"])
+                and _recorded_review_implementation(store, task_id, scope[0], implementation, normal, adverse)):
+                completion = adverse["execution_id"]
+                if completion in observed_completions or completion in normal_records:
+                    continue
+                observed_completions.add(completion)
+                timestamp = _finite_timestamp(row["created_at"])
+                if timestamp is not None:
+                    completed[scope] = (timestamp, row["status"])
+    outcomes = [outcome for at, outcome in completed.values() if since <= at and (until is None or at <= until)]
+    return _review_pair_totals(outcomes.count("PASSED"), outcomes.count("FAILED"))
+
+
+def _wait_receipt_duration(
+    start: sqlite3.Row, stage: str, finishes: list[tuple[sqlite3.Row, dict[str, Any]]], until: float | None,
+) -> float | None:
+    if len(finishes) != 1:
+        return None
+    end, payload = finishes[0]
+    ended_at = _finite_timestamp(end["created_at"])
+    if (
+        payload.get("stage") != stage or end["rowid"] <= start["rowid"] or ended_at is None
+        or ended_at < start["created_at"] or (until is not None and ended_at > until)
+    ):
+        return None
+    return _valid_duration(payload.get("duration_seconds"))
+
+
+def _task_provider_waits(store: Store, task_id: str, since: float, until: float | None) -> list[tuple[str, float | None]]:
+    from .exact_delivery import _unique_object
+
+    starts = []
+    finishes: dict[str, list[tuple[sqlite3.Row, dict[str, Any]]]] = {}
+    rows = store.conn.execute(
+        "SELECT rowid,id,event_type,payload,created_at FROM audit_events "
+        "WHERE event_type IN ('queue.provider_wait','queue.provider_wait_finished') "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=?",
+        (task_id,),
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"], object_pairs_hook=_unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or payload.get("task_id") != task_id:
+            continue
+        if row["event_type"] == "queue.provider_wait":
+            start = _finite_timestamp(row["created_at"])
+            if (payload.get("stage") in ("IMPLEMENT", "REVIEW") and start is not None
+                and _finite_timestamp(payload.get("retry_at")) is not None
+                and since <= start and (until is None or start <= until)):
+                starts.append((row, payload["stage"]))
+        elif isinstance(wait_id := payload.get("wait_event_id"), str):
+            finishes.setdefault(wait_id, []).append((row, payload))
+    return [(stage, _wait_receipt_duration(row, stage, finishes.get(row["id"], []), until)) for row, stage in starts]
+
+
+def _provider_wait_summary(durations: list[float | None]) -> dict[str, Any]:
+    return {
+        **invocation_elapsed([{"duration_seconds": duration} for duration in durations]),
+        "selected_count": len(durations),
+        "source": "recorded_monotonic_provider_wait",
+        "window_basis": "provider_wait_started_at",
+        "note": "Measured waits end when the same queue process returns the task to retry selection. "
+                "Waits can overlap. Unpaired or unusable receipts have unknown duration.",
+    }
+
+
+def _provider_wait_elapsed(measured: list[tuple[str, float | None]]) -> dict[str, Any]:
+    return {
+        **_provider_wait_summary([duration for _, duration in measured]),
+        "by_stage": [
+            {"stage": stage, **_provider_wait_summary([duration for kind, duration in measured if kind == stage])}
+            for stage in sorted({kind for kind, _ in measured})
+        ],
+    }
+
+
 def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float | None = None) -> dict[str, Any]:
+    return _task_efficiency(store, task_id, since, until, _task_provider_waits(store, task_id, since, until))
+
+
+def _task_efficiency(
+    store: Store, task_id: str, since: float, until: float | None, wait_samples: list[tuple[str, float | None]],
+) -> dict[str, Any]:
     calls = provider_calls(store, task_id, since, until)
     by_purpose: dict[str, int] = {}
     for call in calls:
@@ -899,6 +1122,8 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
         "usage_by_model": _grouped_usage(calls, "model", "model"),
         "usage_by_provider_model_role": _provider_model_role_usage(calls),
         "recorded_retry_requests": _recorded_retry_requests(store, task_id, since, until),
+        "recorded_review_pairs": _recorded_review_pairs(store, task_id, since, until),
+        "provider_wait_elapsed": _provider_wait_elapsed(wait_samples),
         "usage_by_outcome": _grouped_usage(calls, "outcome", "outcome"),
         "invocation_elapsed": invocation_elapsed(calls),
         "equivalent_failure_retries": sum(count - 1 for count in failures.values() if count > 1),
@@ -1235,10 +1460,12 @@ def efficiency_report(
     epoch = _source_read_epoch(store) if allocate_subscriptions and task_ids is None and not store.conn.in_transaction else None
     ids = list(dict.fromkeys(task_ids)) if task_ids is not None else [str(r["id"]) for r in store.tasks()]
     authority = _allocation_authority_epoch(store, ids) if epoch is not None else None
-    all_tasks = [task_efficiency(store, task_id, since, until) for task_id in ids]
+    wait_samples = {task: _task_provider_waits(store, task, since, until) for task in ids}
+    all_tasks = [_task_efficiency(store, task, since, until, wait_samples[task]) for task in ids]
     tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"]
              or t["current_merge_verification"]["observation_count"] or t["execution_elapsed"]["selected_count"]
-             or t["execution_elapsed"]["unassignable_start_count"] or t["recorded_retry_requests"]["request_count"]]
+             or t["execution_elapsed"]["unassignable_start_count"] or t["recorded_retry_requests"]["request_count"]
+             or t["recorded_review_pairs"]["completed_pair_count"] or t["provider_wait_elapsed"]["selected_count"]]
     elapsed = execution_elapsed(store, ids, since, until)
     delivery = [task["current_merge_verification"] for task in all_tasks]
     verified = [item for item in delivery if item["state"] == "CURRENTLY_VERIFIED_MERGED"]
@@ -1303,6 +1530,11 @@ def efficiency_report(
                 (row["kind"], row["state"], row["request_count"], row["execution_bound_count"])
                 for task in all_tasks for row in task["recorded_retry_requests"]["groups"]
             ]),
+            "recorded_review_pairs": _review_pair_totals(
+                sum(t["recorded_review_pairs"]["passed_pair_count"] for t in all_tasks),
+                sum(t["recorded_review_pairs"]["findings_pair_count"] for t in all_tasks),
+            ),
+            "provider_wait_elapsed": _provider_wait_elapsed([sample for samples in wait_samples.values() for sample in samples]),
             "stage_transitions": sum(t["stage_transitions"] for t in tasks),
             "checks_executed": sum(t["checks_executed"] for t in tasks),
             "checks_reused": sum(t["checks_reused"] for t in tasks),
@@ -1356,31 +1588,26 @@ def _format_execution_elapsed(elapsed: dict[str, Any]) -> list[str]:
     return lines
 
 
-def format_efficiency(report: dict[str, Any]) -> list[str]:
+def _format_efficiency_evidence(report: dict[str, Any]) -> list[str]:
     totals = report["totals"]
-    usage = totals["usage"]
-    validation_time = "unknown" if totals["validation_seconds"] is None else f"{totals['validation_seconds']:.1f}s (observed sum)"
-    lines = [
-        f"provider attempts: {totals['provider_attempts']} (repeated equivalent failure receipts: {totals['equivalent_failure_retries']})",
-        PURPOSE_NOTE,
-        f"checks executed: {totals['checks_executed']}, reused: {totals['checks_reused']}; validation time {validation_time}; stage transitions: {totals['stage_transitions']}",
-        "usage (provider-reported): "
-        + (f"input {usage['input']}, output {usage['output']}, cached input {usage['cached_input']}" if usage["calls_reporting"] else "unknown")
-        + f"; {usage['calls_reporting']} call(s) reported, {usage['calls_unknown']} unknown",
-        "requests (provider-reported): "
-        + (str(usage["requests"]) if usage["request_calls_reporting"] else "unknown")
-        + f"; {usage['request_calls_reporting']} call(s) reported, {usage['request_calls_unknown']} unknown",
-        "cost (provider-reported): "
-        + (", ".join(f"{item['amount']} {item['currency']}" for item in usage["costs"]) if usage["costs"] else "unknown")
-        + f"; {usage['cost_calls_reporting']} call(s) reported, {usage['cost_calls_unknown']} unknown"
-        + ("; mixed currencies not summed" if len(usage["costs"]) > 1 else ""),
-    ]
+    lines = []
     retry = totals.get("recorded_retry_requests")
     if retry is not None and retry["request_count"]:
         lines.append(
             f"{retry['request_count']} recorded retry request(s), {retry['execution_bound_count']} linked to an execution. "
             "States are current for requests recorded in the selected window. Provider launches and costs are unavailable from this ledger."
         )
+    pairs = totals.get("recorded_review_pairs")
+    if pairs is not None and pairs["completed_pair_count"]:
+        lines.append(
+            f"{pairs['completed_pair_count']} recorded complete review pair(s), "
+            f"{pairs['passed_pair_count']} passed and {pairs['findings_pair_count']} with blocking findings. "
+            "The window uses the first complete normal and adverse pair for each pinned scope."
+        )
+    wait = totals.get("provider_wait_elapsed")
+    if wait is not None and wait["selected_count"]:
+        lines.append(_format_elapsed(wait, "observed provider retry wait")
+                     + ". Time until the same queue process returned the task to retry selection. Waits can overlap.")
     if "current_merge_verification" in report:
         delivery = report["current_merge_verification"]
         lines.append(f"CURRENTLY_VERIFIED_MERGED: {delivery['verified_task_count']} of {delivery['selected_task_count']} selected task(s), "
@@ -1401,6 +1628,29 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
                 f"  {entry['provider']} [{entry['period_start']}, {entry['period_end']}): "
                 f"{entry['amount_numerator']} {entry['currency']} / {entry['verified_task_divisor']} verified task(s)"
             )
+    return lines
+
+
+def format_efficiency(report: dict[str, Any]) -> list[str]:
+    totals = report["totals"]
+    usage = totals["usage"]
+    validation_time = "unknown" if totals["validation_seconds"] is None else f"{totals['validation_seconds']:.1f}s (observed sum)"
+    lines = [
+        f"provider attempts: {totals['provider_attempts']} (repeated equivalent failure receipts: {totals['equivalent_failure_retries']})",
+        PURPOSE_NOTE,
+        f"checks executed: {totals['checks_executed']}, reused: {totals['checks_reused']}; validation time {validation_time}; stage transitions: {totals['stage_transitions']}",
+        "usage (provider-reported): "
+        + (f"input {usage['input']}, output {usage['output']}, cached input {usage['cached_input']}" if usage["calls_reporting"] else "unknown")
+        + f"; {usage['calls_reporting']} call(s) reported, {usage['calls_unknown']} unknown",
+        "requests (provider-reported): "
+        + (str(usage["requests"]) if usage["request_calls_reporting"] else "unknown")
+        + f"; {usage['request_calls_reporting']} call(s) reported, {usage['request_calls_unknown']} unknown",
+        "cost (provider-reported): "
+        + (", ".join(f"{item['amount']} {item['currency']}" for item in usage["costs"]) if usage["costs"] else "unknown")
+        + f"; {usage['cost_calls_reporting']} call(s) reported, {usage['cost_calls_unknown']} unknown"
+        + ("; mixed currencies not summed" if len(usage["costs"]) > 1 else ""),
+    ]
+    lines.extend(_format_efficiency_evidence(report))
     for grouping, label in (("by_provider", "provider"), ("by_role", "role"), ("by_model", "model"), ("by_outcome", "outcome")):
         for group in report.get(grouping, []):
             if "invocation_elapsed" in group:
