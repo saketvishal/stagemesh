@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import urllib.error
 from pathlib import Path
 
+import pytest
+
+from scripts import project_local_acceptance
 from scripts.live_acceptance import live_acceptance_checks, provider_execution_status
 from stagemesh.ci import default_gate_commands
 from stagemesh.domain import ExecutionKind, ExecutionStatus
-from stagemesh.e2e_acceptance import end_to_end_acceptance
+from stagemesh.e2e_acceptance import END_TO_END_REQUIREMENTS, end_to_end_acceptance
+from stagemesh.final_report import candidate_sha, render_final_report
 from stagemesh.persistence import Store
 from stagemesh.qualification import qualification_commands
 
@@ -112,3 +117,60 @@ def test_end_to_end_proof_requires_a_current_clean_executable_receipt() -> None:
     assert end_to_end_acceptance({**receipt, "status": "FAIL"}, "abc1234")["status"] == "INCOMPLETE"
     no_evidence = {**receipt, "steps": [{**steps[0], "evidence": ""}, *steps[1:]]}
     assert end_to_end_acceptance(no_evidence, "abc1234")["status"] == "INCOMPLETE"
+
+
+def test_project_local_workflow_qualification_rejects_commented_regression(tmp_path: Path, monkeypatch) -> None:
+    workflow_dir = tmp_path / ".github" / "workflows"
+    workflow_dir.mkdir(parents=True)
+    source_dir = project_local_acceptance.ROOT / ".github" / "workflows"
+    for name in ("autonomy.yml", "ci.yml"):
+        (workflow_dir / name).write_text((source_dir / name).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(project_local_acceptance, "ROOT", tmp_path)
+    project_local_acceptance.assert_project_local_workflows()
+
+    ci = workflow_dir / "ci.yml"
+    command = ".stagemesh/tooling/venv/bin/python scripts/run_regression.py"
+    ci.write_text(ci.read_text(encoding="utf-8").replace(command, f"# {command}"), encoding="utf-8")
+    with pytest.raises(AssertionError, match="Linux CI must run regression"):
+        project_local_acceptance.assert_project_local_workflows()
+
+
+def test_final_report_uses_the_current_canonical_journey_receipt(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    commit = [
+        "git", "-c", "user.name=Qualification Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "--no-gpg-sign", "-qm",
+    ]
+    subprocess.run([*commit, "previous candidate"], cwd=tmp_path, check=True)
+    previous = candidate_sha(tmp_path)
+    subprocess.run([*commit, "current candidate"], cwd=tmp_path, check=True)
+    current = candidate_sha(tmp_path)
+    receipt_path = tmp_path / ".stagemesh" / "reports" / "qualification" / "development-journey.json"
+    receipt_path.parent.mkdir(parents=True)
+    projection = tmp_path / ".stagemesh" / "end-to-end-acceptance.json"
+    projection.write_text(json.dumps({"status": "COMPLETE", "proven": 18, "total": 18}), encoding="utf-8")
+    incomplete = "end-to-end acceptance status: INCOMPLETE (0/18 steps proven)"
+    assert incomplete in render_final_report(tmp_path)
+
+    receipt = {
+        "schema_version": 1,
+        "candidate_sha": current,
+        "source_dirty": False,
+        "status": "PASS",
+        "steps": [
+            {"step": row.step, "status": "PASS", "evidence": row.requirement}
+            for row in END_TO_END_REQUIREMENTS
+        ],
+    }
+    for invalid in (
+        {**receipt, "candidate_sha": previous},
+        {**receipt, "source_dirty": True},
+        {**receipt, "status": "FAIL"},
+        {"status": "PASS"},
+    ):
+        receipt_path.write_text(json.dumps(invalid), encoding="utf-8")
+        assert incomplete in render_final_report(tmp_path)
+
+    projection.unlink()
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert "end-to-end acceptance status: COMPLETE (18/18 steps proven)" in render_final_report(tmp_path)
