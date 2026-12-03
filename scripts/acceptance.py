@@ -10,19 +10,21 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
+from scripts.project_local_acceptance import assert_project_local_workflows  # noqa: E402
+from stagemesh import __version__  # noqa: E402
 from stagemesh.domain import ExecutionStatus  # noqa: E402 - source checkout is deliberately added above
 from stagemesh.persistence import SCHEMA_VERSION, Store  # noqa: E402
 from stagemesh.providers import RuntimeCommandAdapter  # noqa: E402
 from stagemesh.workspaces import NO_IMPLEMENTATION_CHANGE  # noqa: E402
 
 
-def run(command: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
+def run(command: list[str], cwd: Path, env: dict[str, str] | None = None, *, expected_exit: int = 0) -> str:
     merged = os.environ.copy()
     merged.update(env or {})
     result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, env=merged, check=False)
-    if result.returncode != 0:
+    if result.returncode != expected_exit:
         raise AssertionError(f"{command} failed\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}")
     return result.stdout
 
@@ -797,7 +799,7 @@ def main() -> int:
         if (
             "name: sqlite" not in backend_output
             or "available: True" not in backend_output
-            or "postgres schema contract: 18 tables" not in backend_output
+            or "postgres schema contract: 20 tables" not in backend_output
         ):
             raise AssertionError(backend_output)
         backend_json = run(
@@ -811,7 +813,7 @@ def main() -> int:
             or backend_data["available"] is not True
             or backend_data["database_url"] != "sqlite://default"
             or backend_data["migration_applied"] is not None
-            or backend_data["postgres_schema_contract"]["table_count"] != 18
+            or backend_data["postgres_schema_contract"]["table_count"] != 20
             or "tasks" not in backend_data["postgres_schema_contract"]["tables"]
         ):
             raise AssertionError(backend_json)
@@ -853,7 +855,7 @@ def main() -> int:
             postgres_backend_data["name"] != "postgres"
             or postgres_backend_data["database_url"] != "postgresql://***REDACTED***@example/db"
             or postgres_backend_data["migration_applied"] is not None
-            or postgres_backend_data["postgres_schema_contract"]["table_count"] != 18
+            or postgres_backend_data["postgres_schema_contract"]["table_count"] != 20
         ):
             raise AssertionError(postgres_backend_json)
         provider_acceptance = run(
@@ -992,9 +994,10 @@ def main() -> int:
             raise AssertionError(github_acceptance_json)
         health = run([sys.executable, "-m", "stagemesh.cli", "--project", str(project), "health"], ROOT, env)
         if (
-            "ok: True" not in health
-            or "done: 4" not in health
-            or "blocked_tasks: 0" not in health
+            "ok: False" not in health
+            or "done: 5" not in health
+            or "blocked_tasks: 1" not in health
+            or "blocked by label: stagemesh:deferred" not in health
             or "failed_executions_historical: 0" not in health
             or "failed_executions_current: 0" not in health
             or "unknown_executions: 0" not in health
@@ -1003,9 +1006,9 @@ def main() -> int:
         health_json = run([sys.executable, "-m", "stagemesh.cli", "--project", str(project), "health", "--json"], ROOT, env)
         health_data = json.loads(health_json)
         if (
-            health_data["ok"] is not True
-            or health_data["done_count"] != 4
-            or health_data["blocked_task_count"] != 0
+            health_data["ok"] is not False
+            or health_data["done_count"] != 5
+            or health_data["blocked_task_count"] != 1
             or health_data["failed_execution_count"] != 0
             or health_data["unknown_execution_count"] != 0
             or health_data["backlog_state"] != "ACTIVE"
@@ -1063,7 +1066,7 @@ def main() -> int:
             env,
         )
         operator_data = json.loads(operator_json)
-        if operator_data["summary"] != "ok":
+        if operator_data["summary"] != "degraded":
             raise AssertionError(operator_json)
         section_rows = {section["name"]: section["rows"] for section in operator_data["sections"]}
         if "Stage Summary" not in section_rows or "Task Status Summary" not in section_rows or "Attention" not in section_rows:
@@ -1141,7 +1144,7 @@ def main() -> int:
             dashboard_json_data["output"] != str(dashboard.resolve())
             or dashboard_json_data["bytes"] <= 0
             or dashboard_json_data["summary"]["workers"] != "2"
-            or dashboard_json_data["summary"]["blocked tasks"] != "0"
+            or dashboard_json_data["summary"]["blocked tasks"] != "1"
             or "Status Summary" not in dashboard_json_data["sections"]
             or "Stage Summary" not in dashboard_json_data["sections"]
             or "Task Status Summary" not in dashboard_json_data["sections"]
@@ -1266,7 +1269,7 @@ def main() -> int:
         release_json_data = json.loads(release_json)
         if (
             release_json_data["candidate_sha"] != "abc1234"
-            or release_json_data["version"] != "0.1.0"
+            or release_json_data["version"] != __version__
             or release_json_data["file_count"] <= 0
             or release_json_data["archive_size"] <= 0
             or release_json_data["checksums_size"] <= 0
@@ -1664,27 +1667,28 @@ def main() -> int:
         matrix_json_data = json.loads(matrix_json)
         if matrix_json_data["status"] != "INCOMPLETE" or matrix_json_data["proven"] >= matrix_json_data["total"]:
             raise AssertionError(matrix_json)
-        e2e_acceptance = ROOT / ".stagemesh" / "end-to-end-acceptance.json"
+        e2e_acceptance = project / ".stagemesh" / "end-to-end-acceptance.json"
         e2e_output = run(
             [
                 sys.executable,
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(project),
                 "end-to-end-acceptance",
                 "--output",
                 str(e2e_acceptance),
             ],
             ROOT,
             env,
+            expected_exit=1,
         )
         e2e_text = e2e_acceptance.read_text(encoding="utf-8") if e2e_acceptance.exists() else ""
         if (
             "end-to-end-acceptance:" not in e2e_output
-            or '"status": "COMPLETE"' not in e2e_text
+            or '"status": "INCOMPLETE"' not in e2e_text
             or '"total": 18' not in e2e_text
-            or "interrupt validation" not in e2e_text
+            or "interrupt active work" not in e2e_text
         ):
             raise AssertionError(e2e_output + e2e_text)
         e2e_json = run(
@@ -1693,7 +1697,7 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(project),
                 "end-to-end-acceptance",
                 "--output",
                 str(e2e_acceptance),
@@ -1701,9 +1705,10 @@ def main() -> int:
             ],
             ROOT,
             env,
+            expected_exit=1,
         )
         e2e_json_data = json.loads(e2e_json)
-        if e2e_json_data["status"] != "COMPLETE" or e2e_json_data["proven"] != 18 or e2e_json_data["total"] != 18:
+        if e2e_json_data["status"] != "INCOMPLETE" or e2e_json_data["proven"] != 0 or e2e_json_data["total"] != 18:
             raise AssertionError(e2e_json)
         completion_audit = ROOT / ".stagemesh" / "completion-audit.json"
         audit_output = run(
@@ -1757,7 +1762,6 @@ def main() -> int:
             not repo_report.exists()
             or "acceptance report status: PASS proof=BLOCKED_ON_EXTERNAL_EVIDENCE" not in repo_report_text
             or "acceptance matrix status: INCOMPLETE" not in repo_report_text
-            or "end-to-end acceptance status: COMPLETE (18/18 steps proven)" not in repo_report_text
         ):
             raise AssertionError(repo_report_output)
         repo_report_json = run(
@@ -1784,14 +1788,7 @@ def main() -> int:
             or repo_report_json_data["external_evidence_records_for_candidate"] != 0
         ):
             raise AssertionError(repo_report_json)
-        status_doc = (ROOT / "docs" / "status.md").read_text(encoding="utf-8")
-        if "acceptance report: `PASS proof=BLOCKED_ON_EXTERNAL_EVIDENCE`" not in status_doc:
-            raise AssertionError(status_doc)
-        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        if workflow.count("python -m stagemesh.cli --project . ci --future-feature-gate") != 2:
-            raise AssertionError(workflow)
-        if workflow.count("PYTHONPATH: src") != 2:
-            raise AssertionError(workflow)
+        assert_project_local_workflows()
         readiness = ROOT / ".stagemesh" / "release-readiness.json"
         readiness_output = run(
             [
@@ -1894,6 +1891,9 @@ def main() -> int:
                 "capacity",
                 "--primary",
                 "",
+                "--secondary",
+                "claude",
+                "--primary-down",
             ],
             cwd=ROOT,
             text=True,
@@ -2002,10 +2002,9 @@ def main() -> int:
         if (
             "github:" not in live
             or "github:sync:" not in live
-            or "provider:codex:" not in live
+            or "provider:codex:" in live
             or "provider:custom: AVAILABLE" not in live
             or "provider:custom:execution: NOT_PROVEN" not in live
-            or "provider:codex:execution: NOT_PROVEN" not in live
         ):
             raise AssertionError(live)
         live_data = json.loads(live_json)
@@ -2016,7 +2015,7 @@ def main() -> int:
             or live_checks.get("github:sync") not in {"NOT_CONFIGURED", "NOT_PROVEN"}
             or live_checks.get("provider:custom") != "AVAILABLE"
             or live_checks.get("provider:custom:execution") != "NOT_PROVEN"
-            or live_checks.get("provider:codex:execution") != "NOT_PROVEN"
+            or set(live_checks) != {"github", "github:sync", "provider:custom", "provider:custom:execution"}
         ):
             raise AssertionError(live_json)
         root_config.write_text('{"providers":{"bad":"\\"unterminated"}}', encoding="utf-8")

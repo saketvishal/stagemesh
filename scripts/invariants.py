@@ -267,13 +267,19 @@ def main() -> int:
 
     def dead_validation_restarts_same_sha(store: Store, project: Path) -> None:
         task_id = store.upsert_task("work")
-        sha = "abc123"
-        store.add_candidate(task_id, sha, "fake", True)
-        store.advance_task(task_id, Stage.VALIDATE)
+        coordinator = Coordinator(store, project)
+        coordinator.tick()
+        coordinator.tick()
+        candidate = store.latest_candidate(task_id)
+        assert candidate is not None
+        sha = candidate["sha"]
+        assert store.get_task(task_id)["stage"] == Stage.VALIDATE
         execution_id = store.start_execution(task_id=task_id, claim_id=None, kind=ExecutionKind.VALIDATION, candidate_sha=sha)
         store.finish_execution(execution_id, ExecutionStatus.UNKNOWN, sha)
         Coordinator(store, project).tick()
         assert store.has_evidence(task_id, sha, EvidenceKind.VALIDATION)
+        assert store.latest_candidate(task_id)["sha"] == sha
+        assert store.get_task(task_id)["stage"] == Stage.REVIEW
 
     def reviewer_capacity_no_reimplementation(store: Store, project: Path) -> None:
         task_id = store.upsert_task("work")

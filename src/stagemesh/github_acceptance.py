@@ -36,6 +36,8 @@ class FakeGitHubTransport:
             ]
         if method == "POST":
             return 201, {}, {"id": 10}
+        if method == "DELETE" and path == "/repos/owner/repo/issues/1/labels/stagemesh%3Atask-blocked":
+            return 204, {}, None
         if method == "PATCH":
             return 200, {}, {"state": "closed"}
         return 500, {}, {"message": "unexpected"}

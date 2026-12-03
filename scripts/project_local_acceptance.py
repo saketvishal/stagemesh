@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,13 +32,21 @@ def assert_project_local_workflows() -> None:
     autonomy_workflow = (ROOT / ".github" / "workflows" / "autonomy.yml").read_text(encoding="utf-8")
     if "PYTHONPATH: src" in ci_workflow or "PYTHONPATH: src" in autonomy_workflow:
         raise AssertionError("hosted workflows must not rely on PYTHONPATH=src")
-    if "python scripts/bootstrap_stagemesh.py" not in ci_workflow:
-        raise AssertionError("ci workflow must bootstrap the project-owned StageMesh runtime")
-    if "./.stagemesh/bin/stagemesh --project . ci --future-feature-gate" not in ci_workflow:
-        raise AssertionError("linux ci workflow must use the project-local StageMesh shim")
-    if ".stagemesh\\bin\\stagemesh.cmd --project . ci --future-feature-gate" not in ci_workflow:
-        raise AssertionError("windows ci workflow must use the project-local StageMesh shim")
-    if "python scripts/bootstrap_stagemesh.py" not in autonomy_workflow:
+    bootstrap = r"(?m)^[ \t]*- run: python scripts/bootstrap_stagemesh\.py --editable[ \t]*$"
+    _, _, jobs_yaml = ci_workflow.partition("\njobs:\n")
+    parts = re.split(r"(?m)^  ([a-z][\w-]*):[ \t]*$", jobs_yaml)
+    jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+    for platform, python in (
+        ("Linux", ".stagemesh/tooling/venv/bin/python"),
+        ("Windows", r".stagemesh\tooling\venv\Scripts\python.exe"),
+    ):
+        job = jobs.get(platform.lower(), "")
+        if not re.search(bootstrap, job):
+            raise AssertionError(f"{platform} CI must bootstrap the project-owned StageMesh runtime")
+        regression = rf"(?m)^[ \t]*{re.escape(python)} scripts/run_regression\.py(?:[ \t]|$)"
+        if not re.search(regression, job):
+            raise AssertionError(f"{platform} CI must run regression with the project-local interpreter")
+    if not re.search(bootstrap, autonomy_workflow):
         raise AssertionError("autonomy workflow must bootstrap the project-owned StageMesh runtime")
 
 
@@ -53,6 +62,10 @@ def assert_installed_runtime_identity(project: Path) -> None:
 
 def assert_plain_continue(project: Path) -> None:
     run([sys.executable, "-m", "stagemesh.cli", "--project", str(project), "init", "--allow-incomplete"], ROOT)
+    run(["git", "init", "-b", "main"], project)
+    run(["git", "config", "--local", "user.name", "Qualification Fixture"], project)
+    run(["git", "config", "--local", "user.email", "fixture@example.invalid"], project)
+    run(["git", "commit", "--allow-empty", "--no-gpg-sign", "-m", "Initial fixture"], project)
     objective = project / "objective.json"
     objective.write_text(
         json.dumps(
