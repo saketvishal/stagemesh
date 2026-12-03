@@ -50,7 +50,7 @@ from .review import (
     classify_review_response,
     parse_review_response,
 )
-from .review_identity import command_digest, take_review_identity
+from .review_identity import command_digest, command_snapshot, take_review_identity
 from .routing import RoutingMode
 from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION, WorkspaceMutation, owned_workspace
 from .workspaces import (
@@ -100,11 +100,57 @@ def provider_wide_outcomes() -> frozenset[str]:
     return _CAPACITY_OUTCOMES | {REPEATED_NO_PROGRESS}
 
 
-def _failure_applies_to_stage(payload: dict[str, object], stage: str) -> bool:
+def _failure_applies_to_stage(payload: dict[str, object], stage: str, *, shared_quota: bool) -> bool:
     recorded_stage = payload.get("stage")
     return recorded_stage == stage or (
-        recorded_stage in (IMPLEMENT, REVIEW) and payload.get("reason") == "quota_rate_limit"
+        shared_quota and recorded_stage in (IMPLEMENT, REVIEW) and payload.get("reason") == "quota_rate_limit"
     )
+
+
+def _shared_quota_applies(store: Store, task_id: str | None, project: Path | None) -> bool:
+    from .config import load_config
+    from .exact_delivery import project_root
+    from .provider_operations import delivery_operation_required
+
+    root = project_root(store, project)
+    if not task_id or root is None:
+        return False
+    try:
+        return delivery_operation_required(store, root, task_id, governance_profile=load_config(root).governance_profile)
+    except (ValueError, OSError, GitError):
+        return False
+
+
+def _governed_review_problem(
+    store: Store, task_id: str, adapter: RuntimeCommandAdapter, project: Path | None, candidate_sha: str | None,
+) -> str | None:
+    from .exact_delivery import project_root
+    from .provider_operations import OperationRefusal, current_review_inputs
+    from .provider_review_operations import require_review_dispatch_independence
+
+    root = project_root(store, project)
+    if root is None:
+        return None
+    if candidate_sha is None:
+        candidate = store.latest_candidate(task_id)
+        if candidate is None:
+            return None
+        candidate_sha = str(candidate["sha"])
+    try:
+        if current_review_inputs(store, root, task_id, candidate_sha, "REVIEW_NORMAL") is None:
+            return None
+        if is_provider_paused(store, adapter.name):
+            return "paused_by_operator"
+        if adapter.denied:
+            return "not_authorized"
+        command = command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands())
+        # Match retained readiness from the current project. Dispatch must still prove the actual review checkout.
+        require_review_dispatch_independence(store, root, task_id, candidate_sha, command, adapter=adapter, launch_cwd=root)
+    except OperationRefusal as exc:
+        return exc.code
+    except (ValueError, OSError, GitError):
+        return "operation_review_inputs_unavailable"
+    return None
 
 
 def _last_answered_review(store: Store, task_id: str, provider: str, cleared: float) -> float:
@@ -290,7 +336,7 @@ class ProviderPool:
 
     def evaluate(
         self, store: Store, stage: str, task_id: str | None = None, implementer: str | None = None,
-        *, project: Path | None = None,
+        *, project: Path | None = None, candidate_sha: str | None = None,
     ) -> list[Verdict]:
         """One verdict per pool member, in pool order, saying why it is or is not usable right now."""
         from .workload_preflight import require_frozen_workload_selection
@@ -308,6 +354,7 @@ class ProviderPool:
             return result
 
         capability = STAGE_CAPABILITY[stage]
+        shared_quota = _shared_quota_applies(store, task_id, authority_project)
         implementer_adapter = self.adapters.get(implementer) if implementer else None
         verdicts: list[Verdict] = []
         for name in self.pool(stage):
@@ -335,10 +382,10 @@ class ProviderPool:
                     verdicts.append(Verdict(name, False, cooling))
                     continue
                 check_authority()
-                recent = self._recent_failure(store, stage, task_id, name)
+                recent = self._recent_failure(store, stage, task_id, name, shared_quota=shared_quota)
                 if recent is not None and recent.reason == PROVIDER_UNAVAILABLE and stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
                     record_provider_availability(store, name, stage, recent.event_id)
-                    recent = self._recent_failure(store, stage, task_id, name)
+                    recent = self._recent_failure(store, stage, task_id, name, shared_quota=shared_quota)
                 if recent is not None and (cooling is None or recent.reason not in _TEMPORARY_CAPACITY_OUTCOMES):
                     verdicts.append(Verdict(name, False, recent.detail))
                 elif cooling is not None:
@@ -352,6 +399,9 @@ class ProviderPool:
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
                     why = "produced the candidate" if adapter.name == implementer else "uses the same command as the implementer"
                     verdicts.append(Verdict(name, False, f"not_independent: {why}"))
+                elif (stage == REVIEW and task_id is not None and (implementer is not None or candidate_sha is not None)
+                        and (problem := _governed_review_problem(store, task_id, adapter, authority_project, candidate_sha))):
+                    verdicts.append(Verdict(name, False, problem))
                 else:
                     verdicts.append(Verdict(name, True, "eligible"))
         if stage == IMPLEMENT and task_id is not None:
@@ -370,7 +420,9 @@ class ProviderPool:
             for v in verdicts
         ]
 
-    def _recent_failure(self, store: Store, stage: str, task_id: str | None, provider: str) -> _RecentProviderFailure | None:
+    def _recent_failure(
+        self, store: Store, stage: str, task_id: str | None, provider: str, *, shared_quota: bool,
+    ) -> _RecentProviderFailure | None:
         now = time.time()
         cleared = cleared_at(store, provider)
         wide = provider_wide_outcomes()
@@ -386,7 +438,8 @@ class ProviderPool:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 continue
-            if not isinstance(payload, dict) or payload.get("provider") != provider or not _failure_applies_to_stage(payload, stage):
+            if (not isinstance(payload, dict) or payload.get("provider") != provider
+                    or not _failure_applies_to_stage(payload, stage, shared_quota=shared_quota)):
                 continue
             reason = str(payload.get("reason") or "provider_failure")
             if reason not in wide and reason != PROVIDER_TIMEOUT and row["created_at"] <= recovered_at:
@@ -427,6 +480,7 @@ class ProviderPool:
         recovered_at: dict[str, float] = {}
         wide = provider_wide_outcomes()
         now = time.time()
+        shared_quota = _shared_quota_applies(store, task_id, self.project)
         if self.limiter is not None:
             for name in self.pool(stage):
                 adapter = self.adapters.get(name)
@@ -448,7 +502,7 @@ class ProviderPool:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 continue
-            if not isinstance(payload, dict) or not _failure_applies_to_stage(payload, stage):
+            if not isinstance(payload, dict) or not _failure_applies_to_stage(payload, stage, shared_quota=shared_quota):
                 continue
             name = str(payload.get("provider", ""))
             reason = str(payload.get("reason", ""))
@@ -480,6 +534,9 @@ class ProviderPool:
             if stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, self.adapters.get(implementer)):
                 continue
             deadlines[name] = max(deadline, deadlines.get(name, 0.0))
+        if stage == REVIEW:
+            return min((deadline for name, deadline in deadlines.items()
+                        if _governed_review_problem(store, task_id, self.adapters[name], self.project, None) is None), default=None)
         return min(deadlines.values(), default=None)
 
     def record_failure(
@@ -760,7 +817,9 @@ class ProviderPool:
     ) -> tuple[bool, str, list[Verdict], list[Verdict]]:
         """Check only the provider pool needed by the task's current stage."""
         impl = self.evaluate(store, IMPLEMENT, task_id)
-        review = self.evaluate(store, REVIEW, task_id, implementer if stage == REVIEW else None)
+        candidate = store.latest_candidate(task_id) if stage == REVIEW and task_id is not None else None
+        review = self.evaluate(store, REVIEW, task_id, implementer if stage == REVIEW else None,
+                               candidate_sha=str(candidate["sha"]) if candidate is not None else None)
         if stage in {IMPLEMENT, "PLAN"}:
             return self.preflight(store, task_id)
         if stage == REVIEW:
@@ -778,7 +837,7 @@ class ProviderPool:
         preferred_providers: tuple[str, ...] = (),
         project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
-        verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project)
+        verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha)
         if excluded_providers or excluded_command_digests:
             blocked_names = {name.casefold() for name in excluded_providers}
             blocked_commands = set(excluded_command_digests)
