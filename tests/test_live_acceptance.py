@@ -11,8 +11,10 @@ import pytest
 from scripts import project_local_acceptance
 from scripts.live_acceptance import live_acceptance_checks, provider_execution_status
 from stagemesh.ci import default_gate_commands
+from stagemesh.cli import main as cli_main
 from stagemesh.domain import ExecutionKind, ExecutionStatus
-from stagemesh.e2e_acceptance import END_TO_END_REQUIREMENTS, end_to_end_acceptance
+from stagemesh.e2e_acceptance import END_TO_END_REQUIREMENTS, end_to_end_acceptance, project_development_journey
+from stagemesh.external_evidence import record_external_evidence
 from stagemesh.final_report import candidate_sha, render_final_report
 from stagemesh.persistence import Store
 from stagemesh.provider_operations import (
@@ -24,6 +26,7 @@ from stagemesh.provider_operations import (
     reserve_attempt,
 )
 from stagemesh.qualification import qualification_commands
+from stagemesh.release_readiness import release_readiness, write_release_readiness
 from stagemesh.review_identity import command_snapshot
 
 
@@ -209,7 +212,38 @@ def test_project_local_workflow_qualification_rejects_commented_regression(tmp_p
         project_local_acceptance.assert_project_local_workflows()
 
 
-def test_final_report_uses_the_current_canonical_journey_receipt(tmp_path: Path) -> None:
+def test_storeless_final_report_recomputes_audit_for_current_head(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    commit = [
+        "git", "-c", "user.name=Qualification Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "--no-gpg-sign", "-qm",
+    ]
+    subprocess.run([*commit, "recorded candidate"], cwd=tmp_path, check=True)
+    recorded = candidate_sha(tmp_path)
+    runtime = tmp_path / ".stagemesh"
+    receipt = runtime / "reports" / "qualification" / "development-journey.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps({
+        "schema_version": 1, "candidate_sha": recorded, "source_dirty": False, "status": "PASS",
+        "steps": [{"step": row.step, "status": "PASS", "evidence": row.requirement} for row in END_TO_END_REQUIREMENTS],
+    }), encoding="utf-8")
+    from stagemesh.acceptance_matrix import write_acceptance_matrix
+    from stagemesh.completion_audit import write_completion_audit
+
+    write_acceptance_matrix(runtime / "acceptance-matrix.json", root=tmp_path, candidate_sha=recorded)
+    write_completion_audit(runtime / "completion-audit.json", root=tmp_path, candidate_sha=recorded)
+    assert f"candidate={recorded} (4/16 requirements proven)" in render_final_report(tmp_path)
+
+    subprocess.run([*commit, "current candidate"], cwd=tmp_path, check=True)
+    current = candidate_sha(tmp_path)
+    report = render_final_report(tmp_path)
+    assert f"candidate={current} (0/16 requirements proven)" in report
+    assert f"candidate={current} (0/16 rows proven)" in report
+
+
+def test_candidate_reports_use_the_current_canonical_journey_receipt(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
     commit = [
         "git", "-c", "user.name=Qualification Fixture", "-c", "user.email=fixture@example.invalid",
@@ -225,6 +259,16 @@ def test_final_report_uses_the_current_canonical_journey_receipt(tmp_path: Path)
     projection.write_text(json.dumps({"status": "COMPLETE", "proven": 18, "total": 18}), encoding="utf-8")
     incomplete = "end-to-end acceptance status: INCOMPLETE (0/18 steps proven)"
     assert incomplete in render_final_report(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    def audit() -> dict:
+        assert cli_main(["--project", str(tmp_path), "completion-audit", "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def proven_requirements(data: dict) -> set[str]:
+        return {row["requirement"] for row in data["items"] if row["status"] == "PROVEN"}
+
+    assert proven_requirements(audit()) == set()
 
     receipt = {
         "schema_version": 1,
@@ -236,15 +280,62 @@ def test_final_report_uses_the_current_canonical_journey_receipt(tmp_path: Path)
             for row in END_TO_END_REQUIREMENTS
         ],
     }
+    steps = receipt["steps"]
     for invalid in (
-        {**receipt, "candidate_sha": previous},
-        {**receipt, "source_dirty": True},
-        {**receipt, "status": "FAIL"},
-        {"status": "PASS"},
+        json.dumps({**receipt, "candidate_sha": previous}),
+        json.dumps({**receipt, "source_dirty": True}),
+        json.dumps({**receipt, "schema_version": True}),
+        json.dumps({**receipt, "status": "FAIL"}),
+        json.dumps({"status": "PASS"}),
+        json.dumps({**receipt, "steps": [*steps, {**steps[0], "status": "FAIL"}]}),
+        json.dumps({**receipt, "steps": [{**steps[0], "step": True}, *steps[1:]]}),
+        json.dumps(receipt).replace('"status": "PASS"', '"status": "FAIL", "status": "PASS"', 1),
     ):
-        receipt_path.write_text(json.dumps(invalid), encoding="utf-8")
+        receipt_path.write_text(invalid, encoding="utf-8")
         assert incomplete in render_final_report(tmp_path)
+        assert proven_requirements(audit()) == set()
+
+    receipt_path.write_text(json.dumps({**receipt, "steps": steps[:-1]}), encoding="utf-8")
+    assert proven_requirements(audit()) == set()
 
     projection.unlink()
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     assert "end-to-end acceptance status: COMPLETE (18/18 steps proven)" in render_final_report(tmp_path)
+    completion = audit()
+    assert completion["complete"] is False
+    assert proven_requirements(completion) == {
+        "install StageMesh", "initialize a synthetic project", "restart/recovery invariants",
+        "exact-SHA validation and review model",
+    }
+    assert all(current in row["evidence"] and "scripted" in row["evidence"] for row in completion["items"] if row["status"] == "PROVEN")
+    assert cli_main(["--project", str(tmp_path), "acceptance-matrix", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["proven"] == 4
+    with closing(_store(tmp_path)) as store:
+        assert f"completion audit status: complete=False candidate={current} (4/16" in render_final_report(tmp_path, store)
+
+    monkeypatch.setattr("stagemesh.release_readiness.qualification_commands", lambda _include: [])
+    assert release_readiness(tmp_path, candidate_sha=current)["overall_status"] == "BLOCKED_ON_EXTERNAL_EVIDENCE"
+    assert release_readiness(tmp_path)["overall_status"] == "BLOCKED_ON_EXTERNAL_EVIDENCE"
+    readiness_file = tmp_path / "readiness.json"
+    write_release_readiness(tmp_path, readiness_file)
+    assert json.loads(readiness_file.read_text(encoding="utf-8"))["local_status"] == "PASS"
+    with closing(_store(tmp_path)) as store:
+        for kind in ("hosted-ci", "live-github", "live-provider", "postgres"):
+            record_external_evidence(store, kind, "PASS", f"https://example.invalid/{kind}", previous)
+        readiness = release_readiness(tmp_path, store=store)
+        assert readiness["overall_status"] == "BLOCKED_ON_EXTERNAL_EVIDENCE"
+        assert len(readiness["external_gaps"]) == 4
+        assert not any(row["candidate_match"] for row in readiness["external_evidence"])
+        record_external_evidence(store, "hosted-ci", "PASS", "https://example.invalid/current", current)
+        readiness = release_readiness(tmp_path, store=store)
+        assert len(readiness["external_gaps"]) == 3
+        assert [row["candidate_sha"] for row in readiness["external_evidence"] if row["candidate_match"]] == [current]
+        assert release_readiness(tmp_path, store=store, run_checks=False)["overall_status"] == "PASS"
+    assert release_readiness(tmp_path, candidate_sha=previous)["local_status"] == "FAIL"
+    receipt_path.write_text(json.dumps({**receipt, "candidate_sha": previous}), encoding="utf-8")
+    assert release_readiness(tmp_path)["local_status"] == "FAIL"
+    short = current[:12]
+    receipt_path.write_text(json.dumps({**receipt, "candidate_sha": short}), encoding="utf-8")
+    assert end_to_end_acceptance(receipt_path, short)["status"] == "COMPLETE"
+    assert project_development_journey(tmp_path, short)["status"] == "INCOMPLETE"
+    assert release_readiness(tmp_path, candidate_sha=short)["local_status"] == "FAIL"

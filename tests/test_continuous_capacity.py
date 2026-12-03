@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import closing
 
 import pytest
 from stabilization_support import _brief_text
@@ -69,6 +70,110 @@ def test_verification_releases_coding_capacity_before_the_slow_builder_finishes(
     assert peaks == {"coding": 2, "verification": 1}
     assert set(budgets) == {1}
     assert report.capacity["peak_coding"] == 2
+
+
+def test_local_landing_finishes_target_refresh_before_another_landing(tmp_path):
+    task_ids = [str(number) for number in range(1, 11)]
+    store, project = make_store(tmp_path, task_ids)
+    for task_id in task_ids:
+        store.advance_task(task_id, Stage.REVIEW)
+
+    tip = 0
+    parents = dict.fromkeys(task_ids, tip)
+    refreshes = dict.fromkeys(task_ids, 0)
+    reviewed = {}
+    landed = []
+    rig = Rig(project)
+
+    def step(task_id, max_steps):
+        nonlocal tip
+        assert max_steps == 1
+        with closing(rig.worker_store()) as worker:
+            stage = worker.get_task(task_id)["stage"]
+            if stage == Stage.VALIDATE:
+                worker.advance_task(task_id, Stage.REVIEW)
+            elif stage == Stage.REVIEW:
+                reviewed[task_id] = refreshes[task_id]
+                worker.advance_task(task_id, Stage.INTEGRATE)
+            else:
+                assert stage == Stage.INTEGRATE
+                assert reviewed[task_id] == refreshes[task_id]
+                if parents[task_id] == tip:
+                    tip += 1
+                    landed.append(task_id)
+                    worker.advance_task(task_id, Stage.DONE)
+                    return RunResult("DONE")
+                if refreshes[task_id] == 3:
+                    worker.block_task(task_id)
+                    return RunResult("BLOCKED", "target advance recovery exhausted")
+                refreshes[task_id] += 1
+                parents[task_id] = tip
+                worker.advance_task(task_id, Stage.VALIDATE)
+        return RunResult("MAX_STEPS")
+
+    hooks = rig.hooks()
+    hooks.run_task = step
+    report = run_wave(
+        store, task_ids, hooks, verification_concurrency=1, max_steps=14, project=project,
+        integration_mode="local", advance_baselines=False, open_prs=False,
+    )
+
+    assert landed == task_ids, (landed, refreshes)
+    assert refreshes == {task_id: int(task_id != "1") for task_id in task_ids}
+    assert all(task.outcome == "done" for task in report.tasks)
+
+
+@pytest.mark.parametrize(("owner_exit", "owner_outcome"), [
+    ("blocked", "blocked"), ("step limit", "open"), ("implementation", "done"),
+])
+def test_local_landing_reservation_releases_without_holding_other_capacity(tmp_path, owner_exit, owner_outcome):
+    store, project = make_store(tmp_path, ["1", "2", "3", "4"])
+    for task_id, stage in (("1", Stage.INTEGRATE), ("2", Stage.INTEGRATE),
+                           ("3", Stage.VALIDATE), ("4", Stage.IMPLEMENT)):
+        store.advance_task(task_id, stage)
+    validation_started = threading.Event()
+    coding_started = threading.Event()
+    owner_yielded = threading.Event()
+    next_landing_started = threading.Event()
+
+    def owner(rig, task_id):
+        with closing(rig.worker_store()) as worker:
+            if worker.get_task(task_id)["stage"] == Stage.INTEGRATE:
+                assert validation_started.wait(5), "unrelated validation did not start"
+                assert coding_started.wait(5), "unrelated coding did not start"
+                if owner_exit == "blocked":
+                    worker.block_task(task_id)
+                    result = RunResult("BLOCKED", "controlled block")
+                else:
+                    worker.advance_task(task_id, Stage.VALIDATE if owner_exit == "step limit" else Stage.IMPLEMENT)
+                    result = RunResult("MAX_STEPS")
+                owner_yielded.set()
+                return result
+        assert next_landing_started.wait(5), "returning to implementation held up the next landing"
+        return rig.finish_done(task_id)
+
+    def next_landing(rig, task_id):
+        assert owner_yielded.is_set(), "another landing was dispatched while the owner was integrating"
+        next_landing_started.set()
+        return rig.finish_done(task_id)
+
+    def validation(rig, task_id):
+        validation_started.set()
+        return rig.finish_done(task_id)
+
+    def coding(rig, task_id):
+        coding_started.set()
+        return rig.finish_done(task_id)
+
+    rig = Rig(project, {"1": owner, "2": next_landing, "3": validation, "4": coding})
+    report = run_wave(
+        store, ["1", "2", "3", "4"], rig.hooks(), concurrency=1, verification_concurrency=2,
+        max_steps=1 if owner_exit == "step limit" else 2, project=project,
+        integration_mode="local", advance_baselines=False, open_prs=False,
+    )
+
+    assert report.ok and [task.outcome for task in report.tasks] == [owner_outcome, "done", "done", "done"]
+    assert report.capacity["peak_verification"] == 2
 
 
 def test_window_admits_newly_ready_dependency_without_waiting_for_the_wave(tmp_path):

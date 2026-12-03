@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import BinaryIO
@@ -44,13 +45,7 @@ def safe_model_id(model: str | None, operator_models: tuple[str, ...] = ()) -> s
     return model
 
 
-def _parse_agy_snapshot(raw: bytes) -> tuple[str, list[str]]:
-    if len(raw) > MAX_SNAPSHOT_BYTES:
-        return "SNAPSHOT_TOO_LARGE", []
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return "INVALID_SNAPSHOT", []
+def _parse_agy_snapshot(text: str) -> tuple[str, list[str]]:
     lines = text.replace("\r\n", "\n").removesuffix("\n").split("\n")
     if len(lines) > MAX_SNAPSHOT_MODELS:
         return "TOO_MANY_MODELS", []
@@ -66,9 +61,65 @@ def _parse_agy_snapshot(raw: bytes) -> tuple[str, list[str]]:
     return SNAPSHOT_INSPECTED, list(model_ids)
 
 
+class _AmbiguousSnapshot(ValueError):
+    pass
+
+
+def _distinct_snapshot_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _AmbiguousSnapshot
+        result[key] = value
+    return result
+
+
+def _invalid_json_constant(_value: str) -> None:
+    raise ValueError
+
+
+def _parse_codex_snapshot(text: str) -> tuple[str, list[str]]:
+    try:
+        response = json.loads(
+            text, object_pairs_hook=_distinct_snapshot_object, parse_constant=_invalid_json_constant,
+        )
+    except _AmbiguousSnapshot:
+        return "AMBIGUOUS_SNAPSHOT", []
+    except (ValueError, RecursionError):
+        return "INVALID_SNAPSHOT", []
+    if (
+        not isinstance(response, dict)
+        or "method" in response
+        or "error" in response
+        or response.get("jsonrpc", "2.0") != "2.0"
+    ):
+        return "INVALID_SNAPSHOT", []
+    request_id = response.get("id")
+    if not isinstance(request_id, str) and type(request_id) is not int:
+        return "INVALID_SNAPSHOT", []
+    result = response.get("result")
+    if not isinstance(result, dict) or not isinstance(data := result.get("data"), list):
+        return "INVALID_SNAPSHOT", []
+    cursor = result.get("nextCursor")
+    if "nextCursor" not in result or isinstance(cursor, str):
+        return "INCOMPLETE_SNAPSHOT", []
+    if cursor is not None:
+        return "INVALID_SNAPSHOT", []
+    if len(data) > MAX_SNAPSHOT_MODELS:
+        return "TOO_MANY_MODELS", []
+    model_ids: dict[str, None] = {}
+    for row in data:
+        if not isinstance(row, dict) or not isinstance(model := row.get("model"), str) or safe_model_id(model) is None:
+            return "INVALID_SNAPSHOT", []
+        if model in model_ids:
+            return "AMBIGUOUS_SNAPSHOT", []
+        model_ids[model] = None
+    return SNAPSHOT_INSPECTED, list(model_ids)
+
+
 def inspect_model_snapshot(project: Path, provider: str, stream: BinaryIO | None) -> tuple[str, list[str]]:
-    """Inspect the documented `agy models` text without querying the installed CLI or its account."""
-    if provider != "agy":
+    """Inspect saved catalog output without querying a provider or its account."""
+    if provider not in {"agy", "codex"}:
         return "UNSUPPORTED_PROVIDER", []
     try:
         config = load_config(project, detect_remote=False)
@@ -87,4 +138,12 @@ def inspect_model_snapshot(project: Path, provider: str, stream: BinaryIO | None
         raw = stream.read(MAX_SNAPSHOT_BYTES + 1)
     except (OSError, ValueError):
         return "SNAPSHOT_UNAVAILABLE", []
-    return _parse_agy_snapshot(raw)
+    if len(raw) > MAX_SNAPSHOT_BYTES:
+        return "SNAPSHOT_TOO_LARGE", []
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "INVALID_SNAPSHOT", []
+    if provider == "codex":
+        return _parse_codex_snapshot(text)
+    return _parse_agy_snapshot(text)

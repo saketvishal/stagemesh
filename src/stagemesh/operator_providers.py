@@ -9,7 +9,6 @@ credentials, billing guesses, or free-form failure text.
 from __future__ import annotations
 
 import json
-import math
 import shutil
 import time
 from datetime import UTC, datetime
@@ -29,6 +28,7 @@ from .provider_cooldown import (
 )
 from .provider_models import safe_model_id
 from .provider_pause import is_provider_paused
+from .provider_readiness_time import valid_acceptance_time
 from .providers import RuntimeCommandAdapter, adapters_from_config
 
 PROVIDERS_CONTRACT = "stagemesh.provider-status/1"
@@ -197,28 +197,24 @@ def _acceptance_state(
             "age_seconds": None,
             "ttl_seconds": ttl_seconds,
         }
-    checked_at = payload.get("checked_at")
-    valid_checked_at = (
-        isinstance(checked_at, (int, float))
-        and not isinstance(checked_at, bool)
-        and math.isfinite(checked_at)
-    )
-    age = max(0.0, now - float(checked_at)) if valid_checked_at else None
+    checked_at = valid_acceptance_time(payload.get("checked_at"), now)
+    age = now - checked_at if checked_at is not None else None
     prefix = "implementation" if capability == "code" else "review"
     ready = payload.get(f"{prefix}_checked") is True and payload.get(f"{prefix}_ready") is True
     if ready:
         state = "PASSING" if age is not None and age <= ttl_seconds else "STALE"
     else:
+        reason = payload.get("failure_reason")
         delay = {
             "quota_rate_limit": DEFAULT_QUOTA_COOLDOWN_SECONDS,
             "provider_timeout": DEFAULT_FAILURE_COOLDOWN_SECONDS,
             "transient_provider_failure": DEFAULT_FAILURE_COOLDOWN_SECONDS,
-        }.get(payload.get("failure_reason"))
+        }.get(reason) if isinstance(reason, str) else None
         retry_due = delay is not None and age is not None and age >= delay
         state = "RETRY_DUE" if retry_due else "FAILED"
     return {
         "state": state,
-        "checked_at": float(checked_at) if valid_checked_at else None,
+        "checked_at": checked_at,
         "age_seconds": age,
         "ttl_seconds": ttl_seconds,
     }

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 TASKS: list[dict[str, str]] = [
@@ -271,25 +273,93 @@ def _git(project: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=project, capture_output=True, text=True, check=True).stdout.strip()
 
 
+def _oracle_path(task: dict[str, str]) -> str:
+    return f"spec/check_{task['name']}.py"
+
+
+def _committed_specs(project: Path) -> dict[str, tuple[str, str]]:
+    entries = {}
+    for entry in _git(project, "ls-tree", "-r", "HEAD", "--", "spec").splitlines():
+        metadata, path = entry.split("\t", 1)
+        mode, _kind, object_id = metadata.split()
+        entries[path] = mode, object_id
+    return entries
+
+
+def _matches_committed_oracle(project: Path, task: dict[str, str], committed: dict[str, tuple[str, str]]) -> bool:
+    oracle = _oracle_path(task)
+    entry = committed.get(oracle)
+    path = project / oracle
+    if entry is None or entry[0] not in {"100644", "100755"} or path.is_symlink() or not path.is_file():
+        return False
+    expected = (SPEC_HEADER + task["spec"]).encode("utf-8")
+    if path.read_bytes().replace(b"\r\n", b"\n") != expected:
+        return False
+    blob = subprocess.run(["git", "cat-file", "blob", entry[1]], cwd=project, capture_output=True, check=True).stdout
+    return blob.replace(b"\r\n", b"\n") == expected
+
+
+def _write_new_contract(path: Path, document: str) -> None:
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as pending:
+            pending.write(document)
+        # Publish the complete file without replacing an existing contract.
+        if os.name == "nt":
+            temporary.rename(path)
+        else:
+            os.link(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _register_tasks(project: Path, python: str, store, numbered: list[tuple[int, dict[str, str]]]) -> list[str]:
     contracts = project / ".stagemesh" / "contracts"
+    if contracts.resolve() != project.resolve() / ".stagemesh" / "contracts":
+        raise SystemExit("sandbox contracts directory must not be redirected")
     contracts.mkdir(parents=True, exist_ok=True)
     ids: list[str] = []
-    for number, task in numbered:
-        task_id = store.upsert_task(task["title"], source_id=f"SANDBOX-{number:02d}", project=str(project))
-        name = task["name"]
-        module = f"src/textkit/{name}.py"
-        tests = f"tests/test_{name}.py"
-        (contracts / f"{task_id}.json").write_text(json.dumps({
-            "objective": task["objective"],
-            "allowed_files": [module, tests, "src/textkit/__init__.py"],
-            "required_tests": [
-                {"name": f"{name}-own-tests", "command": [python, "-m", "pytest", "-q", tests]},
-                {"name": f"{name}-independent-spec", "command": [python, f"spec/check_{name}.py"]},
-            ],
-        }, indent=2), encoding="utf-8")
-        ids.append(task_id)
+    with store.conn.atomic():
+        for number, task in numbered:
+            task_id = f"SANDBOX-{number:02d}"
+            contract = contracts / f"{task_id}.json"
+            row = store.get_task(task_id)
+            if contract.is_symlink() or (contract.exists() and (row is not None or not contract.is_file())):
+                continue
+            if row is not None and not _is_unstarted_sandbox_task(project, store, row, task_id, task["title"]):
+                continue
+            name = task["name"]
+            tests = f"tests/test_{name}.py"
+            oracle = _oracle_path(task)
+            document = json.dumps({
+                "objective": task["objective"],
+                "allowed_files": [f"src/textkit/{name}.py", tests, "src/textkit/__init__.py"],
+                "spec_refs": [oracle],
+                "required_tests": [
+                    {"name": f"{name}-own-tests", "command": [python, "-m", "pytest", "-q", tests]},
+                    {"name": f"{name}-independent-spec", "command": [python, oracle]},
+                ],
+            }, indent=2)
+            if contract.exists():
+                # A stopped process may have published this exact contract before the ledger commit.
+                if contract.read_text(encoding="utf-8") != document:
+                    continue
+            else:
+                _write_new_contract(contract, document)
+            if row is None and store.upsert_task(task["title"], source_id=task_id, project=str(project)) != task_id:
+                raise ValueError(f"unexpected sandbox task identity for {task_id}")
+            ids.append(task_id)
     return ids
+
+
+def _is_unstarted_sandbox_task(project: Path, store, row, task_id: str, title: str) -> bool:
+    return (
+        row["source"] == "local" and row["source_id"] == task_id and row["title"] == title
+        and row["project"] is not None and Path(row["project"]).resolve() == project.resolve()
+        and row["stage"] == "PLAN" and row["status"] == "OPEN"
+        and store.task_baseline(task_id) is None and store.task_contract(task_id) is None
+    )
 
 
 def _task_batch(start: int, count: int) -> list[tuple[int, dict[str, str]]]:
@@ -349,27 +419,46 @@ def extend_sandbox(
     task_start: int = 11,
     task_count: int = 10,
 ) -> list[str]:
-    """Add the tasks (and their independent specs) that an existing sandbox does not have yet, without touching existing ledger rows."""
-    project = Path(project)
-    if not (project / ".git").exists() or not (project / ".stagemesh").exists():
+    """Add missing specs and retry unfinished task registrations backed by exact committed specs."""
+    project = Path(project).resolve()
+    runtime = project / ".stagemesh"
+    spec_dir = project / "spec"
+    if not (project / ".git").exists() or not runtime.is_dir() or not spec_dir.is_dir():
         raise SystemExit(f"not a sandbox project: {project}")
-    new = [
+    db = runtime / "stagemesh.sqlite3"
+    if any(path.resolve() != path for path in (runtime, spec_dir, db)):
+        raise SystemExit("sandbox specs and ledger must not be redirected")
+    batch = _task_batch(task_start, task_count)
+    committed = _committed_specs(project)
+    indexed = set(_git(project, "ls-files", "--", "spec").splitlines())
+    if "spec" in committed or "spec" in indexed:
+        raise SystemExit("sandbox spec directory must not replace a tracked file")
+    new_paths = []
+    for _number, task in batch:
+        oracle = _oracle_path(task)
+        path = project / oracle
+        if oracle in committed or oracle in indexed or path.exists() or path.is_symlink():
+            continue
+        with path.open("x", encoding="utf-8") as spec_file:
+            spec_file.write(SPEC_HEADER + task["spec"])
+        new_paths.append(oracle)
+    if new_paths:
+        _git(project, "add", "--", *new_paths)
+        _git(project, "commit", "-q", "-m", "Add independent specs for the next sandbox tasks", "--", *new_paths)
+        committed = _committed_specs(project)
+    recoverable = [
         (number, task)
-        for number, task in _task_batch(task_start, task_count)
-        if not (project / "spec" / f"check_{task['name']}.py").exists()
+        for number, task in batch
+        if _matches_committed_oracle(project, task, committed)
     ]
-    if not new:
+    if not recoverable:
         return []
-    for _number, task in new:
-        (project / "spec" / f"check_{task['name']}.py").write_text(SPEC_HEADER + task["spec"], encoding="utf-8")
-    _git(project, "add", "spec")
-    _git(project, "commit", "-q", "-m", "Add independent specs for the next sandbox tasks")
     from stagemesh.persistence import Store
 
-    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
-    store.migrate()
+    store = Store(db)
     try:
-        return _register_tasks(project, python, store, new)
+        store.migrate()
+        return _register_tasks(project, python, store, recoverable)
     finally:
         store.close()
 

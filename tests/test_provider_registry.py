@@ -77,8 +77,42 @@ def test_provider_models_inspects_snapshot_without_writes(tmp_path: Path, read_p
     assert config_path.read_bytes() == config_before and set(project.rglob("*")) == before
 
 
+def test_codex_provider_models_inspects_saved_single_response_without_writes(
+    tmp_path: Path, read_provider_models,
+) -> None:
+    project = _config(tmp_path, {
+        "providers": {"codex": {"command": "codex exec", "review_command": "codex exec --model gpt-example"}},
+        "authorization": {"unattended_providers": ["codex"]},
+    })
+    config_path = project / ".stagemesh" / "config.json"
+    config_before = config_path.read_bytes()
+    before = set(project.rglob("*"))
+    response = {
+        "id": "saved-request",
+        "result": {
+            "data": [
+                {"id": "option-id", "model": "gpt-example", "displayName": "Private label", "hidden": False},
+                {"id": "hidden-id", "model": "gpt-example-hidden", "accountId": "private-account", "hidden": True},
+            ],
+            "nextCursor": None,
+        },
+    }
+
+    assert read_provider_models(project, "codex", json.dumps(response).encode()) == (
+        0, {"status": "OPERATOR_SNAPSHOT_UNVERIFIED", "model_ids": ["gpt-example", "gpt-example-hidden"]},
+    )
+    assert read_provider_models(project, "codex", b'{"id":1,"result":{"data":[],"nextCursor":null}}') == (
+        0, {"status": "OPERATOR_SNAPSHOT_UNVERIFIED", "model_ids": []},
+    )
+    assert config_path.read_bytes() == config_before and set(project.rglob("*")) == before
+
+
 @pytest.mark.parametrize("provider,config,status", [
     ("claude", {}, "UNSUPPORTED_PROVIDER"),
+    ("codex", {}, "PROVIDER_NOT_CONFIGURED"),
+    ("codex", {"providers": {"codex": "codex exec"}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("codex", {"providers": {"codex": "python wrapper.py"},
+               "authorization": {"unattended_providers": ["codex"]}}, "PROVIDER_NOT_AUTHORIZED"),
     ("agy", {"providers": {}}, "PROVIDER_NOT_CONFIGURED"),
     ("agy", {"providers": {"agy": "agy"}}, "PROVIDER_NOT_AUTHORIZED"),
     ("agy", {"providers": {"agy": "agy", "codex": "codex exec"},
@@ -97,9 +131,14 @@ def test_provider_models_refuses_unavailable_or_unauthorized_configuration(
     assert read_provider_models(project, provider, None) == (2, {"status": status, "model_ids": []})
 
 
-def test_provider_models_requires_piped_input_on_terminal(tmp_path: Path, read_provider_models) -> None:
-    project = _config(tmp_path, {"providers": {"agy": "agy"}, "authorization": {"unattended_providers": ["agy"]}})
-    assert read_provider_models(project, "agy", None, interactive=True) == (
+@pytest.mark.parametrize("provider,command", [("agy", "agy"), ("codex", "codex exec")])
+def test_provider_models_requires_piped_input_on_terminal(
+    tmp_path: Path, read_provider_models, provider: str, command: str,
+) -> None:
+    project = _config(tmp_path, {
+        "providers": {provider: command}, "authorization": {"unattended_providers": [provider]},
+    })
+    assert read_provider_models(project, provider, None, interactive=True) == (
         2, {"status": "SNAPSHOT_REQUIRED", "model_ids": []},
     )
 
@@ -123,6 +162,41 @@ def test_provider_models_withholds_invalid_or_unbounded_snapshots(
 ) -> None:
     project = _config(tmp_path, {"providers": {"agy": "agy"}, "authorization": {"unattended_providers": ["agy"]}})
     assert read_provider_models(project, "agy", data) == (2, {"status": status, "model_ids": []})
+
+
+@pytest.mark.parametrize("data,status", [
+    (b'{"id":1,"result":{"data":[{"model":"model-slug"}],"nextCursor":"private"}}', "INCOMPLETE_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[]}}', "INCOMPLETE_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[],"nextCursor":false}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"error":{"message":"private server error"}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"error":null,"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":true,"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"jsonrpc":"1.0","result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"method":"model/list","id":1,"params":{},"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":{},"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"id":"option-id"}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":9}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"private/identifier"}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"vendor-sk-secret"}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"test-model","default":NaN}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"a"},{"model":"a"}],"nextCursor":null}}', "AMBIGUOUS_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[],"nextCursor":"private","nextCursor":null}}', "AMBIGUOUS_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"a","model":"b"}],"nextCursor":null}}', "AMBIGUOUS_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[],"nextCursor":null}}\n{}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":["\xff"],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b"x" * (MAX_SNAPSHOT_BYTES + 1), "SNAPSHOT_TOO_LARGE"),
+    (json.dumps({"id": 1, "result": {
+        "data": [{"model": f"model-{i}"} for i in range(MAX_SNAPSHOT_MODELS + 1)], "nextCursor": None,
+    }}).encode(), "TOO_MANY_MODELS"),
+])
+def test_codex_provider_models_refuses_unusable_responses(
+    tmp_path: Path, read_provider_models, data: bytes, status: str,
+) -> None:
+    project = _config(tmp_path, {
+        "providers": {"codex": "codex exec"}, "authorization": {"unattended_providers": ["codex"]},
+    })
+    assert read_provider_models(project, "codex", data) == (2, {"status": status, "model_ids": []})
 
 
 def _picks(rig: Rig, stage: str, count: int, implementer: str | None = None) -> list[str]:

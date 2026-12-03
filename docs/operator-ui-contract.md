@@ -635,6 +635,16 @@ and reports bounded IDs with `OPERATOR_SNAPSHOT_UNVERIFIED`. It reads the saved
 snapshot without launching a provider, contacting an account, writing project
 state, or changing routing. Interactive execution reports `SNAPSHOT_REQUIRED`.
 
+For Codex, pipe one saved [App Server `model/list` response](https://learn.chatgpt.com/docs/app-server#list-models-model-list)
+into `stagemesh --project PATH provider models --provider codex` with an explicit
+authorized Codex configuration. Supply the entire listing in one UTF-8 JSON
+response with `result.nextCursor` set to `null`. StageMesh reports only the
+`model` slugs in `result.data` with `OPERATOR_SNAPSHOT_UNVERIFIED`. A missing
+cursor or a string cursor reports `INCOMPLETE_SNAPSHOT`. Malformed and ambiguous
+responses report `INVALID_SNAPSHOT` and `AMBIGUOUS_SNAPSHOT`, respectively,
+without returning partial IDs. Both inspectors accept at most 32 KiB and
+100 model rows.
+
 ## Human-action queue snapshot
 
 `GET /api/v1/attention` uses `stagemesh.attention-queue/1`. It accepts no query
