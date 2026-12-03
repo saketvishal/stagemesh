@@ -32,10 +32,13 @@ from .provider_cooldown import (
     DEFAULT_FAILURE_COOLDOWN_SECONDS,
     DEFAULT_QUOTA_COOLDOWN_SECONDS,
     NO_PROGRESS_THRESHOLD,
+    PROVIDER_UNAVAILABLE,
     REPEATED_NO_PROGRESS,
     cleared_at,
     no_progress_streak,
+    record_provider_availability,
     retry_deadline,
+    unavailable_recovery_cutoff,
 )
 from .provider_events import CAPABILITY_EVIDENCE_MISSING, CAPABILITY_POLICY_VIOLATION
 from .provider_pause import is_provider_paused
@@ -82,18 +85,42 @@ POOL_EXHAUSTED_REASONS = (
 _CAPACITY_OUTCOMES = frozenset(
     {
         "quota_rate_limit",
-        "provider_unavailable",
+        PROVIDER_UNAVAILABLE,
         "authentication_failure",
         "transient_provider_failure",
         "provider_failure",
     }
 )
+_TEMPORARY_CAPACITY_OUTCOMES = frozenset({"quota_rate_limit", "transient_provider_failure", PROVIDER_TIMEOUT})
 TASK_ALREADY_SATISFIED = "task_already_satisfied"
 
 
 def provider_wide_outcomes() -> frozenset[str]:
     """Failure reasons that rest the provider for every task, not just the task that hit them."""
     return _CAPACITY_OUTCOMES | {REPEATED_NO_PROGRESS}
+
+
+def _failure_applies_to_stage(payload: dict[str, object], stage: str) -> bool:
+    recorded_stage = payload.get("stage")
+    return recorded_stage == stage or (
+        recorded_stage in (IMPLEMENT, REVIEW) and payload.get("reason") == "quota_rate_limit"
+    )
+
+
+def _last_answered_review(store: Store, task_id: str, provider: str, cleared: float) -> float:
+    rows = store.conn.execute(
+        "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
+        (PROVIDER_USED_EVENT, cleared),
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if (isinstance(payload, dict) and payload.get("stage") == REVIEW and payload.get("provider") == provider
+                and payload.get("task_id") == task_id and payload.get("outcome") == "ANSWERED"):
+            return float(row["created_at"])
+    return 0.0
 
 
 def _is_workspace_mutation_reason(reason: str | None) -> bool:
@@ -108,6 +135,13 @@ class Verdict:
 
     def to_dict(self) -> dict[str, object]:
         return {"provider": self.provider, "eligible": self.eligible, "reason": self.reason}
+
+
+@dataclass(frozen=True)
+class _RecentProviderFailure:
+    reason: str
+    detail: str
+    event_id: str
 
 
 class ProviderLog:
@@ -295,17 +329,20 @@ class ProviderPool:
                 verdicts.append(Verdict(name, False, f"missing_capability: does not support '{capability}'"))
             elif (capacity := stage_capacity(adapter, capability)) != CapacityKind.AVAILABLE:
                 verdicts.append(Verdict(name, False, _capacity_reason(adapter, capacity, capability)))
-            elif self.limiter is not None and self.limiter.cooling(name) is not None:
-                verdicts.append(Verdict(name, False, str(self.limiter.cooling(name))))
             else:
+                cooling = self.limiter.cooling(name) if self.limiter is not None else None
+                if cooling is not None and self.limiter is not None and self.limiter.temporary_retry_at(name) is None:
+                    verdicts.append(Verdict(name, False, cooling))
+                    continue
                 check_authority()
                 recent = self._recent_failure(store, stage, task_id, name)
-                if recent is not None and "provider_unavailable" in recent and stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
-                    from .provider_cooldown import clear_cooldown
-                    clear_cooldown(store, name, self.cooldown_seconds)
+                if recent is not None and recent.reason == PROVIDER_UNAVAILABLE and stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
+                    record_provider_availability(store, name, stage, recent.event_id)
                     recent = self._recent_failure(store, stage, task_id, name)
-                if recent is not None:
-                    verdicts.append(Verdict(name, False, recent))
+                if recent is not None and (cooling is None or recent.reason not in _TEMPORARY_CAPACITY_OUTCOMES):
+                    verdicts.append(Verdict(name, False, recent.detail))
+                elif cooling is not None:
+                    verdicts.append(Verdict(name, False, cooling))
                 elif (
                     self.require_live_acceptance
                     and (live := live_provider_readiness(store, name, capability, ttl_seconds=self.live_acceptance_ttl_seconds, adapter=adapter))[0] is False
@@ -333,27 +370,15 @@ class ProviderPool:
             for v in verdicts
         ]
 
-    def _recent_failure(self, store: Store, stage: str, task_id: str | None, provider: str) -> str | None:
+    def _recent_failure(self, store: Store, stage: str, task_id: str | None, provider: str) -> _RecentProviderFailure | None:
         now = time.time()
         cleared = cleared_at(store, provider)
         wide = provider_wide_outcomes()
-        recovered_at = 0.0
-        if stage == REVIEW and task_id is not None:
-            successes = store.conn.execute(
-                "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
-                (PROVIDER_USED_EVENT, cleared),
-            )
-            for success in successes:
-                try:
-                    payload = json.loads(success["payload"])
-                except (TypeError, ValueError):
-                    continue
-                if (isinstance(payload, dict) and payload.get("stage") == stage and payload.get("provider") == provider
-                        and payload.get("task_id") == task_id and payload.get("outcome") == "ANSWERED"):
-                    recovered_at = float(success["created_at"])
-                    break
+        recovered_at = _last_answered_review(store, task_id, provider, cleared) if stage == REVIEW and task_id is not None else 0.0
+        temporary: _RecentProviderFailure | None = None
         rows = store.conn.execute(
-            "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
+            "SELECT rowid AS sequence, id, payload, created_at FROM audit_events "
+            "WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
             (PROVIDER_FAILURE_EVENT, cleared),
         )
         for row in rows:
@@ -361,7 +386,7 @@ class ProviderPool:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 continue
-            if not isinstance(payload, dict) or payload.get("stage") != stage or payload.get("provider") != provider:
+            if not isinstance(payload, dict) or payload.get("provider") != provider or not _failure_applies_to_stage(payload, stage):
                 continue
             reason = str(payload.get("reason") or "provider_failure")
             if reason not in wide and reason != PROVIDER_TIMEOUT and row["created_at"] <= recovered_at:
@@ -373,14 +398,23 @@ class ProviderPool:
             retry_at = retry_deadline(payload, float(row["created_at"]), cooldown)
             if now >= retry_at:
                 continue
+            if reason == PROVIDER_UNAVAILABLE and row["sequence"] <= unavailable_recovery_cutoff(store, provider, stage):
+                continue
             if reason in wide:
-                return (
+                detail = (
                     f"provider_cooldown: {reason} {age}s ago (cooldown {int(cooldown)}s, {max(0, int(retry_at - now))}s left; "
                     f"clear: stagemesh cooldown clear {provider})"
                 )
-            if task_id is not None and payload.get("task_id") == task_id:
-                return f"recent_failure: {reason} {age}s ago (cooldown {int(cooldown)}s)"
-        return None
+            elif task_id is not None and payload.get("task_id") == task_id:
+                detail = f"recent_failure: {reason} {age}s ago (cooldown {int(cooldown)}s)"
+            else:
+                continue
+            failure = _RecentProviderFailure(reason, detail, str(row["id"]))
+            if reason not in _TEMPORARY_CAPACITY_OUTCOMES:
+                return failure
+            if temporary is None:
+                temporary = failure
+        return temporary
 
     def next_retry_at(self, store: Store, stage: str, task_id: str, implementer: str | None = None) -> float | None:
         """Earliest known temporary outage deadline for a usable provider in this task's pool.
@@ -389,8 +423,10 @@ class ProviderPool:
         capacity waits. A reviewer must still be independent when its capacity returns.
         """
         deadlines: dict[str, float] = {}
-        seen: set[str] = set()
-        shared: dict[str, float] = {}
+        blocked: set[str] = set()
+        recovered_at: dict[str, float] = {}
+        wide = provider_wide_outcomes()
+        now = time.time()
         if self.limiter is not None:
             for name in self.pool(stage):
                 adapter = self.adapters.get(name)
@@ -399,10 +435,12 @@ class ProviderPool:
                 if stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, self.adapters.get(implementer)):
                     continue
                 deadline = self.limiter.temporary_retry_at(name)
-                if deadline is not None:
-                    shared[name] = deadline
+                if deadline is not None and deadline > now:
+                    deadlines[name] = deadline
+                elif deadline is None and self.limiter.cooling(name) is not None:
+                    blocked.add(name)
         rows = store.conn.execute(
-            "SELECT payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at DESC, rowid DESC",
+            "SELECT rowid AS sequence, payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at DESC, rowid DESC",
             (PROVIDER_FAILURE_EVENT,),
         )
         for row in rows:
@@ -410,30 +448,39 @@ class ProviderPool:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 continue
-            if not isinstance(payload, dict) or payload.get("stage") != stage:
+            if not isinstance(payload, dict) or not _failure_applies_to_stage(payload, stage):
                 continue
             name = str(payload.get("provider", ""))
             reason = str(payload.get("reason", ""))
-            if (name in seen and name not in deadlines) or name not in self.pool(stage):
+            if name in blocked or name not in self.pool(stage):
                 continue
-            if row["created_at"] <= cleared_at(store, name):
+            cleared = cleared_at(store, name)
+            if row["created_at"] <= cleared:
                 continue
-            if payload.get("task_id") != task_id and reason not in _CAPACITY_OUTCOMES:
+            if payload.get("task_id") != task_id and reason not in wide:
                 continue
-            seen.add(name)
+            cooldown = _failure_cooldown_seconds(reason, self.cooldown_seconds)
+            deadline = retry_deadline(payload, float(row["created_at"]), cooldown)
+            if cooldown <= 0 or deadline <= now:
+                continue
+            if reason == PROVIDER_UNAVAILABLE and row["sequence"] <= unavailable_recovery_cutoff(store, name, stage):
+                continue
+            if stage == REVIEW and reason not in wide and reason != PROVIDER_TIMEOUT:
+                if name not in recovered_at:
+                    recovered_at[name] = _last_answered_review(store, task_id, name, cleared)
+                if row["created_at"] <= recovered_at[name]:
+                    continue
+            if reason not in _TEMPORARY_CAPACITY_OUTCOMES:
+                blocked.add(name)
+                deadlines.pop(name, None)
+                continue
             adapter = self.adapters.get(name)
             if adapter is None or STAGE_CAPABILITY[stage] not in adapter.capabilities or _stage_capacity(adapter, STAGE_CAPABILITY[stage]) != CapacityKind.AVAILABLE:
                 continue
             if stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, self.adapters.get(implementer)):
                 continue
-            if reason not in {"quota_rate_limit", "transient_provider_failure", PROVIDER_TIMEOUT}:
-                continue
-            cooldown = _failure_cooldown_seconds(reason, self.cooldown_seconds)
-            if cooldown <= 0:
-                continue
-            deadline = retry_deadline(payload, float(row["created_at"]), cooldown)
-            deadlines[name] = max(deadline, shared.pop(name, 0.0), deadlines.get(name, 0.0))
-        return min((*deadlines.values(), *shared.values()), default=None)
+            deadlines[name] = max(deadline, deadlines.get(name, 0.0))
+        return min(deadlines.values(), default=None)
 
     def record_failure(
         self,

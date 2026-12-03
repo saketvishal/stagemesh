@@ -18,6 +18,8 @@ from .persistence import Store
 from .redaction import sanitize_provider_output
 
 CLEARED_EVENT = "provider.cooldown_cleared"
+AVAILABILITY_RESTORED_EVENT = "provider.availability_restored"
+PROVIDER_UNAVAILABLE = "provider_unavailable"
 REPEATED_NO_PROGRESS = "repeated_no_progress"
 NO_PROGRESS_THRESHOLD = 3  # consecutive no-progress invocations by one provider before it is rested
 DEFAULT_QUOTA_COOLDOWN_SECONDS = 21600.0
@@ -46,6 +48,34 @@ def cleared_at(store: Store, provider: str) -> float:
     return latest
 
 
+def record_provider_availability(store: Store, provider: str, stage: str, failure_id: str) -> None:
+    """A usable CLI supersedes only the unavailable failures already observed for this stage."""
+    store.add_audit_event(AVAILABILITY_RESTORED_EVENT, {
+        "provider": provider, "stage": stage, "failure_id": failure_id,
+    })
+
+
+def unavailable_recovery_cutoff(store: Store, provider: str, stage: str) -> int:
+    """Resolve recovery receipts against their retained failure IDs and audit order."""
+    from .provider_pool import PROVIDER_FAILURE_EVENT
+
+    cutoff = 0
+    for row in store.conn.execute("SELECT payload FROM audit_events WHERE event_type=?", (AVAILABILITY_RESTORED_EVENT,)):
+        receipt = _loads(row["payload"])
+        failure_id = receipt.get("failure_id")
+        if receipt.get("provider") != provider or receipt.get("stage") != stage or not isinstance(failure_id, str):
+            continue
+        failure = store.conn.execute(
+            "SELECT rowid AS sequence, payload FROM audit_events WHERE id=? AND event_type=?",
+            (failure_id, PROVIDER_FAILURE_EVENT),
+        ).fetchone()
+        if failure is not None:
+            payload = _loads(failure["payload"])
+            if (payload.get("provider"), payload.get("stage"), payload.get("reason")) == (provider, stage, PROVIDER_UNAVAILABLE):
+                cutoff = max(cutoff, int(failure["sequence"]))
+    return cutoff
+
+
 def retry_deadline(payload: dict[str, Any], observed_at: float, cooldown_seconds: float) -> float:
     """Use a finite recorded deadline, otherwise retain the established bounded backoff."""
     value = payload.get("retry_at")
@@ -69,10 +99,12 @@ def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = 
     wide = provider_wide_outcomes()
     entries: dict[str, dict[str, Any]] = {}
     for row in store.conn.execute(
-        "SELECT payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at, rowid", (PROVIDER_FAILURE_EVENT,)
+        "SELECT rowid AS sequence, payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at, rowid",
+        (PROVIDER_FAILURE_EVENT,),
     ):
         payload = _loads(row["payload"])
         provider = str(payload.get("provider") or "")
+        stage = str(payload.get("stage") or "")
         reason = str(payload.get("reason") or "provider_failure")
         seen = float(row["created_at"])
         if not provider or reason not in wide or seen <= cleared_at(store, provider):
@@ -81,10 +113,12 @@ def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = 
         deadline = retry_deadline(payload, seen, cooldown)
         if cooldown <= 0 or deadline <= now:
             continue
+        if reason == PROVIDER_UNAVAILABLE and row["sequence"] <= unavailable_recovery_cutoff(store, provider, stage):
+            continue
         entry = entries.setdefault(provider, {"provider": provider, "first_seen": seen, "stages": set(), "retry_at": deadline})
         entry["failure_class"] = reason
         entry["last_seen"] = seen
-        entry["stages"].add(str(payload.get("stage") or ""))
+        entry["stages"].add(stage)
         entry["retry_at"] = max(entry["retry_at"], deadline)
         entry["last_error"] = sanitize_provider_output(
             payload.get("provider_output") or reason, 200
