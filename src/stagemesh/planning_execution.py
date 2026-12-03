@@ -1267,7 +1267,11 @@ def _write_new_bytes(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(temporary, path)
+        # Both operations refuse to replace an artifact published by a competing writer.
+        if os.name == "nt":
+            os.rename(temporary, path)
+        else:
+            os.link(temporary, path)
     except FileExistsError as exc:
         raise PlanningExecutionError(
             "planning_artifact_race", f"planning artifact appeared concurrently: {path.name}"
