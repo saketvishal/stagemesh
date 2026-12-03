@@ -619,7 +619,14 @@ fixed `PROVIDER_CONFIGURATION_UNAVAILABLE` condition with no derived detail.
 The shared browser/desktop UI loads this route only when the Providers view is
 opened. It provides local search, capability/posture filters and deterministic
 sorting while preserving the same bounded snapshot and visibly stale last-good
-behavior. It exposes no provider invocation or cooldown-clear control.
+behavior. The **Configured model pins** column displays `configured_model_pins`
+beside the model catalog. The column shows the configured model ID for each served
+stage and **Unknown** for a served stage without a safe, unambiguous pin. Older
+snapshots without the field also show **Unknown** for served stages. Recorded-only
+providers show **Not applicable**. Pins describe configuration intent. Availability
+and recorded invocation keep their own evidence. The view exposes no provider
+invocation or cooldown-clear control.
+
 ## Human-action queue snapshot
 
 `GET /api/v1/attention` uses `stagemesh.attention-queue/1`. It accepts no query
