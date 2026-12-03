@@ -1885,30 +1885,34 @@ def test_cli_default_report_path_is_auto_created(tmp_path: Path, monkeypatch: py
     assert len(reports) == 1
 
 
-def test_cli_plan_missing_github_source_leaves_explicit_report_unchanged(
+def test_cli_plan_missing_github_source_writes_only_an_explicit_report(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     runtime = tmp_path / ".stagemesh"
     runtime.mkdir()
-    (runtime / "config.json").write_text('{"github":{"owner":"fixture","repo":"fixture"}}', encoding="utf-8")
-    target = tmp_path / "chosen-report.json"
-    args = ["--project", str(tmp_path), "run-window", "--label", "fixture", "--report", str(target)]
+    config = runtime / "config.json"
+    original_config = '{"github":{"owner":"fixture","repo":"fixture"}}'
+    config.write_text(original_config, encoding="utf-8")
+    args = ["--project", str(tmp_path), "run-window", "--label", "fixture"]
 
     assert cli_module.main([*args, "--plan"]) == 2
     human = capsys.readouterr().out
     assert "[FAIL] task_sources" in human and "next: stagemesh init" in human
-    assert not target.exists()
-    original = b"existing caller report\n"
-    target.write_bytes(original)
+    assert list(runtime.iterdir()) == [config]
 
-    assert cli_module.main([*args, "--plan", "--json", "--verbose"]) == 2
+    target = tmp_path / "chosen-report.json"
+    target.write_text("previous report\n", encoding="utf-8")
+    report_args = [*args, "--json", "--report", str(target)]
+    assert cli_module.main([*report_args, "--plan", "--verbose"]) == 2
     preview = json.loads(capsys.readouterr().out)
     assert preview["preflight"][0]["name"] == "task_sources" and not preview["ok"]
-    assert target.read_bytes() == original
+    assert json.loads(target.read_text(encoding="utf-8")) == preview
+    assert list(runtime.iterdir()) == [config]
+    assert config.read_text(encoding="utf-8") == original_config
 
-    assert cli_module.main([*args, "--json"]) == 2
+    assert cli_module.main(report_args) == 2
     assert json.loads(capsys.readouterr().out) == preview
-    assert json.loads(target.read_bytes()) == preview
+    assert json.loads(target.read_text(encoding="utf-8")) == preview
 
 
 @pytest.mark.parametrize("strict", [False, True])

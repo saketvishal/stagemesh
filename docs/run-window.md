@@ -44,7 +44,7 @@ Use `--no-progress` to silence live events on stderr.
 | `--follow-up` | Off | Explicitly authorize ONE scheduled follow-up per delivery the window leaves pending (publication deferred, or a published PR waiting for hosted checks). It may publish unless `--no-pr`, and merge only when automatic merging was requested in this same command; it ends itself when delivered, blocked or expired, and removes its schedule. See `docs/reliable-delivery.md`. |
 | `--follow-up-interval` | `10m` | How often a scheduled follow-up wakes. |
 | `--follow-up-ttl` | `24h` | How long a follow-up may keep trying before it ends with one actionable blocker. |
-| `--report` | Auto-generated | Path to write the JSON report (defaults to `.stagemesh/reports/run-window/<timestamp>.json`, created automatically). |
+| `--report` | Auto-generated for execution | JSON report path. A plan refused for missing GitHub setup writes a report only when this path is specified. |
 
 ## Live Progress
 

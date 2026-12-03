@@ -2162,7 +2162,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     if missing_source is not None:
         payload = {"preflight": [missing_source], "would_run": [], "left_alone": {}, "ok": False}
         early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-        write_report = not args.plan
+        write_report = not args.plan or bool(args.report)
         if write_report:
             early_report.parent.mkdir(parents=True, exist_ok=True)
             early_report.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
