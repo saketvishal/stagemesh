@@ -78,9 +78,6 @@ def leave_review(token: Token[ReviewDispatch | None]) -> None:
 
 
 def reserve_review(store: Store, project: Path, task: str, candidate: str, command: JsonObject, *, adapter: object | None = None, launch_cwd: Path | None = None) -> DispatchIntent | None:
-    from .config import load_config
-    from .provider_acceptance import require_dispatch_readiness
-
     scope = _current.get()
     role = scope.role if scope is not None else 'REVIEW_NORMAL'
     inputs = current_review_inputs(store, project, task, candidate, role)
@@ -90,12 +87,26 @@ def reserve_review(store: Store, project: Path, task: str, candidate: str, comma
         raise OperationRefusal('operation_review_context_missing')
     if scope.pending is not None:
         raise OperationRefusal('operation_unknown')
-    require_independent_implementation_lineage(store, task, candidate, command)
-    ttl = load_config(project).live_acceptance_ttl_seconds
-    require_dispatch_readiness(store, str(command['provider']), "review", adapter=adapter, ttl_seconds=ttl, launch_cwd=launch_cwd)
+    require_review_dispatch_independence(store, project, task, candidate, command, adapter=adapter, launch_cwd=launch_cwd)
     scope.pending = reserve_attempt(store, inputs, claim_id=None, command=command)
     scope.cleanup_confirmed = False
     return scope.pending
+
+
+def require_review_dispatch_independence(
+    store: Store, project: Path, task: str, candidate: str, command: JsonObject,
+    *, adapter: object | None, launch_cwd: Path | None,
+) -> None:
+    """Check retained identity and exact readiness without reserving or invoking a provider."""
+    from .config import load_config
+    from .provider_acceptance import require_dispatch_readiness
+
+    require_independent_implementation_lineage(store, task, candidate, command)
+    ttl = load_config(project).live_acceptance_ttl_seconds
+    proof = require_dispatch_readiness(store, str(command['provider']), "review", adapter=adapter, ttl_seconds=ttl, launch_cwd=launch_cwd)
+    require_independent_implementation_lineage(store, task, candidate, command,
+        executable=proof.get("executable"), launch_executable=proof.get("launch_executable"),
+        linux_script_interpreter=proof.get("linux_script_interpreter"), require_executable=True)
 
 
 def note_review_cleanup() -> None:

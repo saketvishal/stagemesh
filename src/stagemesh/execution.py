@@ -583,6 +583,12 @@ class SubprocessExecutor(Executor):
                 return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code,
                     capacity_failure=exc.code.startswith("provider_qualification_"))
             try:
+                attempt_execution_id = lease.bind_before_launch(operation.execution_id if operation is not None else None)
+            except WorkspaceMutation:
+                if operation is not None:
+                    provider_operations.cancel_unstarted(store, operation, result=EXTERNAL_WORKSPACE_MUTATION)
+                raise
+            try:
                 proc = subprocess.Popen(
                     launch_command,
                     cwd=run_path,
@@ -608,13 +614,12 @@ class SubprocessExecutor(Executor):
             if operation is not None:
                 provider_operations.bind_process(store, operation, pid=ident.pid,
                     process_create_time=ident.create_time, boot_id=ident.boot_id, executable=ident.executable)
-                attempt_execution_id = operation.execution_id
             else:
-                attempt_execution_id = store.start_execution(
+                store.start_execution(
                     task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
                     pid=ident.pid, process_create_time=ident.create_time, boot_id=ident.boot_id, executable=ident.executable,
+                    execution_id=attempt_execution_id,
                 )
-            lease.bind_execution(attempt_execution_id)
             attempt_call = CallRecorder(store, task_id, "remediation" if remediation else "implementation", self.name)
             attempt_cleanup_confirmed = False
             try:

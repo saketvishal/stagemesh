@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -104,13 +105,21 @@ class LiveProviderSmokeResult:
         }
 
 
+@dataclass(frozen=True)
+class _ProviderCommandIdentity:
+    fingerprint: str
+    executable: str
+    launch_executable: str
+    linux_script_interpreter: str | None
+
+
 def provider_command_fingerprint(adapter: object, capability: str, *, launch_cwd: Path | None = None) -> str | None:
     """Bind readiness to exact stage argv, launch path, and executable bytes."""
     identity = _provider_command_identity(adapter, capability, launch_cwd)
-    return None if identity is None else identity[0]
+    return None if identity is None else identity.fingerprint
 
 
-def _provider_command_identity(adapter: object, capability: str, launch_cwd: Path | None) -> tuple[str, str, str] | None:
+def _provider_command_identity(adapter: object, capability: str, launch_cwd: Path | None) -> _ProviderCommandIdentity | None:
     command_for = getattr(adapter, "command_for", None)
     command = command_for(capability) if callable(command_for) else getattr(adapter, "command", None)
     if not isinstance(command, (tuple, list)) or not command or not command[0] or not all(
@@ -125,16 +134,43 @@ def _provider_command_identity(adapter: object, capability: str, launch_cwd: Pat
         target = Path(launch_path).resolve(strict=True)
         if not target.is_file():
             return None
+        interpreter = _linux_direct_script_interpreter(target) if sys.platform == "linux" else None
         executable_digest = _setup_executable_digest(target).hex()
+        interpreter_digest = _setup_executable_digest(interpreter).hex() if interpreter is not None else None
         if Path(launch_path).resolve(strict=True) != target:
+            return None
+        if sys.platform == "linux" and _linux_direct_script_interpreter(target) != interpreter:
             return None
     except (OSError, RuntimeError, ValueError):
         return None
     resolved = str(target)
     # Older fingerprints deliberately require requalification; never upgrade a PASS.
-    identity = {"version": 3, "capability": capability, "argv": list(command),
+    identity: dict[str, object] = {"version": 3, "capability": capability, "argv": list(command),
                 "executable": resolved, "launch_executable": launch_path, "executable_sha256": executable_digest}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), resolved, launch_path
+    if interpreter is not None:
+        identity["linux_script_interpreter"] = str(interpreter)
+        identity["linux_script_interpreter_sha256"] = interpreter_digest
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return _ProviderCommandIdentity(fingerprint, resolved, launch_path, str(interpreter) if interpreter is not None else None)
+
+
+def _linux_direct_script_interpreter(path: Path) -> Path | None:
+    """Resolve the kernel image for a bounded, direct Linux shebang."""
+    with path.open("rb") as stream:
+        header = stream.read(256)
+    if not header.startswith(b"#!"):
+        return None
+    line, newline, _ = header[2:].partition(b"\n")
+    fields = re.split(rb"[ \t\x00]", line.lstrip(b" \t"), maxsplit=1)
+    if not fields[0].startswith(b"/") or (len(header) == 256 and not newline and len(fields) == 1):
+        raise ValueError("Linux script interpreter identity unavailable")
+    interpreter = Path(os.fsdecode(fields[0])).resolve(strict=True)
+    if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
+        raise ValueError("Linux script interpreter identity unavailable")
+    with interpreter.open("rb") as stream:
+        if stream.read(2) == b"#!":
+            raise ValueError("nested Linux script interpreter identity unavailable")
+    return interpreter
 
 
 def _dispatch_executable(token: str, launch_cwd: Path | None) -> str | None:
@@ -198,19 +234,20 @@ def require_dispatch_readiness(
         raise OperationRefusal("provider_qualification_stale")
     identity = _provider_command_identity(adapter, capability, launch_cwd)
     fingerprints = payload.get("command_fingerprints")
-    if identity is None or not isinstance(fingerprints, dict) or fingerprints.get(capability) != identity[0]:
+    if identity is None or not isinstance(fingerprints, dict) or fingerprints.get(capability) != identity.fingerprint:
         raise OperationRefusal("provider_qualification_command_changed")
-    fingerprint, executable, launch_executable = identity
     try:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise OperationRefusal("provider_qualification_invalid") from exc
-    return {"version": 1, "provider": provider, "capability": capability,
-            "command_fingerprint": fingerprint, "acceptance_digest": hashlib.sha256(encoded.encode()).hexdigest(),
-            "executable": executable,
-            "launch_executable": launch_executable,
-            "checked_at": payload["checked_at"], "qualified_at": now, "ttl_seconds": ttl,
-            "status": "PASS", "permission": "NOT_VERIFIED", "session": "NOT_VERIFIED", "usage": "NOT_VERIFIED"}
+    result = {"version": 1, "provider": provider, "capability": capability,
+              "command_fingerprint": identity.fingerprint, "acceptance_digest": hashlib.sha256(encoded.encode()).hexdigest(),
+              "executable": identity.executable, "launch_executable": identity.launch_executable,
+              "checked_at": payload["checked_at"], "qualified_at": now, "ttl_seconds": ttl,
+              "status": "PASS", "permission": "NOT_VERIFIED", "session": "NOT_VERIFIED", "usage": "NOT_VERIFIED"}
+    if identity.linux_script_interpreter is not None:
+        result["linux_script_interpreter"] = identity.linux_script_interpreter
+    return result
 
 
 def _dispatch_acceptance_payload(store: Store, provider: str) -> dict[str, Any] | None:
@@ -259,6 +296,8 @@ def record_dispatch_qualification(
         if capability == "review":
             independence = require_independent_implementation_lineage(
                 store, reserved["task_id"], reserved["inputs"]["candidate_sha"], reserved["command"],
+                executable=proof.get("executable"), launch_executable=proof.get("launch_executable"),
+                linux_script_interpreter=proof.get("linux_script_interpreter"), require_executable=True,
             )
         payload = {**proof, "task_id": reserved["task_id"], "inputs": reserved["inputs"],
                    "intent_digest": intent.intent_digest, "execution_id": intent.execution_id,

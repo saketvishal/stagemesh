@@ -11,6 +11,10 @@ from stagemesh.review import Reviewer
 from stagemesh.review_identity import command_snapshot, implementation_identity
 
 
+def review_rig(*args, **kwargs):
+    return Rig(*args, distinct_executables=True, **kwargs)
+
+
 def bind_review_inputs(monkeypatch, rig):
     def current(store, project, task, candidate, role):
         bound = store.contract_binding(task, candidate) or store.task_contract(task)
@@ -29,7 +33,7 @@ def events(store, event='provider.operation'):
 def test_governed_review_requires_own_stage_readiness_before_intent(tmp_path, monkeypatch, role):
     from stagemesh.provider_operations import OperationRefusal
 
-    rig = Rig(tmp_path, {'impl': 'ok', 'reviewer': 'ok'}, pools={IMPLEMENT: ('impl',), REVIEW: ('reviewer',)})
+    rig = review_rig(tmp_path, {'impl': 'ok', 'reviewer': 'ok'}, pools={IMPLEMENT: ('impl',), REVIEW: ('reviewer',)})
     try:
         rig.tick(3)
         candidate = rig.store.latest_candidate(TASK)['sha']
@@ -50,7 +54,7 @@ def test_governed_review_requires_own_stage_readiness_before_intent(tmp_path, mo
 
 @pytest.mark.parametrize("conflict", ["provider", "command", "unverified_implementation"])
 def test_governed_review_refuses_unverified_independence_before_reservation(tmp_path, monkeypatch, conflict):
-    rig = Rig(tmp_path, {"impl": "ok", "reviewer": "ok"}, pools={IMPLEMENT: ("impl",), REVIEW: ("reviewer",)})
+    rig = review_rig(tmp_path, {"impl": "ok", "reviewer": "ok"}, pools={IMPLEMENT: ("impl",), REVIEW: ("reviewer",)})
     try:
         rig.tick(3)
         candidate = rig.store.latest_candidate(TASK)["sha"]
@@ -78,7 +82,7 @@ def test_governed_review_refuses_unverified_independence_before_reservation(tmp_
 
 
 def test_review_fallback_shares_two_starts_and_preserves_original_candidate(tmp_path, monkeypatch):
-    rig = Rig(tmp_path, {'impl':'ok','r1':'review-rate-limit','r2':'review-rate-limit','r3':'ok'},
+    rig = review_rig(tmp_path, {'impl':'ok','r1':'review-rate-limit','r2':'review-rate-limit','r3':'ok'},
               pools={IMPLEMENT:('impl',), REVIEW:('r1','r2','r3')})
     bind_review_inputs(monkeypatch, rig)
     try:
@@ -94,7 +98,7 @@ def test_review_fallback_shares_two_starts_and_preserves_original_candidate(tmp_
 
 
 def test_malformed_review_is_failed_before_fallback_and_valid_result_terminalizes_once(tmp_path, monkeypatch):
-    rig = Rig(tmp_path, {'impl':'ok','r1':'malformed-review','r2':'ok'},
+    rig = review_rig(tmp_path, {'impl':'ok','r1':'malformed-review','r2':'ok'},
               pools={IMPLEMENT:('impl',), REVIEW:('r1','r2')})
     bind_review_inputs(monkeypatch, rig)
     try:
@@ -107,7 +111,7 @@ def test_malformed_review_is_failed_before_fallback_and_valid_result_terminalize
 
 
 def test_normal_and_adverse_review_have_separate_code_owned_operations(tmp_path, monkeypatch):
-    rig = Rig(tmp_path, {'impl':'ok','normal':'ok','adverse':'ok'},
+    rig = review_rig(tmp_path, {'impl':'ok','normal':'ok','adverse':'ok'},
               pools={IMPLEMENT:('impl',), REVIEW:('normal','adverse')})
     bind_review_inputs(monkeypatch, rig)
     rig.coordinator.reviewer=Reviewer(review_pool=rig.pool, require_independent=True, separate_roles=True,
@@ -125,13 +129,18 @@ def test_normal_and_adverse_review_have_separate_code_owned_operations(tmp_path,
         assert {row['intent_digest'] for row in qualifications} == {row['digest'] for row in intents}
         assert {row['provider'] for row in qualifications} == {'normal', 'adverse'}
         assert all(row['implementation_identity']['provider'] == 'impl' for row in qualifications)
+        for row in qualifications:
+            proof = row['implementation_identity']
+            assert len(proof['executable_origins']) == 1
+            assert proof['reviewer_executable'] not in proof['executable_origins'][0]['executables']
+            assert proof['account_identity'] == proof['publisher_identity'] == 'NOT_VERIFIED'
         assert all(row['status']=='SUCCEEDED' for row in events(rig.store) if row['event']=='terminal')
     finally:
         rig.store.close()
 
 
 def test_direct_governed_review_without_code_owned_role_context_cannot_launch(tmp_path, monkeypatch):
-    rig=Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig=review_rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     rig.tick(3)
     bind_review_inputs(monkeypatch,rig)
     candidate=rig.store.latest_candidate(TASK)['sha']
@@ -147,7 +156,7 @@ def test_direct_governed_review_without_code_owned_role_context_cannot_launch(tm
 
 def test_review_intent_survives_interrupt_before_launch_and_context_is_reset(tmp_path, monkeypatch):
     from stagemesh.queue_control import OperatorStopRequested
-    rig=Rig(tmp_path, {'impl':'ok','reviewer':'ok'},pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig=review_rig(tmp_path, {'impl':'ok','reviewer':'ok'},pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     rig.tick(3)
     bind_review_inputs(monkeypatch,rig)
     def cut(*args,**kwargs):
@@ -165,7 +174,7 @@ def test_review_intent_survives_interrupt_before_launch_and_context_is_reset(tmp
 
 
 def test_missing_executable_does_not_consume_started_review_budget(tmp_path, monkeypatch):
-    rig = Rig(tmp_path, {'impl':'ok','r1':'ok','r2':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('r1','r2')})
+    rig = review_rig(tmp_path, {'impl':'ok','r1':'ok','r2':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('r1','r2')})
     rig.tick(3)
     bind_review_inputs(monkeypatch, rig)
     launch = providers._launch_provider_process
@@ -185,7 +194,7 @@ def test_missing_executable_does_not_consume_started_review_budget(tmp_path, mon
 
 
 def test_successful_review_cannot_run_again_with_same_inputs(tmp_path, monkeypatch):
-    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig = review_rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     bind_review_inputs(monkeypatch, rig)
     try:
         rig.tick(4)
@@ -199,7 +208,7 @@ def test_successful_review_cannot_run_again_with_same_inputs(tmp_path, monkeypat
 
 def test_successful_review_evidence_is_owned_by_successful_operation_execution(tmp_path, monkeypatch):
     from stagemesh.objective_delivery import _execution
-    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig = review_rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     bind_review_inputs(monkeypatch, rig)
     try:
         rig.tick(4)
@@ -213,7 +222,7 @@ def test_successful_review_evidence_is_owned_by_successful_operation_execution(t
 
 @pytest.mark.parametrize('cut', ['before_evidence', 'after_evidence', 'terminal'])
 def test_review_publication_failure_rolls_back_success_and_allows_bounded_retry(tmp_path, monkeypatch, cut):
-    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig = review_rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     rig.tick(3)
     bind_review_inputs(monkeypatch, rig)
     candidate = rig.store.latest_candidate(TASK)['sha']
@@ -248,7 +257,7 @@ def test_review_publication_failure_rolls_back_success_and_allows_bounded_retry(
 
 def test_unconfirmed_review_child_retains_operation_and_workspace(tmp_path, monkeypatch):
     from stagemesh.queue_control import OperatorStopRequested
-    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig = review_rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     rig.tick(3)
     bind_review_inputs(monkeypatch, rig)
     children = []
@@ -277,7 +286,7 @@ def test_review_wrappers_cannot_discard_protected_operation_context(tmp_path, mo
     from stagemesh.autonomy.review_adapter import ScopedReviewAdapter
     from stagemesh.autonomy.supervisor import Supervisor
     from stagemesh.providers import RuntimeReviewAdapter
-    rig = Rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
+    rig = review_rig(tmp_path, {'impl':'ok','reviewer':'ok'}, pools={IMPLEMENT:('impl',),REVIEW:('reviewer',)})
     rig.tick(3)
     bind_review_inputs(monkeypatch, rig)
     candidate = rig.store.latest_candidate(TASK)['sha']
@@ -316,3 +325,35 @@ def test_reservation_rejects_prior_recorded_implementation_contributor(tmp_path,
         finally:
             review_ops.leave_review(token)
         assert store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0] == count
+
+
+@pytest.mark.parametrize('role', ['normal', 'adverse'])
+@pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
+def test_reservation_rejects_recorded_executable_collision(tmp_path, monkeypatch, role, origin):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from test_distinct_review_roles import recorded_repair_lineage
+    from test_provider_operations import inputs
+
+    from stagemesh import config, provider_acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        monkeypatch.setattr(provider_review_operations, 'current_review_inputs', lambda *args: inputs('REVIEW_NORMAL', candidate_sha='e' * 40))
+        monkeypatch.setattr(config, 'load_config', lambda *args: SimpleNamespace(live_acceptance_ttl_seconds=60))
+        resolutions = []
+        def readiness(*args, **kwargs):
+            resolutions.append(True)
+            return {'executable': str(tmp_path / (origin + '.exe'))}
+        monkeypatch.setattr(provider_acceptance, 'require_dispatch_readiness', readiness)
+        before = list(store.conn.iterdump())
+        token = provider_review_operations.enter_review(store, tmp_path, '1', 'e' * 40, role)
+        try:
+            with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+                provider_review_operations.reserve_review(store, tmp_path, '1', 'e' * 40,
+                    command_snapshot('different', ['different', '--review-model']))
+        finally:
+            provider_review_operations.leave_review(token)
+        assert resolutions == [True]
+        assert list(store.conn.iterdump()) == before

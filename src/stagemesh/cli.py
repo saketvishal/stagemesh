@@ -2574,13 +2574,33 @@ def command_activity_periods(args: argparse.Namespace) -> int:
 
 
 def command_efficiency(args: argparse.Namespace) -> int:
-    from .efficiency import efficiency_report, format_efficiency
+    from .efficiency import (
+        ObservationError,
+        efficiency_report,
+        format_efficiency,
+        import_operator_observation,
+    )
 
     project = Path(args.project).resolve()
+    observation = args.import_observation
+    if observation is not None and args.task is not None:
+        return _observation_import_result("TASK_SCOPE_UNSUPPORTED", args.json, failed=True)
     store = Store(db_path(project))
     store.migrate()
     try:
-        report = efficiency_report(store, args.task)
+        try:
+            providers = set(load_config(project).provider_commands) if args.task is None else None
+        except (OSError, ValueError):
+            if observation is not None:
+                return _observation_import_result("PROVIDER_CONFIG_UNAVAILABLE", args.json, failed=True)
+            providers = set()
+        if observation is not None:
+            try:
+                result = import_operator_observation(store, Path(observation), providers or set())
+            except ObservationError as exc:
+                return _observation_import_result(str(exc), args.json, failed=True)
+            return _observation_import_result(result, args.json)
+        report = efficiency_report(store, args.task, observation_providers=providers)
     finally:
         store.close()
     if args.json:
@@ -2588,6 +2608,16 @@ def command_efficiency(args: argparse.Namespace) -> int:
     else:
         print("\n".join(format_efficiency(report)))
     return 0
+
+
+def _observation_import_result(result: str, as_json: bool, *, failed: bool = False) -> int:
+    if as_json:
+        print(json.dumps({"status": "REJECTED" if failed else result, **({"code": result} if failed else {})}))
+    elif failed:
+        print(f"observation import rejected ({result})", file=sys.stderr)
+    else:
+        print(f"observation {result.lower().replace('_', ' ')}")
+    return 1 if failed else 0
 
 
 def command_follow_up(args: argparse.Namespace) -> int:
@@ -6917,6 +6947,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     efficiency.add_argument("--task", action="append", help="Limit to this task (repeatable)")
     efficiency.add_argument("--json", action="store_true")
+    efficiency.add_argument("--import-observation", metavar="PATH", help="Record one operator usage observation")
     efficiency.set_defaults(func=command_efficiency)
     queue = sub.add_parser("queue", help="Inspect and reconcile the StageMesh task queue without starting work")
     queue_sub = queue.add_subparsers(dest="queue_command", required=True)

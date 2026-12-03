@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from stagemesh.config import ConfigValidationError, load_config
 from stagemesh.diagnosis import DiagnosisPolicy
 from stagemesh.domain import EvidenceKind, EvidenceStatus, TaskStatus
 from stagemesh.efficiency import (
+    OPERATOR_OBSERVATION,
     PROVIDER_CALL,
     BudgetPolicy,
     Usage,
@@ -34,6 +36,7 @@ from stagemesh.efficiency import (
     equivalent_failure_streak,
     extract_usage,
     failure_class,
+    import_operator_observation,
     provider_calls,
     record_provider_call,
     usage_totals,
@@ -44,6 +47,188 @@ from stagemesh.providers import RuntimeCommandAdapter
 from stagemesh.run_ready import RunSummary, drive_task
 
 PY = sys.executable
+
+
+@pytest.fixture
+def observation_cli(tmp_path: Path, capsys):
+    project = tmp_path / "project"
+    config = project / ".stagemesh" / "config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"providers": {"fixture": "fixture-command"}}), encoding="utf-8")
+    path = tmp_path / "observation.json"
+
+    def run(*args: str) -> tuple[int, dict]:
+        code = cli_module.main(["--project", str(project), "efficiency", "--json", *args])
+        captured = capsys.readouterr()
+        assert not captured.err
+        return code, json.loads(captured.out)
+
+    def enter(value: dict | str, *args: str) -> tuple[int, dict]:
+        path.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+        return run("--import-observation", str(path), *args)
+
+    return project, config, run, enter
+
+
+def _observation(number: int = 1, **overrides) -> dict:
+    return {
+        "version": 1, "kind": "subscription_spend", "provider": "fixture",
+        "entry_id": f"{number:032x}", "observed_at": "2026-01-01T00:00:00Z",
+        "citation_digest": "a" * 64, "supersedes": None,
+        "value": {"amount": "12.34", "currency": "USD", "period_start": "2026-01-01", "period_end": "2026-02-01"},
+        **overrides,
+    }
+
+
+def test_operator_observations_store_exact_decimal_and_describe_only_current_heads(observation_cli) -> None:
+    project, _config, report, enter = observation_cli
+    original = _observation()
+    correction = _observation(2, supersedes=original["entry_id"], value={**original["value"], "amount": "0"})
+    assert enter(original) == (0, {"status": "IMPORTED"})
+    assert enter(correction) == (0, {"status": "IMPORTED"})
+    assert enter(original) == (0, {"status": "ALREADY_IMPORTED"})
+    assert enter(_observation(3, supersedes=original["entry_id"]))[1]["code"] == "INVALID_SUPERSESSION"
+    assert enter(_observation(2))[1]["code"] == "ENTRY_CONFLICT"
+
+    result = report()[1]
+    (item,) = result["operator_observations"]["entries"]
+    assert item["observation"] == {**correction, "provenance": "OPERATOR_INPUT"}
+    assert result["totals"]["usage"]["costs"] == []
+    assert "operator_observations" not in report("--task", "missing")[1]
+    reopened = Store(cli_module.db_path(project))
+    try:
+        assert [r["observation"] for r in _events(reopened, OPERATOR_OBSERVATION)] == [original, correction]
+    finally:
+        reopened.close()
+
+
+def test_operator_observations_enforce_periods_and_do_not_fall_back_after_expiry(observation_cli) -> None:
+    _project, config, report, enter = observation_cli
+    original = _observation()
+    assert enter(original)[0] == 0
+    overlap = _observation(2, value={**original["value"], "period_start": "2026-01-15", "period_end": "2026-02-15"})
+    assert enter(overlap)[1]["code"] == "OVERLAPPING_PERIOD"
+    assert enter(_observation(2, value={**original["value"], "period_start": "2026-02-01", "period_end": "2026-03-01"}))[0] == 0
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    observed = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    active = _observation(3, kind="quota_snapshot", observed_at=observed, value={
+        "remaining": "23.75", "unit": "percent",
+        "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+    })
+    assert enter(active)[0] == 0
+    quota, *_spend = report()[1]["operator_observations"]["entries"]
+    assert quota["observation"]["value"]["remaining"] == "23.75"
+    expired = _observation(4, kind="quota_snapshot", observed_at=observed, supersedes=active["entry_id"], value={
+        **active["value"], "expires_at": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+    })
+    assert enter(expired)[0] == 0
+    quota, *_spend = report()[1]["operator_observations"]["entries"]
+    assert quota["state"] == "UNKNOWN" and quota["observation"] is None
+    config.write_text('{"providers": {}}', encoding="utf-8")
+    observations = report()[1]["operator_observations"]
+    assert observations["state"] == "UNKNOWN"
+    assert all(item["observation"] is None for item in observations["entries"])
+    assert enter(original)[1]["code"] == "UNKNOWN_PROVIDER"
+
+
+def test_operator_observations_use_the_exact_registered_provider_name(observation_cli) -> None:
+    _project, config, report, enter = observation_cli
+    config.write_text(json.dumps({"providers": {"Fixture.A-é": "fixture-command"}}), encoding="utf-8")
+    assert enter(_observation(provider="fixture.a-é"))[1]["code"] == "UNKNOWN_PROVIDER"
+    assert enter(_observation(provider="Fixture.A-é")) == (0, {"status": "IMPORTED"})
+    (item,) = report()[1]["operator_observations"]["entries"]
+    assert item["observation"]["provider"] == "Fixture.A-é"
+
+
+def test_operator_observations_preserve_exact_amount_within_file_bound(observation_cli) -> None:
+    _project, _config, report, enter = observation_cli
+    original = _observation()
+    amount = "8" * 90 + ".009"
+    original["value"]["amount"] = amount
+    assert enter(original)[0] == 0
+    (item,) = report()[1]["operator_observations"]["entries"]
+    assert item["observation"]["value"]["amount"] == amount
+
+
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [
+        (_observation(version=True), "INVALID_VERSION"),
+        (_observation(observed_at="2026-02-30T00:00:00Z"), "INVALID_VALUE"),
+        (_observation(citation_digest="input that must stay private"), "INVALID_VALUE"),
+        (_observation(provider="sk-privatevalue"), "REDACTION_REQUIRED"),
+        (_observation(unexpected="input that must stay private"), "INVALID_FIELDS"),
+        (_observation(value={"amount": "0.00", "currency": "USD", "period_start": "2026-01-01", "period_end": "2026-01-02"}), "INVALID_VALUE"),
+        ('{"value":{"remaining":"1","remaining":"2"}}', "DUPLICATE_FIELD"),
+        (" " * 8193, "INPUT_LIMIT"),
+        ("[" * 1500, "INVALID_JSON"),
+    ],
+)
+def test_operator_observation_rejections_are_fixed_codes(observation_cli, value, code) -> None:
+    _project, _config, report, enter = observation_cli
+    assert enter(value) == (1, {"status": "REJECTED", "code": code})
+    assert report()[1]["operator_observations"] == {"state": "UNKNOWN", "entries": []}
+
+
+def test_operator_observation_history_corruption_hides_previous_values(observation_cli) -> None:
+    project, _config, report, enter = observation_cli
+    assert enter(_observation(), "--task", "missing")[1]["code"] == "TASK_SCOPE_UNSUPPORTED"
+    assert enter(_observation())[0] == 0
+    store = Store(cli_module.db_path(project))
+    try:
+        with store.conn:
+            store.conn.execute("UPDATE audit_events SET payload=? WHERE event_type=?", ("private invalid data", OPERATOR_OBSERVATION))
+    finally:
+        store.close()
+    assert report()[1]["operator_observations"] == {"state": "UNKNOWN", "entries": []}
+    assert enter(_observation(2))[0] == 1
+
+
+def test_operator_observation_missing_current_receipt_does_not_restore_superseded_value(observation_cli) -> None:
+    project, _config, report, enter = observation_cli
+    original = _observation()
+    correction = _observation(2, supersedes=original["entry_id"], value={**original["value"], "amount": "1"})
+    latest = _observation(3, supersedes=correction["entry_id"], value={**original["value"], "amount": "0"})
+    assert enter(original)[0] == enter(correction)[0] == enter(latest)[0] == 0
+    store = Store(cli_module.db_path(project))
+    try:
+        with store.conn:
+            store.conn.execute(
+                "DELETE FROM audit_events WHERE rowid > (SELECT rowid FROM audit_events WHERE event_type=? "
+                "AND json_extract(payload, '$.observation.entry_id')=?)",
+                (OPERATOR_OBSERVATION, original["entry_id"]),
+            )
+    finally:
+        store.close()
+    assert report()[1]["operator_observations"] == {"state": "UNKNOWN", "entries": []}
+    assert enter(original)[0] == 1
+
+
+def test_operator_observation_replay_is_atomic_across_store_connections(observation_cli, tmp_path: Path) -> None:
+    project, _config, report, _enter = observation_cli
+    report()
+    db = cli_module.db_path(project)
+    path = tmp_path / "same-entry.json"
+    path.write_text(json.dumps(_observation()), encoding="utf-8")
+    start = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def submit() -> None:
+        session = Store(db)
+        try:
+            start.wait(timeout=5)
+            outcomes.append(import_operator_observation(session, path, {"fixture"}))
+        finally:
+            session.close()
+
+    threads = [threading.Thread(target=submit) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert sorted(outcomes) == ["ALREADY_IMPORTED", "IMPORTED"]
+    assert len(report()[1]["operator_observations"]["entries"]) == 1
 
 
 def _events(store: Store, event_type: str) -> list[dict]:
@@ -119,6 +304,34 @@ def test_turn_costs_sum_only_when_every_turn_reports_the_same_currency() -> None
 
     assert extract_usage(same) == Usage(None, None, None, 3, "0.30", "USD", "m")
     assert extract_usage(mixed).cost_amount is None
+
+
+def test_provider_cost_sums_preserve_precision_across_turns_and_invocations() -> None:
+    large = "9876543210987654321098765432101234567890.1234"
+    small = "0.000000000000000000000000000000000000005"
+    expected = "9876543210987654321098765432101234567890.123400000000000000000000000000000000005"
+    records = [
+        {"type": "turn.completed", "usage": {"cost": {"amount": amount, "currency": "USD"}}}
+        for amount in (large, small)
+    ]
+    receipt = extract_usage("\n".join(json.dumps(record) for record in records))
+    assert receipt.cost_amount == expected
+    calls = [{"usage": Usage(cost_amount=amount, cost_currency="USD").to_dict()} for amount in (large, small)]
+    assert usage_totals(calls)["costs"] == [{"currency": "USD", "amount": expected}]
+
+
+def test_a_large_turn_rollup_remains_an_exact_reported_cost() -> None:
+    amounts = ("9" * 80, "0." + "0" * 76 + "1")
+    records = [
+        {"type": "turn.completed", "usage": {"cost": {"amount": amount, "currency": "USD"}}}
+        for amount in amounts
+    ]
+    receipt = extract_usage("\n".join(json.dumps(record) for record in records))
+    exact = amounts[0] + amounts[1][1:]
+    assert receipt.cost_amount == exact
+    totals = usage_totals([{"usage": receipt.to_dict()}])
+    assert totals["cost_calls_reporting"] == 1
+    assert totals["costs"] == [{"currency": "USD", "amount": exact}]
 
 
 def test_totals_count_only_reported_calls_and_say_how_many_were_unknown() -> None:

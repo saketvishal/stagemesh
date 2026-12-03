@@ -233,7 +233,39 @@ def _legacy_receipt(store, current, event, artifact, plan_hash):
     return {"event_id": row["id"], "receipt": data, "execution": dict(execution)}
 
 
-def _legacy_value(store, current, plan, challenge):
+def _legacy_workload_selections(
+    store: Store, current: OperationInputs, planner_receipt_id: str, planner_started_at: float,
+    retained: list[JsonObject] | None,
+) -> list[JsonObject]:
+    """Check all observations and keep the original pre-execution receipt identities."""
+    rows = store.conn.execute(
+        "SELECT selection.id, selection.payload, selection.created_at, "
+        "selection.rowid < planner.rowid AS before_planner "
+        "FROM audit_events AS selection JOIN audit_events AS planner ON planner.id=? "
+        "WHERE selection.event_type='workload_preflight.selection' "
+        "AND json_extract(CASE WHEN json_valid(selection.payload) THEN selection.payload ELSE '{}' END, '$.task_id')=? "
+        "ORDER BY selection.created_at, selection.rowid",
+        (planner_receipt_id, current.task_id),
+    )
+    evidence = {}
+    for row in rows:
+        data = json.loads(row["payload"], object_pairs_hook=_unique)
+        if _digest(data) != current.workload_digest:
+            raise OperationRefusal("planning_legacy_workload_unproven")
+        if row["before_planner"] and row["created_at"] <= planner_started_at:
+            evidence[row["id"]] = {"event_id": row["id"], "payload": data}
+    if current.workload_digest is not None and not evidence:
+        raise OperationRefusal("planning_legacy_workload_unproven")
+    if retained is None:
+        return list(evidence.values())
+    ids = {row["event_id"] for row in retained}
+    verified = [value for key, value in evidence.items() if key in ids]
+    if (current.workload_digest is not None and not verified) or verified != retained:
+        raise OperationRefusal("planning_legacy_workload_unproven")
+    return verified
+
+
+def _legacy_value(store, current, plan, challenge, *, retained_selections=None):
     frozen_plan, frozen_challenge = freeze_planning_spec(plan), freeze_planning_challenge(challenge)
     if (current.role != "CHALLENGER" or current.approval_digest is not None
             or current.candidate_sha != current.baseline_sha
@@ -251,15 +283,9 @@ def _legacy_value(store, current, plan, challenge):
             or set(left["alias_digests"]) & set(right["alias_digests"])
             or planner["execution"]["updated_at"] > challenger["execution"]["started_at"]):
         raise OperationRefusal("planning_roles_not_independent")
-    selections = []
-    for row in store.task_audit_events("workload_preflight.selection", current.task_id):
-        data = json.loads(row["payload"], object_pairs_hook=_unique)
-        if (_digest(data) != current.workload_digest
-                or row["created_at"] > planner["execution"]["started_at"]):
-            raise OperationRefusal("planning_legacy_workload_unproven")
-        selections.append({"event_id": row["id"], "payload": data})
-    if current.workload_digest is not None and not selections:
-        raise OperationRefusal("planning_legacy_workload_unproven")
+    selections = _legacy_workload_selections(
+        store, current, planner["event_id"], planner["execution"]["started_at"], retained_selections,
+    )
     value = {"version": 1, "task_id": current.task_id, "inputs": _raw_inputs(current),
              "plan": {k: v for k, v in json.loads(frozen_plan.canonical_json).items() if k != "version"},
              "challenge": json.loads(frozen_challenge.canonical_json),
@@ -276,7 +302,9 @@ def _legacy_imports(store, task):
             if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
                 raise ValueError("legacy version")
             current = _input(value["inputs"])
-            if value != _legacy_value(store, current, value["plan"], value["challenge"]):
+            if value != _legacy_value(
+                store, current, value["plan"], value["challenge"], retained_selections=value["selections"],
+            ):
                 raise ValueError("legacy evidence changed")
             if current.task_id != task or any(_same_authority(_input(v["inputs"]), current) for v in values):
                 raise ValueError("duplicate authority")
@@ -289,13 +317,15 @@ def _legacy_imports(store, task):
 def prepare_legacy_migration(store, current, plan, challenge):
     """Retain genuine historical evidence, never synthesize a historical operation intent."""
     with store.conn.atomic():
+        old = [item for item in _legacy_imports(store, current.task_id)
+               if _same_authority(_input(item["inputs"]), current)]
         try:
-            value = _legacy_value(store, current, plan, challenge)
+            value = _legacy_value(
+                store, current, plan, challenge, retained_selections=old[0]["selections"] if old else None,
+            )
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
             raise OperationRefusal("planning_legacy_proof_invalid") from exc
         history = _history(store)
-        old = [item for item in _legacy_imports(store, current.task_id)
-               if _same_authority(_input(item["inputs"]), current)]
         if old:
             if old != [value]:
                 raise OperationRefusal("planning_migration_exhausted")

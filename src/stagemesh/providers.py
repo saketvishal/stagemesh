@@ -502,6 +502,12 @@ class RuntimeCommandAdapter:
                 return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code,
                     capacity_failure=exc.code.startswith("provider_qualification_"))
             try:
+                bound_execution_id = lease.bind_before_launch(operation.execution_id if operation is not None else None)
+            except WorkspaceMutation:
+                if operation is not None:
+                    provider_operations.cancel_unstarted(store, operation, result=EXTERNAL_WORKSPACE_MUTATION)
+                raise
+            try:
                 attempt_proc, temporary_settings = _launch_provider_process(
                     launch_command,
                     run_path,
@@ -542,7 +548,7 @@ class RuntimeCommandAdapter:
                     attempt_execution_id = store.start_execution(
                         task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
                         pid=identity.pid, process_create_time=identity.create_time, boot_id=identity.boot_id,
-                        executable=identity.executable,
+                        executable=identity.executable, execution_id=bound_execution_id,
                     )
                 store.add_audit_event(
                     "agent_policy.activated",
@@ -559,7 +565,6 @@ class RuntimeCommandAdapter:
                 _record_capability_activations(
                     store, task_id, self.name, "IMPLEMENT", capability_audit
                 )
-                lease.bind_execution(attempt_execution_id)
                 attempt_call = CallRecorder(store, task_id, purpose, self.name)
                 out, err, attempt_timed_out = communicate_bounded(
                     attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds)

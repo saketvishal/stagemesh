@@ -516,10 +516,120 @@ def _execute_composed_planning(project, task, store, reopen, monkeypatch):
     assert len(list(store.task_audit_events("planning.challenge_produced", task))) == 1
 
 
-@pytest.mark.parametrize("executed_planning", [False, True], ids=["seeded-planning", "executed-planning"])
-def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path, monkeypatch, executed_planning):
-    """No live providers or hosting writes; planner subprocesses are synthetic."""
+def _execute_composed_implementation(project, task, store, inputs, adapter, command, monkeypatch):
     import json
+
+    from stagemesh import provider_operations, providers
+    from stagemesh.domain import ExecutionStatus
+
+    launch = providers._launch_provider_process
+    observed = []
+
+    def inspect_and_launch(*args, **kwargs):
+        assert not store.conn.in_transaction
+        observer = Store(store.db_path)
+        try:
+            intents = [json.loads(row["payload"]) for row in observer.task_audit_events(provider_operations.EVENT, task)]
+            intent, = [row for row in intents if row["event"] == "intent" and row["inputs"]["role"] == "IMPLEMENT"]
+            qualification, = [json.loads(row["payload"]) for row in observer.task_audit_events("provider.dispatch_qualification", task)]
+            assert qualification["intent_digest"] == intent["digest"]
+            assert qualification["execution_id"] == intent["execution_id"]
+            assert intent["command"] == command
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+                provider_operations.reserve_attempt(observer, inputs, claim_id=None, command=command)
+            observed.append(provider_operations.DispatchIntent(
+                intent["operation_digest"], intent["digest"], intent["execution_id"], intent["attempt"],
+            ))
+        finally:
+            observer.close()
+        return launch(*args, **kwargs)
+
+    with monkeypatch.context() as boundary:
+        boundary.setattr(providers, "_launch_provider_process", inspect_and_launch)
+        result = adapter.run(store, task, None, project)
+    assert result.status is ExecutionStatus.SUCCEEDED, result
+    assert result.durable_handoff and result.candidate_sha is not None
+    operation, = observed
+    return operation, result.candidate_sha
+
+
+def _execute_composed_reviews(project, task, store, candidate, adapters, reopen, monkeypatch):
+    import json
+
+    from stagemesh import provider_operations, providers
+    from stagemesh.config import load_config
+    from stagemesh.domain import EvidenceStatus
+    from stagemesh.provider_pool import REVIEW, ProviderLog, ProviderPool
+    from stagemesh.review import Reviewer
+
+    pool = ProviderPool(adapters, {REVIEW: tuple(adapter.name for adapter in adapters)}, log=ProviderLog(echo=False))
+    reviewer = Reviewer(review_pool=pool, require_independent=True, separate_roles=True,
+                        adverse_policy=load_config(project).adverse_review)
+    launch = providers._launch_provider_process
+
+    def read_events(observer, event=provider_operations.EVENT):
+        return [json.loads(row["payload"]) for row in observer.task_audit_events(event, task)]
+
+    boundaries = []
+
+    def inspect_and_launch(*args, **kwargs):
+        assert not store.conn.in_transaction
+        observer = Store(store.db_path)
+        try:
+            events = read_events(observer)
+            intent = next(row for row in reversed(events) if row["event"] == "intent")
+            assert intent["inputs"]["role"] in {"REVIEW_NORMAL", "REVIEW_ADVERSE"}
+            assert intent["inputs"]["candidate_sha"] == candidate
+            assert not any(row.get("intent_digest") == intent["digest"] for row in events)
+            qualification, = [row for row in read_events(observer, "provider.dispatch_qualification")
+                              if row["intent_digest"] == intent["digest"]]
+            assert qualification["execution_id"] == intent["execution_id"]
+            assert qualification["implementation_identity"]["provider"] == "fixture-builder"
+            assert Path(args[0][0]).resolve() == Path(qualification["launch_executable"]).resolve()
+            boundaries.append(intent)
+        finally:
+            observer.close()
+        return launch(*args, **kwargs)
+
+    with monkeypatch.context() as boundary:
+        boundary.setattr(providers, "_launch_provider_process", inspect_and_launch)
+        for role, adapter in zip(("normal", "adverse"), adapters, strict=True):
+            status = reviewer.review(store, task, candidate, project, preferred_providers=(adapter.name,))
+            evidence = store.conn.execute("SELECT candidate_sha,payload FROM evidence WHERE kind='REVIEW' ORDER BY rowid DESC LIMIT 1").fetchone()
+            payload = json.loads(evidence["payload"]) if evidence is not None else {}
+            assert status is EvidenceStatus.PASSED, (payload.get("review_infrastructure_failure"), payload.get("review_response"))
+            intent = boundaries[-1]
+            assert intent["inputs"]["role"] == "REVIEW_" + role.upper()
+            assert intent["command"]["provider"] == adapter.name
+            store = reopen(role + "_terminal")
+            process, terminal = [row for row in read_events(store) if row.get("intent_digest") == intent["digest"]]
+            assert process["event"] == "process" and process["pid"] > 0
+            assert (terminal["event"], terminal["status"], terminal["candidate_sha"]) == ("terminal", "SUCCEEDED", candidate)
+            retained = store.conn.execute("SELECT payload FROM evidence WHERE kind='REVIEW' ORDER BY rowid DESC LIMIT 1").fetchone()
+            assert json.loads(retained["payload"]) == payload
+            assert evidence["candidate_sha"] == candidate
+            assert payload["review_role"] == role and payload["review_roles"][role]["executed"] is True
+            assert payload["review_roles"][role]["provider"] == adapter.name
+            inputs = provider_operations.current_review_inputs(store, project, task, candidate, "REVIEW_" + role.upper())
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_completed"):
+                provider_operations.reserve_attempt(store, inputs, claim_id=None, command=intent["command"])
+
+    assert len(boundaries) == 2
+    assert len({row["operation_digest"] for row in boundaries}) == 2
+
+
+@pytest.mark.parametrize(
+    ("executed_planning", "executed_implementation", "executed_review"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, True, True)],
+    ids=["seeded-planning", "executed-planning", "executed-implementation", "executed-planning-and-implementation",
+         "executed-implementation-and-review"],
+)
+def test_composed_objective_delivery_reopens_without_duplicate_effects(
+    tmp_path, monkeypatch, executed_planning, executed_implementation, executed_review,
+):
+    """Exercise staged synthetic provider processes with simulated hosting effects."""
+    import json
+    import shlex
     import sys
     from test_accountable_planning_approval import Lifecycle, _gate_config
     from test_exact_delivery import ExactTransport
@@ -572,6 +682,47 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         config = {**governed, **config,
             "planning_gate": {**governed["planning_gate"], **config["planning_gate"]},
             "merging": {"mode": "pr_only", **config["merging"]}}
+    implementation_command = (sys.executable, "-c", "pass # implement")
+    if executed_implementation:
+        script = tmp_path / "synthetic_implementation.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "assert 'generated/ts.test.js' in sys.stdin.read()\n"
+            "target = Path('generated/ts.test.js')\n"
+            "target.parent.mkdir(exist_ok=True)\n"
+            "target.write_text('// composed synthetic candidate\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        implementation_command = (sys.executable, str(script))
+        config.setdefault("providers", {})["fixture-builder"] = {
+            "command": shlex.join(implementation_command), "capabilities": ["code"],
+        }
+        if executed_planning:
+            config["authorization"]["unattended_providers"].append("fixture-builder")
+    review_adapters = []
+    if executed_review:
+        from test_provider_pool import _provider_executables
+
+        script = tmp_path / "synthetic_review.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            "import subprocess\n"
+            "import sys\n"
+            "candidate = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            "prompt = sys.stdin.read()\n"
+            "assert f'Review candidate {candidate}' in prompt\n"
+            "assert sys.argv[1] in prompt\n"
+            "assert Path('generated/ts.test.js').read_text(encoding='utf-8') == '// composed synthetic candidate\\n'\n"
+            "print('{\"decision\":\"PASS\"}')\n",
+            encoding="utf-8",
+        )
+        names = ["fixture-normal", "fixture-adverse"]
+        executables = _provider_executables(tmp_path / "review-runtime", names)
+        for name, instruction in zip(names, ("Normal review:", "Blocking severities:"), strict=True):
+            command = (executables[name], str(script), instruction)
+            config["providers"][name] = {"command": shlex.join(command), "capabilities": ["review"]}
+            review_adapters.append(RuntimeCommandAdapter(name, command, frozenset({"review"})))
     (project / ".stagemesh/config.json").write_text(json.dumps(config), encoding="utf-8")
     cuts = []
 
@@ -625,29 +776,38 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
 
         inputs = provider_operations.current_implementation_inputs(store, project, task)
         assert inputs is not None
-        implementer = RuntimeCommandAdapter("fixture-builder", (sys.executable, "-c", "pass # implement"))
+        implementer = RuntimeCommandAdapter("fixture-builder", implementation_command)
         _dispatch_receipt(store, implementer)
         command = command_snapshot(implementer.name, implementer.command)
-        require_dispatch_readiness(store, implementer.name, "code", adapter=implementer, launch_cwd=project)
-        operation = provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
-        record_dispatch_qualification(store, operation, adapter=implementer, capability="code", launch_cwd=project)
-        reopen("provider_intent")
-        with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
-            provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
         git = GitWorkspace(project)
-        target = project / "generated/ts.test.js"
-        target.parent.mkdir(exist_ok=True)
-        target.write_text("// composed synthetic candidate\n", encoding="utf-8")
-        git.run("add", "--", "generated/ts.test.js")
-        tree = git.run("write-tree").stdout.strip()
-        candidate = git.run("commit-tree", tree, "-p", fixture.base, "-m", "synthetic lifecycle").stdout.strip()
-        git.run("restore", "--source", fixture.base, "--staged", "--worktree", "--", "generated/ts.test.js")
-        def publish_candidate():
-            store.add_candidate(task, candidate, "fixture-builder", True)
-            record_implementation_identity(store, task, candidate, operation.execution_id, command)
+        if executed_implementation:
+            operation, candidate = _execute_composed_implementation(
+                project, task, store, inputs, implementer, command, monkeypatch,
+            )
+            assert git.run("show", f"{candidate}:generated/ts.test.js").stdout == "// composed synthetic candidate\n"
+            assert git.run("rev-parse", f"{candidate}^").stdout.strip() == fixture.base
+            assert git.run("rev-parse", "HEAD").stdout.strip() == fixture.base
+        else:
+            require_dispatch_readiness(store, implementer.name, "code", adapter=implementer, launch_cwd=project)
+            operation = provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+            record_dispatch_qualification(store, operation, adapter=implementer, capability="code", launch_cwd=project)
+            reopen("provider_intent")
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+                provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+            target = project / "generated/ts.test.js"
+            target.parent.mkdir(exist_ok=True)
+            target.write_text("// composed synthetic candidate\n", encoding="utf-8")
+            git.run("add", "--", "generated/ts.test.js")
+            tree = git.run("write-tree").stdout.strip()
+            candidate = git.run("commit-tree", tree, "-p", fixture.base, "-m", "synthetic lifecycle").stdout.strip()
+            git.run("restore", "--source", fixture.base, "--staged", "--worktree", "--", "generated/ts.test.js")
 
-        provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
-            candidate_sha=candidate, publish=publish_candidate)
+            def publish_candidate():
+                store.add_candidate(task, candidate, "fixture-builder", True)
+                record_implementation_identity(store, task, candidate, operation.execution_id, command)
+
+            provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
+                candidate_sha=candidate, publish=publish_candidate)
         reopen("candidate_terminal")
         provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
             candidate_sha=candidate, publish=lambda: pytest.fail("candidate published twice"))
@@ -656,38 +816,48 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         assert Validator().validate(store, task, candidate, project) is EvidenceStatus.PASSED
         reopen("validation")
         binding = dict(store.contract_binding(task, candidate))
-        roles = {}
-        policy = load_config(project).adverse_review
-        for role in ("normal", "adverse"):
-            provider = "fixture-" + role
-            adapter = RuntimeCommandAdapter(provider, (sys.executable, "-c", "pass # " + role))
-            _dispatch_receipt(store, adapter)
-            identity = command_snapshot(provider, adapter.command)
-            require_independent_implementation_lineage(store, task, candidate, identity)
-            require_dispatch_readiness(store, provider, "review", adapter=adapter, launch_cwd=project)
-            review_inputs = provider_operations.current_review_inputs(store, project, task, candidate, "REVIEW_" + role.upper())
-            review = provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
-            record_dispatch_qualification(store, review, adapter=adapter, capability="review", launch_cwd=project)
-            reopen(role + "_intent")
-            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
-                provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
-            roles[role] = {**identity, "role": role, "command": "sha256:" + identity["command_digest"],
-                "candidate_sha": candidate, "contract_hash": binding["digest"], "policy_digest": policy.digest(),
-                "verdict": "PASS", "findings": [], "execution_id": review.execution_id, "executed": True}
-            payload = {"contract_version": binding["version"], "contract_hash": binding["digest"],
-                "baseline_sha": fixture.base, "candidate_sha": candidate, "independent_reviewer": True,
-                "review_execution_invoked": True, "implementer_provider": "fixture-builder",
-                "review_provider": provider, "findings": [], "review_role": role, "review_roles": dict(roles),
-                "adverse_policy_digest": policy.digest(), "adverse_review_gate": role == "adverse",
-                "implementer_command": "sha256:" + command["command_digest"],
-                "implementer_execution_id": operation.execution_id, "implementer_origin_candidate": candidate}
-            provider_operations.finish_attempt(store, review, ExecutionStatus.SUCCEEDED, candidate_sha=candidate,
-                publish=lambda review_payload=payload: store.add_evidence(task, candidate, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload))
-            reopen(role + "_terminal")
-            provider_operations.finish_attempt(store, review, ExecutionStatus.SUCCEEDED, candidate_sha=candidate,
-                publish=lambda: pytest.fail("review evidence published twice"))
-            with pytest.raises(provider_operations.OperationRefusal, match="operation_completed"):
-                provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
+        if executed_review:
+            for adapter in review_adapters:
+                _dispatch_receipt(store, adapter)
+            _execute_composed_reviews(project, task, store, candidate, review_adapters, reopen, monkeypatch)
+        else:
+            roles = {}
+            policy = load_config(project).adverse_review
+            for role in ("normal", "adverse"):
+                provider = "fixture-" + role
+                # Review is simulated in this Store-only section. Give each fixture
+                # qualification a separate on-disk executable identity.
+                executable = tmp_path / (provider + ".exe")
+                executable.write_text(provider, encoding="utf-8")
+                executable.chmod(0o700)
+                adapter = RuntimeCommandAdapter(provider, (str(executable),))
+                _dispatch_receipt(store, adapter)
+                identity = command_snapshot(provider, adapter.command)
+                require_independent_implementation_lineage(store, task, candidate, identity)
+                require_dispatch_readiness(store, provider, "review", adapter=adapter, launch_cwd=project)
+                review_inputs = provider_operations.current_review_inputs(store, project, task, candidate, "REVIEW_" + role.upper())
+                review = provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
+                record_dispatch_qualification(store, review, adapter=adapter, capability="review", launch_cwd=project)
+                reopen(role + "_intent")
+                with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+                    provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
+                roles[role] = {**identity, "role": role, "command": "sha256:" + identity["command_digest"],
+                    "candidate_sha": candidate, "contract_hash": binding["digest"], "policy_digest": policy.digest(),
+                    "verdict": "PASS", "findings": [], "execution_id": review.execution_id, "executed": True}
+                payload = {"contract_version": binding["version"], "contract_hash": binding["digest"],
+                    "baseline_sha": fixture.base, "candidate_sha": candidate, "independent_reviewer": True,
+                    "review_execution_invoked": True, "implementer_provider": "fixture-builder",
+                    "review_provider": provider, "findings": [], "review_role": role, "review_roles": dict(roles),
+                    "adverse_policy_digest": policy.digest(), "adverse_review_gate": role == "adverse",
+                    "implementer_command": "sha256:" + command["command_digest"],
+                    "implementer_execution_id": operation.execution_id, "implementer_origin_candidate": candidate}
+                provider_operations.finish_attempt(store, review, ExecutionStatus.SUCCEEDED, candidate_sha=candidate,
+                    publish=lambda review_payload=payload: store.add_evidence(task, candidate, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload))
+                reopen(role + "_terminal")
+                provider_operations.finish_attempt(store, review, ExecutionStatus.SUCCEEDED, candidate_sha=candidate,
+                    publish=lambda: pytest.fail("review evidence published twice"))
+                with pytest.raises(provider_operations.OperationRefusal, match="operation_completed"):
+                    provider_operations.reserve_attempt(store, review_inputs, claim_id=None, command=identity)
         assert Integrator(require_independent_review=True).integrate(store, task, candidate, project) is EvidenceStatus.UNKNOWN
         with pytest.raises(ValueError, match="objective_evaluation_missing"):
             record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main")
@@ -727,13 +897,16 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
             reopen(cut)
             assert task_delivery(store, task).state == "MERGED"
         assert count("executions", "kind='IMPLEMENTATION'") == 1
-        assert count("executions", "kind='REVIEW'") == 4  # Planner, challenger, normal and adverse.
+        # The runtime adds an owner execution for each actual review role.
+        assert count("executions", "kind='REVIEW'") == 4 + 2 * int(executed_review)
         assert count("executions", "kind='VALIDATION'") == 1
         assert count("executions", "kind='INTEGRATION'") == 1
         assert count("audit_events", "event_type='provider.dispatch_qualification'") == 3
         assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='intent'") == (5 if executed_planning else 3)
         assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='terminal'") == (5 if executed_planning else 3)
-        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='process'") == (2 if executed_planning else 0)
+        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='process'") == (
+            2 * int(executed_planning) + int(executed_implementation) + 2 * int(executed_review)
+        )
         assert count("audit_events", "event_type='candidate.implementation_identity'") == 1
         assert count("evidence", "kind='REVIEW'") == 2
         assert count("candidates", "task_id=?", (task,)) == 1
@@ -745,6 +918,7 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         assert not transport.calls("PUT")  # External merge is observed, never repeated.
         posts = transport.calls("POST")
         assert len(posts) == 1 and posts[0][1].endswith("/issues/1000/comments")
-        assert len(cuts) == (25 if executed_planning else 22) and len(set(cuts)) == len(cuts)
+        assert len(cuts) == 22 + 3 * int(executed_planning) - int(executed_implementation) - 2 * int(executed_review)
+        assert len(set(cuts)) == len(cuts)
     finally:
         store.close()
