@@ -81,6 +81,9 @@ def test_efficiency_uses_bounded_samples_and_preserves_unreported_usage(store):
     report = operator_report(store)
     efficiency = sections(report)["Recent Efficiency And Usage"][0]
     assert efficiency["provider_attempts"] == 100
+    group, = efficiency["provider_model_role"]
+    assert (group["provider"], group["model"], group["role"]) == ("fixture", None, "review")
+    assert group["provider_attempts"] == 100 and group["usage"]["input"] == sum(range(5, 104))
     assert efficiency["attempts_by_purpose"] == {"review": 100}
     assert efficiency["provider_seconds"] == 100
     assert efficiency["checks_executed"] == 100
@@ -275,4 +278,42 @@ def test_operator_preserves_planning_roles_and_sanitizes_unknown_receipt_purpose
     assert efficiency["usage"]["calls_unknown"] == 3
     assert "historical receipts" in efficiency["purpose_note"]
     assert "private purpose" not in json.dumps(efficiency)
+    assert list(store.conn.iterdump()) == before
+
+
+def test_recent_validation_duration_is_bounded_and_uses_lifecycle_samples(store):
+    empty = sections(operator_report(store))["Recent Efficiency And Usage"][0]
+    assert empty["validation_seconds"] is None
+    assert empty["validation_elapsed"]["sample_count"] == empty["validation_elapsed"]["missing_count"] == 0
+
+    rows = [
+        ("SUCCEEDED", 1, 101),  # An older valid row cannot replace a newer missing sample.
+        *(("UNKNOWN", 200, 300 + i) for i in range(93)),
+        ("RUNNING", 500, 501),
+        ("SUCCEEDED", 503, 502),
+        ("SUCCEEDED", 501, 503),
+        ("FAILED", 504, 504),
+        ("SUCCEEDED", "private start", 505),
+        ("SUCCEEDED", 500, "private finish"),
+        ("SUCCEEDED", -1e308, 1e308),
+    ]
+    with store.conn.atomic():
+        for status, start, end in rows:
+            execution = store.start_execution(task_id="T1", claim_id=None, kind=ExecutionKind.VALIDATION)
+            store.conn.execute(
+                "UPDATE executions SET status=?,started_at=?,updated_at=? WHERE id=?", (status, start, end, execution),
+            )
+    before = list(store.conn.iterdump())
+    summary = sections(operator_report(store))["Recent Efficiency And Usage"][0]
+    timing = summary["validation_elapsed"]
+    assert timing["selected_count"] == 100
+    assert timing["window_basis"] == "most_recent_validation_execution_updates"
+    assert timing["sample_count"] == 2 and timing["missing_count"] == 98
+    assert timing["p50_seconds"] == 1.0 and timing["p95_seconds"] is None
+    assert timing["sum_seconds"] == summary["validation_seconds"] == 2.0
+    assert timing["missing_reasons"] == {
+        "running": 1, "unknown_status": 93, "inverted_timestamps": 1,
+        "invalid_start": 1, "invalid_finish": 1, "unrepresentable_duration": 1,
+    }
+    assert "private" not in json.dumps(timing)
     assert list(store.conn.iterdump()) == before

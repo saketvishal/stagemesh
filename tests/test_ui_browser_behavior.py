@@ -25,6 +25,7 @@ import pytest
 from stagemesh.api_server import UI_ASSETS, ActivityApi, make_server
 from stagemesh.block_kinds import BlockKind, record_block
 from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus
+from stagemesh.efficiency import Usage, record_provider_call
 from stagemesh.operator_doctor import ProjectDoctor
 from stagemesh.operator_providers import ProviderStatusProjection
 from stagemesh.persistence import Store
@@ -62,7 +63,7 @@ DRIVER = r"""
     }
     Object.defineProperty(window, "Notification", {value: FakeNotification, configurable: true});
   }
-  const control = { held: [], hold: null, fail: false, attentionFail: false, attentionExtra: false, diagnosticsFail: false, executionAuth: false, dropKey: null, log: [] };
+  const control = { held: [], hold: null, fail: false, attentionFail: false, attentionExtra: false, diagnosticsFail: false, executionAuth: false, operatorAuth: false, operatorLegacy: false, dropKey: null, log: [] };
   const release = () => { control.hold = null; control.held.splice(0).forEach((r) => r()); };
   // Test-only wrapper around the page's real fetch: it can withhold, fail or alter ACTUAL server responses.
   window.fetch = async (url, opts) => {
@@ -78,12 +79,19 @@ DRIVER = r"""
     if (activity && control.fail) { control.log.push("fail " + u); throw new TypeError("network down"); }
     if (attention && control.attentionFail) { throw new TypeError("attention network down"); }
     if (diagnostics && control.diagnosticsFail) { throw new TypeError("diagnostics network down"); }
-    if (executionDetail && control.executionAuth) {
+    if ((executionDetail && control.executionAuth) || (u.includes("/api/v1/operator") && control.operatorAuth)) {
       return new Response(JSON.stringify({error: {message: "missing or invalid credential"}}), {
         status: 401, headers: {"Content-Type": "application/json"},
       });
     }
     const res = await realFetch(url, opts);
+    if (u.includes("/api/v1/operator") && control.operatorLegacy && res.ok) {
+      const legacy = await res.json();
+      delete legacy.sections.efficiency[0].provider_model_role;
+      delete legacy.sections.efficiency[0].validation_elapsed;
+      legacy.sections.efficiency[0].usage.input = Number.MAX_SAFE_INTEGER + 1;
+      return new Response(JSON.stringify(legacy), {status: res.status, headers: {"Content-Type": "application/json"}});
+    }
     if (control.hold && control.hold(u)) { control.log.push("held " + u); await new Promise((r) => control.held.push(r)); }
     if (attention && control.attentionExtra) {
       const body = await res.json();
@@ -315,6 +323,8 @@ DRIVER = r"""
       out.failures = document.querySelectorAll("#failure-rows tr").length;
       out.selections = document.querySelectorAll("#selection-rows tr").length;
       out.efficiency = $("efficiency-summary").textContent;
+      out.efficiencyGroupsHidden = $("efficiency-groups").hidden;
+      out.efficiencyGroups = [...$("efficiency-group-rows").rows].map(row => [...row.cells].map(cell => cell.textContent));
       const task = document.querySelector("#failure-rows button");
       task.click();
       await until(
@@ -366,6 +376,20 @@ DRIVER = r"""
       await until(() => !$("drill").hidden, "status task drill-down");
       out.drillVisible = !$("drill").hidden;
       out.activityVisible = !$("activity-view").hidden && $("status-view").hidden;
+      $("show-status").click();
+      control.operatorLegacy = true;
+      $("refresh").click();
+      await until(() => $("efficiency-groups").hidden, "legacy operator snapshot cleared groups");
+      out.efficiencyLegacySafe = $("efficiency-group-rows").rows.length === 0 &&
+        $("efficiency-summary").textContent.includes("input unknown") &&
+        !$("efficiency-summary").textContent.includes("validation lifecycle");
+      control.operatorLegacy = false;
+      $("refresh").click();
+      await until(() => !$("efficiency-groups").hidden, "current operator snapshot restored groups");
+      control.operatorAuth = true;
+      $("refresh").click();
+      await until(() => $("operator-summary").textContent === "Status unavailable.", "operator authorization cleared");
+      out.efficiencyGroupsCleared = $("efficiency-groups").hidden && $("efficiency-group-rows").rows.length === 0;
     },
 
     async attention() {
@@ -828,6 +852,9 @@ def status_base(tmp_path: Path):
             ],
         },
     )
+    for usage in (Usage(input=0, model="fixture/reported"), Usage(model="fixture/reported")):
+        record_provider_call(store, task_id=task, provider="fixture", purpose="review", outcome="succeeded",
+                             duration_seconds=None, usage=usage)
     store.close()
     assert running
     site = tmp_path / "status-site"
@@ -990,6 +1017,13 @@ def test_status_view_renders_bounded_operator_sections_and_links_to_history(stat
     assert result["attention"] >= 2 and result["pending"] == 2
     assert result["active"] == 2 and result["failures"] == 1 and result["selections"] == 1
     assert "provider-reported cost UNKNOWN" in result["efficiency"]
+    assert "observed validation lifecycle unknown seconds" in result["efficiency"]
+    assert "validation samples 0 measured / 0 missing" in result["efficiency"]
+    assert result["efficiencyGroupsHidden"] is False and result["efficiencyGroupsCleared"] is True
+    assert result["efficiencyLegacySafe"] is True
+    assert result["efficiencyGroups"] == [[
+        "fixture", "fixture/reported", "review", "2", "0 (1/2 reported)", "Unknown (0/2 reported)", "Unknown (0/2 reported)",
+    ]]
     assert result["detailVisible"] is True and result["detailTimeline"] >= 5
     assert result["detailEvidence"] == 1 and result["detailRetries"] == 1 and result["detailDependencies"] == 1
     assert result["detailFocus"] is True and result["detailReturnFocus"] is True

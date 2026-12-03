@@ -433,3 +433,80 @@ def test_operator_api_preserves_fixed_planning_roles_and_unknown_coverage(db):
     assert "private historical purpose" not in json.dumps(body)
     assert list(store.conn.iterdump()) == before
     store.close()
+
+
+def test_operator_reports_validation_lifecycle_coverage_with_true_zero(db):
+    store = Store(db)
+    try:
+        store.upsert_task("fixture", source_id="T1")
+        measured = store.start_execution(task_id="T1", claim_id=None, kind=ExecutionKind.VALIDATION)
+        store.finish_execution(measured, ExecutionStatus.SUCCEEDED)
+        store.start_execution(task_id="T1", claim_id=None, kind=ExecutionKind.VALIDATION)
+        with store.conn:
+            store.conn.execute("UPDATE executions SET started_at=1,updated_at=1 WHERE id=?", (measured,))
+        before = list(store.conn.iterdump())
+        status, body, _ = request(db)
+        assert status == 200
+        row, = body["sections"]["efficiency"]
+        assert row["validation_seconds"] == 0
+        projection = row["validation_elapsed"]
+        assert projection["sum_seconds"] == 0
+        assert projection["sample_count"] == projection["missing_count"] == 1
+        assert projection["p50_seconds"] is None and projection["p95_seconds"] is None
+        assert projection["window_basis"] == "most_recent_validation_execution_updates"
+        assert row["invocation_elapsed"]["sum_seconds"] is None
+        with store.conn:
+            store.conn.execute("UPDATE executions SET status='UNKNOWN' WHERE id=?", (measured,))
+        status, body, _ = request(db)
+        assert status == 200
+        row, = body["sections"]["efficiency"]
+        assert row["validation_seconds"] is None and row["validation_elapsed"]["missing_count"] == 2
+        with store.conn:
+            store.conn.execute("UPDATE executions SET status='SUCCEEDED' WHERE id=?", (measured,))
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+
+def test_operator_recent_joint_usage_is_bounded_redacted_and_preserves_coverage(db):
+    store = Store(db)
+    try:
+        store.upsert_task("fixture", source_id="T1")
+        for provider, purpose, usage in (
+            ("alpha", "review", Usage(input=0, model="vendor/model:1", provider_execution_id="private-runtime-id")),
+            ("alpha", "review", Usage(model="vendor/model:1")),
+            ("beta", "implementation", Usage(output=1 << 54, model="vendor/model:1")),
+            ("alpha", "planning_planner", Usage(cached_input=2, model="vendor/model:1")),
+            ("unknown", "review", Usage(model="unknown")),
+        ):
+            record_provider_call(store, task_id="T1", provider=provider, purpose=purpose, outcome="succeeded",
+                                 duration_seconds=None, usage=usage)
+        for provider, model in (
+            ("person@example.test", "private task text"),
+            ("https://example.test/unavailable", "C:/Users/synthetic/private"),
+        ):
+            store.add_audit_event("provider.call", {
+                "task_id": "T1", "provider": provider, "purpose": "private role",
+                "usage": {"identity": {"model": model}, "reported": False},
+            })
+        before = list(store.conn.iterdump())
+        status, body, _ = request(db)
+        assert status == 200
+        row, = body["sections"]["efficiency"]
+        groups = {(item["provider"], item["model"], item["role"]): item for item in row["provider_model_role"]}
+        alpha = groups["alpha", "vendor/model:1", "review"]
+        assert set(alpha) == {"provider", "model", "role", "provider_attempts", "tokens"}
+        assert alpha["provider_attempts"] == 2
+        assert alpha["tokens"]["input"] == {"observed": 0, "reporting_calls": 1}
+        assert alpha["tokens"]["output"] == {"observed": None, "reporting_calls": 0}
+        assert row["usage"]["output"] is None
+        assert groups["beta", "vendor/model:1", "implementation"]["tokens"]["output"] == {
+            "observed": None, "reporting_calls": 1,
+        }
+        assert groups["alpha", "vendor/model:1", "planning_planner"]["tokens"]["cached_input"]["observed"] == 2
+        assert groups[None, None, "unknown"]["provider_attempts"] == 2
+        assert groups["unknown", "unknown", "review"]["provider_attempts"] == 1
+        assert all(piece not in json.dumps(row) for piece in ("private", "example.test", "C:/Users"))
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
