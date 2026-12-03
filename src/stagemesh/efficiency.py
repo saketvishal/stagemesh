@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity import RETRY_STATES
+from .activity_periods import task_blocked_intervals
 from .audit import record_audit
 from .domain import ExecutionKind
 from .persistence import RETRY_EVENT_KINDS, Store
@@ -753,6 +754,16 @@ def current_merge_verification(store: Store, task_id: str, since: float, until: 
         return unknown
 
 
+def _recorded_implementation_transport(store: Store, task_id: str, sha: str) -> str | None:
+    from .review_identity import implementation_identity
+
+    try:
+        identity = implementation_identity(store, task_id, sha)
+        return None if identity is None else _receipt_label(identity["provider"])
+    except (LookupError, TypeError, ValueError, RecursionError, sqlite3.Error):
+        return None
+
+
 def _current_merge_verification(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
     """Current local authority, scoped to recorded merge observations; never a hosting refresh."""
     from . import exact_delivery
@@ -793,11 +804,23 @@ def _current_merge_verification(store: Store, task_id: str, since: float, until:
             return result
         result.update(
             state="CURRENTLY_VERIFIED_MERGED", repository=observation["repository"],
-            pr=observation["pr"], recorded_at=recorded_at,
+            pr=observation["pr"], recorded_at=recorded_at, recorded_implementation_transport=None,
         )
+        result["recorded_implementation_transport"] = _recorded_implementation_transport(store, task_id, sha)
     except Exception:  # noqa: BLE001 - unavailable local authority is not an accepted delivery or a report failure
         return result
     return result
+
+
+def _merge_transport_counts(verified: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts: dict[str | None, int] = {}
+    for receipt in verified:
+        transport = receipt["recorded_implementation_transport"]
+        counts[transport] = counts.get(transport, 0) + 1
+    return [
+        {"transport": transport, "verified_task_count": counts[transport]}
+        for transport in sorted(counts, key=lambda label: (label is None, label or ""))
+    ]
 
 
 def _retry_groups(rows: list[tuple[str, str, int, int]]) -> dict[str, Any]:
@@ -1087,6 +1110,47 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
     return _task_efficiency(store, task_id, since, until, _task_provider_waits(store, task_id, since, until))
 
 
+def _blocked_time_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    measured = [row["observed_minutes"] for row in rows if row["observed_minutes"] is not None]
+    return {
+        "observed_minutes": math.fsum(measured) if measured else None,
+        "completed_interval_count": sum(row["completed_interval_count"] for row in rows),
+        "open_interval_count": sum(row["open_interval_count"] for row in rows),
+        "unavailable_task_count": sum(row["unavailable_task_count"] for row in rows),
+        "window_basis": "completed_blocked_interval_overlap",
+    }
+
+
+def _recorded_blocked_time(
+    store: Store, task_id: str, status: str | None, since: float, until: float | None,
+) -> dict[str, Any]:
+    intervals = None if status is None else task_blocked_intervals(store, task_id, status)
+    if until is not None and until <= since:
+        intervals = None if intervals is None else ()
+    completed = []
+    open_count = 0
+    for start, end in intervals or ():
+        start_at = start.timestamp()
+        if until is not None and start_at >= until:
+            continue
+        if end is None:
+            open_count += 1
+            continue
+        end_at = end.timestamp()
+        clipped_end = end_at if until is None else min(end_at, until)
+        if start_at == end_at and since <= start_at:
+            completed.append(0.0)
+        elif clipped_end > max(start_at, since):
+            completed.append((clipped_end - max(start_at, since)) / 60)
+    return {
+        "observed_minutes": math.fsum(completed) if completed else None,
+        "completed_interval_count": len(completed),
+        "open_interval_count": open_count,
+        "unavailable_task_count": int(intervals is None),
+        "window_basis": "completed_blocked_interval_overlap",
+    }
+
+
 def _task_efficiency(
     store: Store, task_id: str, since: float, until: float | None, wait_samples: list[tuple[str, float | None]],
 ) -> dict[str, Any]:
@@ -1132,6 +1196,7 @@ def _task_efficiency(
         "usage_by_provider_model_role": _provider_model_role_usage(calls),
         "recorded_retry_requests": _recorded_retry_requests(store, task_id, since, until),
         "recorded_review_pairs": _recorded_review_pairs(store, task_id, since, until),
+        "recorded_blocked_time": _recorded_blocked_time(store, task_id, None if task is None else str(task["status"]), since, until),
         "provider_wait_elapsed": _provider_wait_elapsed(wait_samples),
         "usage_by_outcome": _grouped_usage(calls, "outcome", "outcome"),
         "invocation_elapsed": invocation_elapsed(calls),
@@ -1474,7 +1539,9 @@ def efficiency_report(
     tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"]
              or t["current_merge_verification"]["observation_count"] or t["execution_elapsed"]["selected_count"]
              or t["execution_elapsed"]["unassignable_start_count"] or t["recorded_retry_requests"]["request_count"]
-             or t["recorded_review_pairs"]["completed_pair_count"] or t["provider_wait_elapsed"]["selected_count"]]
+             or t["recorded_review_pairs"]["completed_pair_count"] or t["provider_wait_elapsed"]["selected_count"]
+             or t["recorded_blocked_time"]["completed_interval_count"] or t["recorded_blocked_time"]["open_interval_count"]
+             or (task_ids is not None and t["recorded_blocked_time"]["unavailable_task_count"])]
     elapsed = execution_elapsed(store, ids, since, until)
     delivery = [task["current_merge_verification"] for task in all_tasks]
     verified = [item for item in delivery if item["state"] == "CURRENTLY_VERIFIED_MERGED"]
@@ -1509,6 +1576,7 @@ def efficiency_report(
         "current_merge_verification": {
             "verified_task_count": len(verified),
             "unique_pr_count": len({(item["repository"], item["pr"]) for item in verified}),
+            "by_recorded_implementation_transport": _merge_transport_counts(verified),
             "unverifiable_task_count": sum(item["state"] == "UNVERIFIABLE" for item in delivery),
             "no_observation_task_count": sum(item["state"] == "NO_MERGE_OBSERVATION_IN_WINDOW" for item in delivery),
             "selected_task_count": len(ids), "window_basis": "merge_receipt_recorded_at",
@@ -1543,6 +1611,7 @@ def efficiency_report(
                 sum(t["recorded_review_pairs"]["passed_pair_count"] for t in all_tasks),
                 sum(t["recorded_review_pairs"]["findings_pair_count"] for t in all_tasks),
             ),
+            "recorded_blocked_time": _blocked_time_totals([t["recorded_blocked_time"] for t in all_tasks]),
             "provider_wait_elapsed": _provider_wait_elapsed([sample for samples in wait_samples.values() for sample in samples]),
             "stage_transitions": sum(t["stage_transitions"] for t in tasks),
             "checks_executed": sum(t["checks_executed"] for t in tasks),
@@ -1597,6 +1666,13 @@ def _format_execution_elapsed(elapsed: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _format_blocked_time(blocked: dict[str, Any]) -> str:
+    minutes = blocked["observed_minutes"]
+    amount = "unknown" if minutes is None else f"{minutes:.3g} min"
+    return (f"recorded blocked time {amount} ({blocked['completed_interval_count']} completed in window, "
+            f"{blocked['open_interval_count']} still open, {blocked['unavailable_task_count']} task histories unavailable)")
+
+
 def _format_efficiency_evidence(report: dict[str, Any]) -> list[str]:
     totals = report["totals"]
     lines = []
@@ -1617,12 +1693,18 @@ def _format_efficiency_evidence(report: dict[str, Any]) -> list[str]:
     if wait is not None and wait["selected_count"]:
         lines.append(_format_elapsed(wait, "observed provider retry wait")
                      + ". Time until the same queue process returned the task to retry selection. Waits can overlap.")
+    if "recorded_blocked_time" in totals:
+        lines.append(_format_blocked_time(totals["recorded_blocked_time"])
+                     + ". Completed intervals are clipped to the selected window and may overlap across tasks.")
     if "current_merge_verification" in report:
         delivery = report["current_merge_verification"]
         lines.append(f"CURRENTLY_VERIFIED_MERGED: {delivery['verified_task_count']} of {delivery['selected_task_count']} selected task(s), "
                      f"{delivery['unique_pr_count']} unique PR(s); "
                      f"{delivery['unverifiable_task_count']} unverifiable, {delivery['no_observation_task_count']} without observation in window; "
                      "current local authority, merge receipt recorded-time window; not historical acceptance or live hosting status")
+        for row in delivery.get("by_recorded_implementation_transport", []):
+            transport = row["transport"] or "(unavailable)"
+            lines.append(f"  recorded implementation transport {transport}. {row['verified_task_count']} verified task(s).")
     if "invocation_elapsed" in totals:
         lines.append(_format_elapsed(totals["invocation_elapsed"]) + "; window: receipt recorded time")
     if "execution_elapsed" in totals:
@@ -1688,6 +1770,9 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
         )
         for group in task.get("execution_elapsed", {}).get("by_kind", []):
             lines.append(f"    stage {group['kind']}: " + _format_elapsed(group, "observed lifecycle sum"))
+        blocked = task.get("recorded_blocked_time")
+        if blocked is not None and (blocked["completed_interval_count"] or blocked["open_interval_count"] or blocked["unavailable_task_count"]):
+            lines.append("    " + _format_blocked_time(blocked))
     return lines
 
 
