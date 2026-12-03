@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -971,10 +972,11 @@ def test_new_planning_artifact_is_published_atomically(
 
     target = tmp_path / "planning.json"
 
-    def fail_link(*_args, **_kwargs):
+    def interrupt_publish(*_args, **_kwargs):
         raise OSError("simulated publication interruption")
 
-    monkeypatch.setattr(planning_execution.os, "link", fail_link, raising=False)
+    operation = "rename" if os.name == "nt" else "link"
+    monkeypatch.setattr(planning_execution.os, operation, interrupt_publish)
 
     with pytest.raises(PlanningExecutionError) as exc:
         planning_execution._write_new(target, '{"valid":true}')
@@ -982,6 +984,36 @@ def test_new_planning_artifact_is_published_atomically(
     assert exc.value.code == "planning_artifact_publish_failed"
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_planning_artifact_publication_keeps_the_winner(tmp_path: Path) -> None:
+    from stagemesh.planning_execution import _write_new_bytes
+
+    target = tmp_path / "planning.json"
+    original = b'{"winner":true}\n'
+    _write_new_bytes(target, original)
+
+    with pytest.raises(PlanningExecutionError) as exc:
+        _write_new_bytes(target, b'{"winner":false}\n')
+
+    assert exc.value.code == "planning_artifact_race"
+    assert target.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows publishes a planning artifact by exclusive rename")
+def test_windows_planning_artifact_creation_needs_no_hardlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stagemesh.planning_execution import _write_new_bytes
+
+    def refused_link(*_args, **_kwargs):
+        raise PermissionError("hardlinks unavailable")
+
+    monkeypatch.setattr(os, "link", refused_link)
+    target = tmp_path / "planning.json"
+    payload = b'{"frozen":true}\n'
+    _write_new_bytes(target, payload)
+    assert target.read_bytes() == payload
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_missing_artifact_after_receipt_is_recoverable_on_restart(

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -164,19 +165,25 @@ def ensure_profile(project: Path, test_command: Sequence[str] | None = None) -> 
             finally:
                 tmp.unlink(missing_ok=True)
         return "kept", str(path)
-    tmp = path.with_name(f".profile.json.{os.getpid()}.tmp")
+    tmp = None
     try:
         payload = default_profile(project, test_command)
         parse_profile(payload)  # never write a profile this version would reject
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.link(tmp, path)  # fails if a profile appeared meanwhile, so a concurrent init cannot be overwritten
-    except FileExistsError:
-        return "kept", str(path)
+        temporary = path.with_name(f".profile.json.{uuid.uuid4().hex}.tmp")
+        with temporary.open("x", encoding="utf-8") as pending:
+            tmp = temporary
+            pending.write(json.dumps(payload, indent=2) + "\n")
+        # Publish the closed file without replacing a concurrent creator's profile.
+        if os.name == "nt":
+            os.rename(tmp, path)
+        else:
+            os.link(tmp, path)
     except (OSError, ProfileError) as exc:
-        if path.exists():
+        if path.exists() or (isinstance(exc, FileExistsError) and tmp is not None):
             return "kept", str(path)
         return "invalid", f"could not create {PROFILE_FILE}: {exc}"  # init still succeeds; project-smoke will say the profile is missing
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return "created", str(path)

@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +56,52 @@ def test_fresh_project_gets_default_profile(tmp_path: Path, capsys) -> None:
     assert profile is not None and profile.default_type == "default"
     assert [g["command"] for g in profile.gates.values()] == [["git", "diff", "--check"]]  # nothing conventional to detect
     assert ".stagemesh/**" in profile.forbidden_files
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows publishes a new profile by exclusive rename")
+def test_windows_init_creates_profile_without_hardlinks(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused_link(*args, **kwargs):
+        raise PermissionError("hardlinks unavailable")
+
+    monkeypatch.setattr(os, "link", refused_link)
+    code, out, _ = _init(tmp_path, capsys)
+    assert code == 0 and "created default profile" in out
+    assert load_profile(tmp_path) is not None
+
+
+def test_concurrent_profile_creators_preserve_the_complete_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stagemesh.profile_default import ensure_profile
+
+    profile = profile_path(tmp_path)
+    operation = "rename" if os.name == "nt" else "link"
+    native_publish = getattr(os, operation)
+    ready = Barrier(2)
+
+    def publish(source, target):
+        if target == profile:
+            ready.wait(timeout=10)
+        native_publish(source, target)
+
+    monkeypatch.setattr(os, operation, publish)
+    commands = [("first-check",), ("second-check",)]
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        outcomes = list(threads.map(lambda command: ensure_profile(tmp_path, command), commands))
+    statuses = [status for status, _ in outcomes]
+    assert sorted(statuses) == ["created", "kept"]
+    winner = load_profile(tmp_path)
+    assert winner is not None
+    assert [row["command"] for row in winner.gates.values()] == [list(commands[statuses.index("created")])]
+    assert not list(profile.parent.glob(".profile.json.*.tmp"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX publication preserves permissions under the current umask")
+def test_default_profile_preserves_posix_creation_permissions(tmp_path: Path) -> None:
+    from stagemesh.profile_default import ensure_profile
+
+    reference = tmp_path / "reference"
+    reference.write_text("reference", encoding="utf-8")
+    assert ensure_profile(tmp_path)[0] == "created"
+    assert stat.S_IMODE(profile_path(tmp_path).stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
 
 
 def test_default_profile_uses_detected_root_gates(tmp_path: Path, capsys) -> None:
