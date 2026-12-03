@@ -39,6 +39,7 @@ from .activity_periods import (
     query_activity_periods,
 )
 from .domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus, Stage, TaskStatus
+from .efficiency import PURPOSE_NOTE, PURPOSES
 from .operator import OperatorReport, execution_runtime_row, operator_report, pending_decision_rows
 from .operator_attention import ATTENTION_CONTRACT, serialize_attention_queue
 from .operator_control import (
@@ -681,8 +682,9 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
         "provider_attempts": _safe_number(efficiency.get("provider_attempts")),
         "attempts_by_purpose": {
             purpose: _safe_number(attempts.get(purpose)) or 0
-            for purpose in ("diagnosis", "implementation", "remediation", "review", "research", "unknown")
+            for purpose in (*PURPOSES, "unknown")
         },
+        "purpose_note": PURPOSE_NOTE,
         "failed_provider_attempts": _safe_number(efficiency.get("failed_provider_attempts")),
         "provider_outcome_unknown": _safe_number(efficiency.get("provider_outcome_unknown")),
         "provider_seconds": _safe_number(efficiency.get("provider_seconds")),

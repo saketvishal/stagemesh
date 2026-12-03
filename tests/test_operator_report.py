@@ -259,3 +259,20 @@ def test_validation_hold_metric_does_not_rewrite_unknown_status_or_survive_compl
     assert health(store).unresolved_validation_count == 0
     assert health(store).unknown_execution_count == 1
     assert sections(operator_report(store))["Active Executions"] == []
+
+
+def test_operator_preserves_planning_roles_and_sanitizes_unknown_receipt_purposes(store):
+    roles = ["planning_planner", "planning_planner_revision", "planning_challenger", "planning_challenger_migration"]
+    for role in roles:
+        record_provider_call(store, task_id="T1", purpose=role, provider="fixture", outcome="succeeded",
+                             duration_seconds=1, usage=Usage(input=2))
+    for role in ["private purpose", None, ["private purpose"]]:
+        store.add_audit_event("provider.call", {"task_id": "T1", "purpose": role})
+    before = list(store.conn.iterdump())
+    efficiency = sections(operator_report(store))["Recent Efficiency And Usage"][0]
+    assert efficiency["attempts_by_purpose"] == {**dict.fromkeys(roles, 1), "unknown": 3}
+    assert efficiency["provider_attempts"] == 7 and efficiency["usage"]["input"] == 8
+    assert efficiency["usage"]["calls_unknown"] == 3
+    assert "historical receipts" in efficiency["purpose_note"]
+    assert "private purpose" not in json.dumps(efficiency)
+    assert list(store.conn.iterdump()) == before

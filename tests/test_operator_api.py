@@ -411,3 +411,25 @@ def test_objectives_snapshot_fails_closed(db: Path, target: str, method: str, he
     assert status == expected
     assert body["contract"] == OBJECTIVES_CONTRACT
     assert set(body["error"]) == {"code", "message"}
+
+
+def test_operator_api_preserves_fixed_planning_roles_and_unknown_coverage(db):
+    roles = ["planning_planner", "planning_planner_revision", "planning_challenger", "planning_challenger_migration"]
+    store = Store(db)
+    store.upsert_task("task", source_id="T1")
+    for role in roles:
+        record_provider_call(store, task_id="T1", purpose=role, provider="fixture", outcome="succeeded",
+                             duration_seconds=1, usage=Usage(input=2))
+    store.add_audit_event("provider.call", {"task_id": "T1", "purpose": "private historical purpose"})
+    before = list(store.conn.iterdump())
+    status, body, _ = request(db)
+    assert status == 200
+    row, = body["sections"]["efficiency"]
+    assert {role: row["attempts_by_purpose"].get(role) for role in roles} == dict.fromkeys(roles, 1)
+    assert row["attempts_by_purpose"]["unknown"] == 1
+    assert row["attempts_by_purpose"]["implementation"] == 0
+    assert row["provider_attempts"] == 5 and row["usage"]["input"] == 8
+    assert "historical receipts" in row["purpose_note"]
+    assert "private historical purpose" not in json.dumps(body)
+    assert list(store.conn.iterdump()) == before
+    store.close()

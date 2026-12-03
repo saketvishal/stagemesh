@@ -11,6 +11,7 @@ import json
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -1055,3 +1056,485 @@ def test_the_default_configuration_is_bounded_by_the_earlier_guard(tmp_path: Pat
         if rig.store.get_task(TASK)["status"] == TaskStatus.BLOCKED:
             break
     assert rig.store.get_task(TASK)["status"] == TaskStatus.BLOCKED and rig.spent <= 5
+
+
+def _timed_execution(store, task_id, *, start, finish, kind="VALIDATION", status="SUCCEEDED"):
+    from stagemesh.domain import ExecutionKind
+
+    execution = store.start_execution(task_id=task_id, claim_id=None, kind=ExecutionKind.VALIDATION)
+    # Corrupt and incomplete rows intentionally use the durable schema directly.
+    store.conn.execute(
+        "UPDATE executions SET kind=?, status=?, started_at=?, updated_at=?, actor=?, result=? WHERE id=?",
+        (kind, status, start, finish, "private actor", "private result", execution),
+    )
+    store.conn.commit()
+    return execution
+
+
+def test_validation_report_honors_cutoff_and_does_not_time_incomplete_executions(tmp_path):
+    from stagemesh.efficiency import task_efficiency
+
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for at in (9, 10, 20, 21):
+        evidence = store.add_evidence("T1", "a" * 40, EvidenceKind.VALIDATION, EvidenceStatus.PASSED,
+                                      {"validation_reuse": {"ran": ["unit"], "reused": ["lint"]}})
+        store.conn.execute("UPDATE evidence SET created_at=? WHERE id=?", (at, evidence))
+    store.conn.commit()
+    for start, finish, status in [(10, 12, "SUCCEEDED"), (20, 20, "FAILED"), (21, 25, "SUCCEEDED"),
+                                  (11, 18, "RUNNING"), (12, 19, "UNKNOWN"), (13, 22, "SUCCEEDED")]:
+        _timed_execution(store, "T1", start=start, finish=finish, status=status)
+    try:
+        result = task_efficiency(store, "T1", since=10, until=20)
+        assert (result["checks_executed"], result["checks_reused"]) == (2, 2)
+        assert result["validation_seconds"] == 2
+    finally:
+        store.close()
+
+
+def test_validation_report_missing_timing_is_unknown(tmp_path):
+    from stagemesh.efficiency import format_efficiency, task_efficiency
+
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    _timed_execution(store, "T1", start=10, finish=18, status="RUNNING")
+    try:
+        assert task_efficiency(store, "T1", since=10, until=20)["validation_seconds"] is None
+        report = efficiency_report(store, ["T1"], since=10, until=20)
+        assert report["totals"]["validation_seconds"] is None
+        assert "validation time unknown" in "\n".join(format_efficiency(report))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3, 19, 20])
+def test_execution_elapsed_quantiles_use_raw_global_samples(tmp_path, count):
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    for task in ("T1", "T2"):
+        store.upsert_task(task, source_id=task)
+    for index in range(count):
+        # Deliberately unequal task populations: averaging task medians is wrong.
+        _timed_execution(store, "T1" if index == 0 else "T2", start=10, finish=10 + index, kind="REVIEW")
+    try:
+        report = efficiency_report(store, ["T1", "T2", "T2"], since=10, until=40)
+        summary = report["totals"]["execution_elapsed"]
+        assert summary["sample_count"] == summary["selected_count"] == count
+        assert summary["missing_count"] == 0
+        assert summary["sum_seconds"] == (sum(range(count)) if count else None)
+        assert summary["p50_seconds"] == ((count - 1) / 2 if count >= 2 else None)
+        assert summary["p95_seconds"] == (18 if count == 20 else None)
+        assert summary["minimum_samples"] == {"p50": 2, "p95": 20}
+        assert summary["p95_method"] == "nearest_rank"
+        assert len(report["tasks"]) == min(count, 2)
+        if count:
+            assert summary["by_kind"][0]["p50_seconds"] == summary["p50_seconds"]
+        assert report["totals"]["provider_attempts"] == 0
+        assert report["totals"]["invocation_elapsed"]["sample_count"] == 0
+    finally:
+        store.close()
+
+
+def test_execution_elapsed_marks_invalid_and_incomplete_records_without_disclosing_them(tmp_path):
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    rows = [
+        (10, 10, "VALIDATION", "SUCCEEDED"),  # zero is a measured sample
+        (10, 12, "IMPLEMENTATION", "FAILED"),
+        (19, 20, "INTEGRATION", "SUCCEEDED"),
+        (9, 12, "REVIEW", "SUCCEEDED"),  # outside cohort
+        (21, 22, "REVIEW", "SUCCEEDED"),
+        (11, 12, "REVIEW", "RUNNING"),
+        (11, 12, "REVIEW", "UNKNOWN"),
+        (11, 12, "REVIEW", "private status"),
+        (11, 12, "private kind", "SUCCEEDED"),
+        (11, "private finish", "REVIEW", "SUCCEEDED"),
+        (11, float("inf"), "REVIEW", "SUCCEEDED"),
+        (11, 10, "REVIEW", "SUCCEEDED"),
+        (11, 21, "REVIEW", "SUCCEEDED"),
+        ("private start", 12, "REVIEW", "SUCCEEDED"),
+        (float("inf"), 12, "REVIEW", "SUCCEEDED"),
+        (-float("inf"), 12, "REVIEW", "SUCCEEDED"),
+    ]
+    for start, finish, kind, status in rows:
+        _timed_execution(store, "T1", start=start, finish=finish, kind=kind, status=status)
+    try:
+        result = efficiency_report(store, ["T1"], since=10, until=20)
+        summary = result["totals"]["execution_elapsed"]
+        assert summary["selected_count"] == 11
+        assert summary["sample_count"] == 3 and summary["missing_count"] == 8
+        assert summary["unassignable_start_count"] == 3
+        assert summary["sum_seconds"] == 3
+        assert summary["missing_reasons"] == {
+            "running": 1, "unknown_status": 2, "unknown_kind": 1, "invalid_finish": 2,
+            "inverted_timestamps": 1, "unfinished_at_cutoff": 1,
+        }
+        assert {group["kind"] for group in summary["by_kind"]} == {
+            "IMPLEMENTATION", "VALIDATION", "REVIEW", "INTEGRATION", "UNKNOWN",
+        }
+        assert "private" not in json.dumps(result)
+        assert result["totals"]["validation_seconds"] == 0
+        from stagemesh.efficiency import format_efficiency
+        rendered = "\n".join(format_efficiency(result))
+        assert "recorded execution lifecycle elapsed" in rendered
+        assert "execution-start cohort" in rendered and "recovery terminalization" in rendered
+        assert "not overall wall time or provider process runtime" in rendered
+        assert "3 start(s) unassignable" in rendered
+        assert "validation time 0.0s (observed sum)" in rendered
+    finally:
+        store.close()
+
+
+def test_execution_elapsed_overflow_remains_unknown(tmp_path):
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for _ in range(20):
+        _timed_execution(store, "T1", start=0, finish=1e308)
+    _timed_execution(store, "T1", start=-1e308, finish=1e308)
+    try:
+        report = efficiency_report(store, ["T1"], since=-1e308)
+        summary = report["totals"]["execution_elapsed"]
+        assert summary["sample_count"] == 20 and summary["missing_count"] == 1
+        assert summary["missing_reasons"] == {"unrepresentable_duration": 1}
+        assert summary["sum_seconds"] is None
+        assert summary["p50_seconds"] == summary["p95_seconds"] == 1e308
+        assert report["totals"]["validation_seconds"] is None
+    finally:
+        store.close()
+
+
+def test_execution_elapsed_is_read_only_deduplicated_and_survives_reopen(tmp_path):
+    database = tmp_path / "timing.db"
+    store = Store(database)
+    store.migrate()
+    for task in ("T1", "T2", "outside"):
+        store.upsert_task(task, source_id=task)
+    for task, start, finish in [("T1", 10, 20), ("T2", 15, 20), ("outside", 10, 20)]:
+        _timed_execution(store, task, start=start, finish=finish)
+    before = list(store.conn.iterdump())
+    expected = efficiency_report(store, ["T1", "T2"], since=10, until=20)
+    assert list(store.conn.iterdump()) == before
+    store.close()
+    store = Store(database)
+    try:
+        report = efficiency_report(store, ["T1", "T2", "T1"], since=10, until=20)
+        assert report == expected
+        assert report["totals"]["execution_elapsed"]["sum_seconds"] == 15
+        assert report["totals"]["execution_elapsed"]["p50_seconds"] == 7.5
+        assert report["tasks"][0]["execution_elapsed"]["sum_seconds"] == 10
+        assert report["tasks"][1]["execution_elapsed"]["sum_seconds"] == 5
+        assert "concurrent intervals overlap" in report["totals"]["execution_elapsed"]["note"]
+        assert efficiency_report(store, ["missing"])["totals"]["execution_elapsed"]["sample_count"] == 0
+    finally:
+        store.close()
+    other = Store(tmp_path / "other.db")
+    other.migrate()
+    try:
+        assert efficiency_report(other)["totals"]["execution_elapsed"]["sample_count"] == 0
+    finally:
+        other.close()
+
+
+def test_planning_purposes_survive_recording_reopen_and_budgets(tmp_path):
+    from stagemesh.efficiency import format_efficiency
+
+    roles = ["planning_planner", "planning_planner_revision", "planning_challenger", "planning_challenger_migration"]
+    database = tmp_path / "roles.db"
+    store = Store(database)
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for role in roles:
+        record_provider_call(store, task_id="T1", purpose=role, provider="fixture", outcome="succeeded",
+                             duration_seconds=2, usage=Usage(input=3, output=1))
+    assert [call["purpose"] for call in provider_calls(store, "T1")] == roles
+    store.close()
+    store = Store(database)
+    try:
+        before = list(store.conn.iterdump())
+        report = efficiency_report(store)
+        assert {row["role"] for row in report["by_role"]} == set(roles)
+        assert report["tasks"][0]["attempts_by_purpose"] == dict.fromkeys(roles, 1)
+        assert report["totals"]["provider_attempts"] == 4 and report["totals"]["usage"]["input"] == 12
+        assert report["totals"]["invocation_elapsed"]["sum_seconds"] == 8
+        rendered = "\n".join(format_efficiency(report))
+        assert all(role in rendered for role in roles)
+        assert "historical receipts" in rendered
+        assert check_task_budget(store, "T1", BudgetPolicy(max_provider_calls_per_task=4)).exceeded == "provider_calls"
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+
+def test_unknown_provider_purposes_never_become_implementation_or_escape_reports(tmp_path):
+    from stagemesh.efficiency import format_efficiency
+
+    store = Store(tmp_path / "roles.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    record_provider_call(store, task_id="T1", purpose="private new purpose", provider="fixture", outcome="succeeded", duration_seconds=1)
+    for role in ["private historical purpose", None, {"private": "purpose"}, "implementation"]:
+        store.add_audit_event(PROVIDER_CALL, {"task_id": "T1", "purpose": role, "outcome": "succeeded"})
+    try:
+        before = list(store.conn.iterdump())
+        calls = provider_calls(store, "T1")
+        assert [call["purpose"] for call in calls] == ["unknown"] * 4 + ["implementation"]
+        report = efficiency_report(store)
+        assert report["tasks"][0]["attempts_by_purpose"] == {"unknown": 4, "implementation": 1}
+        assert report["totals"]["provider_attempts"] == 5
+        assert "private" not in json.dumps(report) + "\n".join(format_efficiency(report))
+        assert "historical receipts" in report["purpose_note"]
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+
+def _golden_merge_project(project: Path, count: int):
+    from autonomy_support import add_passing_evidence, contract_binding_args
+    from test_exact_delivery import ExactTransport
+    from test_run_ready import _register_workload_task
+    from test_workload_preflight import EXPECTED, _capability, _source_state
+
+    from stagemesh import exact_delivery
+    from stagemesh.delivery_state import record_publication
+    from stagemesh.domain import Stage
+    from stagemesh.git import GitWorkspace
+    from stagemesh.github import GitHubClient
+    from stagemesh.task_sources import GitHubOutboundSync
+    from stagemesh.workload_preflight import (
+        DEFAULT_SNAPSHOT,
+        freeze_workload_selection,
+        preflight_workload,
+        source_authority_digest,
+        source_body_digest,
+        workload_identity,
+    )
+
+    class NumberedTransport(ExactTransport):
+        def __init__(self, candidate, number):
+            super().__init__(candidate)
+            self.number = number
+
+        def request(self, method, path, body=None):
+            expected_path = f"/repos/o/r/pulls/{self.number}"
+            if path != expected_path:
+                return super().request(method, path, body)
+            status, headers, payload = super().request(method, "/repos/o/r/pulls/236", body)
+            return status, headers, {**payload, "number": self.number}
+
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    manifests = project / "manifests"
+    manifests.mkdir()
+    files = [[{"path": f"case_{index}.test.js", "operation": "create"}] for index in range(count)]
+    for index, scope in enumerate(files):
+        (manifests / f"{index}.json").write_text(json.dumps({
+            "scope": "direct", "files": scope, "children": [],
+        }), encoding="utf-8")
+    git.run("add", "--", "manifests")
+    git.run("commit", "-m", "Golden reporting fixture base")
+    base = git.run("rev-parse", "HEAD").stdout.strip()
+    state = project / ".stagemesh"
+    contracts = state / "contracts"
+    contracts.mkdir(parents=True)
+    (state / "config.json").write_text(json.dumps({
+        "providers": {"fixture": "unused", "other": "unused"},
+        "github": {"owner": "o", "repo": "r"}, "merging": {"required_checks": ["check"], "check_app_id": 42},
+    }), encoding="utf-8")
+    store = Store(cli_module.db_path(project))
+    store.migrate()
+    changes = []
+    for index, scope in enumerate(files):
+        task, implement, spec = f"task-{index}", str(1000 + index), str(2000 + index)
+        _register_workload_task(store, task, implement)
+        impl_source = _source_state(
+            f"Governing specification issue: #{spec}\nApproved specification commit: {base}", authority="READY",
+        )
+        spec_source = _source_state(
+            f"Specification for implementation: #{implement}\nApproved exact revision: {base}", authority="ACCEPTED",
+        )
+        sources = {}
+        for role, number, source in (("implementation_source", implement, impl_source), ("specification_source", spec, spec_source)):
+            store.cache_source("github", number, source, "fresh")
+            sources[role] = {
+                "id": number, "revision": source["revision"], "body_digest": source_body_digest(str(source["objective"])),
+                "digest": source_authority_digest(source),
+            }
+        contract = {
+            "objective": task, "explicit": True, "allowed_files": [scope[0]["path"]],
+            "required_tests": [{"name": "aggregate", "command": ["python", "-c", "pass"]}],
+        }
+        (contracts / f"{task}.json").write_text(json.dumps(contract), encoding="utf-8")
+        changes.append({
+            "id": f"change-{index}", "kind": "direct", "task_id": task, **sources,
+            "spec_pin": base, "manifest_revision": base, "manifest_path": f"manifests/{index}.json",
+            "authority": "READY", "hold_reason": None, "dependencies": [], "scenarios": 1,
+            "task_type": "typescript-node", "capability": _capability("typescript-node", scope, base),
+        })
+    (project / DEFAULT_SNAPSHOT).write_text(json.dumps({
+        "schema_version": 1, "base_revision": base, "changes": changes, "children": [],
+        "expected": dict.fromkeys(EXPECTED, 0) | {"active_changes": count, "direct": count, "scenarios": count, "task_types": 1},
+    }), encoding="utf-8")
+    report = preflight_workload(project, store)
+    assert report["ok"], report["errors"]
+    start = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+    end = datetime(2026, 2, 1, tzinfo=UTC).timestamp()
+    for index, scope in enumerate(files):
+        task = f"task-{index}"
+        freeze_workload_selection(project, store, task, workload_identity(report, task))
+        name = scope[0]["path"]
+        (project / name).write_text("// synthetic exact candidate\n", encoding="utf-8")
+        git.run("add", "--", name)
+        git.run("commit", "-m", f"Golden reporting candidate {index}")
+        candidate = git.run("rev-parse", "HEAD").stdout.strip()
+        git.run("checkout", "--detach", base)
+        contract = json.loads((contracts / f"{task}.json").read_text(encoding="utf-8"))
+        version, contract_hash, canonical = contract_binding_args(contract)
+        store.set_task_baseline(task, base)
+        store.add_candidate(task, candidate, "synthetic", durable_handoff=True)
+        store.bind_contract(task, candidate, base, version, contract_hash, canonical)
+        add_passing_evidence(store, task, candidate, baseline=base, contract=contract)
+        binding = {"contract_version": version, "contract_hash": contract_hash, "baseline_sha": base, "candidate_sha": candidate}
+        store.add_evidence(task, candidate, EvidenceKind.INTEGRATION, EvidenceStatus.PASSED, binding)
+        store.advance_task(task, Stage.DONE)
+        policy = exact_delivery.prepare_publication(store, task, candidate, "main")
+        number = 300 + index
+        record_publication(store, task, f"https://github.com/o/r/pull/{number}", candidate, "main", delivery_policy=policy)
+        hosting = GitHubClient("o", "r", NumberedTransport(candidate, number))
+        assert GitHubOutboundSync(store, hosting).reconcile_merged(task)
+        with store.conn:
+            store.conn.execute(
+                "UPDATE audit_events SET created_at=? WHERE event_type='delivery.pr_merged_observed' "
+                "AND json_extract(payload, '$.task_id')=?", (end if index == count - 1 else start + index, task),
+            )
+    return store, start, end
+
+
+def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkeypatch, capsys):
+    from stagemesh.domain import Stage
+    from stagemesh.efficiency import format_efficiency
+    from stagemesh import workload_preflight
+    from stagemesh.git import GitWorkspace
+    from stagemesh.workload_preflight import DEFAULT_SNAPSHOT
+
+    # Reuse decoded manifests from the same immutable Git pins in this disposable repository.
+    monkeypatch.setattr(workload_preflight, "read_scope_manifest", lru_cache(maxsize=16)(workload_preflight.read_scope_manifest))
+    project = tmp_path / "project"
+    project.mkdir()
+    store, _start, end = _golden_merge_project(project, 10)
+    providers = {"fixture", "other"}
+    path = tmp_path / "observation.json"
+    try:
+        store.upsert_task("done only", source_id="done")
+        store.advance_task("done", Stage.DONE)
+        store.upsert_task("provider success only", source_id="provider-only")
+        for task, provider, usage in [
+            ("task-0", "fixture", Usage(input=4, model="model-a", cost_amount="0.01", cost_currency="USD")),
+            ("task-1", "other", Usage(output=3, model="model-b", cost_amount="0.02", cost_currency="EUR")),
+            ("provider-only", "fixture", None),
+        ]:
+            record_provider_call(store, task_id=task, purpose="implementation", provider=provider, outcome="succeeded", duration_seconds=1, usage=usage)
+        original = _observation()
+        for receipt in [
+            original,
+            _observation(2, provider="other", value={**original["value"], "amount": "1", "currency": "EUR"}),
+            _observation(3, value={**original["value"], "period_start": "2026-02-01", "period_end": "2026-03-01"}),
+            _observation(4, value={**original["value"], "period_start": "2026-03-01", "period_end": "2026-04-01"}),
+            _observation(5, value={**original["value"], "period_start": "2099-01-01", "period_end": "2100-01-01"}),
+        ]:
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            assert import_operator_observation(store, path, providers) == "IMPORTED"
+    finally:
+        store.close()
+    store = Store(cli_module.db_path(project))
+    try:
+        before = list(store.conn.iterdump())
+        args = {"observation_providers": providers}
+        assert cli_module.main(["--project", str(project), "efficiency", "--json", "--allocate-subscriptions"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        coverage = report["current_merge_verification"]
+        assert coverage["verified_task_share"] == {"numerator": 10, "denominator": 12}
+        assert coverage["verified_task_count"] == coverage["unique_pr_count"] == 10
+        assert coverage["unverifiable_task_count"] == 2
+        assert coverage["no_observation_task_count"] == 0
+        assert report["totals"]["usage"]["calls_unknown"] == 1
+        assert report["totals"]["usage"]["costs"] == [
+            {"amount": "0.02", "currency": "EUR"}, {"amount": "0.01", "currency": "USD"},
+        ]
+        assert {row["model"] for row in report["by_model"]} == {"model-a", "model-b", "unknown"}
+        allocation = report["subscription_allocation"]
+        assert allocation["state"] == "CALCULATED_ESTIMATE"
+        assert {(row["provider"], row["currency"], row["amount_numerator"], row["verified_task_divisor"])
+                for row in allocation["entries"]} == {("fixture", "USD", "12.34", 9), ("fixture", "USD", "12.34", 1), ("other", "EUR", "1", 9)}
+        assert "12.34 USD / 9 verified task(s)" in "\n".join(format_efficiency(report))
+        assert "subscription_allocation" not in efficiency_report(store, ["task-0", "task-0"], **args)
+        subset = efficiency_report(store, ["task-0", "task-0"], allocate_subscriptions=True, **args)
+        assert subset["current_merge_verification"]["verified_task_share"] == {"numerator": 1, "denominator": 1}
+        assert subset["subscription_allocation"]["entries"] == []
+        partial = efficiency_report(store, since=end - 1, until=end, allocate_subscriptions=True, **args)
+        assert partial["subscription_allocation"]["entries"] == []
+        assert list(store.conn.iterdump()) == before
+
+        from stagemesh import efficiency
+        read = efficiency._operator_observation_report
+
+        def mutate_during_read(*args):
+            concurrent = Store(cli_module.db_path(project))
+            try:
+                concurrent.upsert_task("concurrent change", source_id="concurrent")
+            finally:
+                concurrent.close()
+            return read(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_operator_observation_report", mutate_during_read)
+            raced = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert raced["subscription_allocation"]["entries"] == []
+        config = project / ".stagemesh/config.json"
+        original_config = config.read_bytes()
+
+        def change_config_during_read(*args):
+            config.write_bytes(original_config + b"\n")
+            return read(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_operator_observation_report", change_config_during_read)
+            raced = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert raced["current_merge_verification"]["verified_task_count"] == 1
+        assert raced["subscription_allocation"]["entries"] == []
+        git = GitWorkspace(project)
+        base = git.head()
+
+        def change_head_during_read(*args):
+            git.run("checkout", "--detach", str(store.latest_candidate("task-9")["sha"]))
+            return read(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_operator_observation_report", change_head_during_read)
+            raced = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert raced["current_merge_verification"]["verified_task_count"] == 1
+        assert raced["subscription_allocation"]["entries"] == []
+        git.run("checkout", "--detach", base)
+        changed_config = json.loads(original_config)
+        del changed_config["providers"]["fixture"]
+        config.write_text(json.dumps(changed_config), encoding="utf-8")
+        stale_provider_set = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert stale_provider_set["current_merge_verification"]["verified_task_count"] == 1
+        assert stale_provider_set["subscription_allocation"]["entries"] == []
+        (project / DEFAULT_SNAPSHOT).unlink()
+        drifted = efficiency_report(store, allocate_subscriptions=True, **args)
+        assert drifted["current_merge_verification"]["verified_task_count"] == 0
+        assert drifted["subscription_allocation"]["entries"] == []
+    finally:
+        store.close()
+    other = Store(tmp_path / "empty.db")
+    try:
+        other.migrate()
+        empty = efficiency_report(other, allocate_subscriptions=True, **args)
+        assert empty["current_merge_verification"]["verified_task_share"] is None
+        assert empty["subscription_allocation"]["entries"] == []
+    finally:
+        other.close()

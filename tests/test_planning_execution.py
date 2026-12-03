@@ -397,6 +397,10 @@ def test_revise_without_human_decisions_is_replanned_and_rechallenged_once(
     try:
         assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 4
         assert len(list(store.task_audit_events(PLANNING_REVISION_COMPLETED_EVENT, "T-1"))) == 1
+        from stagemesh.efficiency import provider_calls
+        assert [call["purpose"] for call in provider_calls(store, "T-1")] == [
+            "planning_planner", "planning_challenger", "planning_planner_revision", "planning_challenger",
+        ]
     finally:
         store.close()
 
@@ -1521,6 +1525,10 @@ def test_governed_historical_protocol_two_migrates_once_after_reopen(tmp_path, m
         assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 3
         authorities = [json.loads(row["payload"]) for row in store.task_audit_events(AUTH_EVENT, "T-1")]
         assert [row["reason"] for row in authorities] == ["MIGRATE_PROTOCOL3"]
+        from stagemesh.efficiency import provider_calls
+        assert [call["purpose"] for call in provider_calls(store, "T-1")] == [
+            "planning_planner", "planning_challenger", "planning_challenger_migration",
+        ]
     finally:
         store.close()
 
