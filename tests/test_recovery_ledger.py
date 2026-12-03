@@ -516,10 +516,54 @@ def _execute_composed_planning(project, task, store, reopen, monkeypatch):
     assert len(list(store.task_audit_events("planning.challenge_produced", task))) == 1
 
 
-@pytest.mark.parametrize("executed_planning", [False, True], ids=["seeded-planning", "executed-planning"])
-def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path, monkeypatch, executed_planning):
-    """No live providers or hosting writes; planner subprocesses are synthetic."""
+def _execute_composed_implementation(project, task, store, inputs, adapter, command, monkeypatch):
     import json
+
+    from stagemesh import provider_operations, providers
+    from stagemesh.domain import ExecutionStatus
+
+    launch = providers._launch_provider_process
+    observed = []
+
+    def inspect_and_launch(*args, **kwargs):
+        assert not store.conn.in_transaction
+        observer = Store(store.db_path)
+        try:
+            intents = [json.loads(row["payload"]) for row in observer.task_audit_events(provider_operations.EVENT, task)]
+            intent, = [row for row in intents if row["event"] == "intent" and row["inputs"]["role"] == "IMPLEMENT"]
+            qualification, = [json.loads(row["payload"]) for row in observer.task_audit_events("provider.dispatch_qualification", task)]
+            assert qualification["intent_digest"] == intent["digest"]
+            assert qualification["execution_id"] == intent["execution_id"]
+            assert intent["command"] == command
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+                provider_operations.reserve_attempt(observer, inputs, claim_id=None, command=command)
+            observed.append(provider_operations.DispatchIntent(
+                intent["operation_digest"], intent["digest"], intent["execution_id"], intent["attempt"],
+            ))
+        finally:
+            observer.close()
+        return launch(*args, **kwargs)
+
+    with monkeypatch.context() as boundary:
+        boundary.setattr(providers, "_launch_provider_process", inspect_and_launch)
+        result = adapter.run(store, task, None, project)
+    assert result.status is ExecutionStatus.SUCCEEDED, result
+    assert result.durable_handoff and result.candidate_sha is not None
+    operation, = observed
+    return operation, result.candidate_sha
+
+
+@pytest.mark.parametrize(
+    ("executed_planning", "executed_implementation"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["seeded-planning", "executed-planning", "executed-implementation", "executed-planning-and-implementation"],
+)
+def test_composed_objective_delivery_reopens_without_duplicate_effects(
+    tmp_path, monkeypatch, executed_planning, executed_implementation,
+):
+    """Run synthetic planning/implementation and retain simulated review and hosting boundaries."""
+    import json
+    import shlex
     import sys
     from test_accountable_planning_approval import Lifecycle, _gate_config
     from test_exact_delivery import ExactTransport
@@ -572,6 +616,24 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         config = {**governed, **config,
             "planning_gate": {**governed["planning_gate"], **config["planning_gate"]},
             "merging": {"mode": "pr_only", **config["merging"]}}
+    implementation_command = (sys.executable, "-c", "pass # implement")
+    if executed_implementation:
+        script = tmp_path / "synthetic_implementation.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "assert 'generated/ts.test.js' in sys.stdin.read()\n"
+            "target = Path('generated/ts.test.js')\n"
+            "target.parent.mkdir(exist_ok=True)\n"
+            "target.write_text('// composed synthetic candidate\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        implementation_command = (sys.executable, str(script))
+        config.setdefault("providers", {})["fixture-builder"] = {
+            "command": shlex.join(implementation_command), "capabilities": ["code"],
+        }
+        if executed_planning:
+            config["authorization"]["unattended_providers"].append("fixture-builder")
     (project / ".stagemesh/config.json").write_text(json.dumps(config), encoding="utf-8")
     cuts = []
 
@@ -625,29 +687,38 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
 
         inputs = provider_operations.current_implementation_inputs(store, project, task)
         assert inputs is not None
-        implementer = RuntimeCommandAdapter("fixture-builder", (sys.executable, "-c", "pass # implement"))
+        implementer = RuntimeCommandAdapter("fixture-builder", implementation_command)
         _dispatch_receipt(store, implementer)
         command = command_snapshot(implementer.name, implementer.command)
-        require_dispatch_readiness(store, implementer.name, "code", adapter=implementer, launch_cwd=project)
-        operation = provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
-        record_dispatch_qualification(store, operation, adapter=implementer, capability="code", launch_cwd=project)
-        reopen("provider_intent")
-        with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
-            provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
         git = GitWorkspace(project)
-        target = project / "generated/ts.test.js"
-        target.parent.mkdir(exist_ok=True)
-        target.write_text("// composed synthetic candidate\n", encoding="utf-8")
-        git.run("add", "--", "generated/ts.test.js")
-        tree = git.run("write-tree").stdout.strip()
-        candidate = git.run("commit-tree", tree, "-p", fixture.base, "-m", "synthetic lifecycle").stdout.strip()
-        git.run("restore", "--source", fixture.base, "--staged", "--worktree", "--", "generated/ts.test.js")
-        def publish_candidate():
-            store.add_candidate(task, candidate, "fixture-builder", True)
-            record_implementation_identity(store, task, candidate, operation.execution_id, command)
+        if executed_implementation:
+            operation, candidate = _execute_composed_implementation(
+                project, task, store, inputs, implementer, command, monkeypatch,
+            )
+            assert git.run("show", f"{candidate}:generated/ts.test.js").stdout == "// composed synthetic candidate\n"
+            assert git.run("rev-parse", f"{candidate}^").stdout.strip() == fixture.base
+            assert git.run("rev-parse", "HEAD").stdout.strip() == fixture.base
+        else:
+            require_dispatch_readiness(store, implementer.name, "code", adapter=implementer, launch_cwd=project)
+            operation = provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+            record_dispatch_qualification(store, operation, adapter=implementer, capability="code", launch_cwd=project)
+            reopen("provider_intent")
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
+                provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+            target = project / "generated/ts.test.js"
+            target.parent.mkdir(exist_ok=True)
+            target.write_text("// composed synthetic candidate\n", encoding="utf-8")
+            git.run("add", "--", "generated/ts.test.js")
+            tree = git.run("write-tree").stdout.strip()
+            candidate = git.run("commit-tree", tree, "-p", fixture.base, "-m", "synthetic lifecycle").stdout.strip()
+            git.run("restore", "--source", fixture.base, "--staged", "--worktree", "--", "generated/ts.test.js")
 
-        provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
-            candidate_sha=candidate, publish=publish_candidate)
+            def publish_candidate():
+                store.add_candidate(task, candidate, "fixture-builder", True)
+                record_implementation_identity(store, task, candidate, operation.execution_id, command)
+
+            provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
+                candidate_sha=candidate, publish=publish_candidate)
         reopen("candidate_terminal")
         provider_operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED,
             candidate_sha=candidate, publish=lambda: pytest.fail("candidate published twice"))
@@ -738,7 +809,9 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         assert count("audit_events", "event_type='provider.dispatch_qualification'") == 3
         assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='intent'") == (5 if executed_planning else 3)
         assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='terminal'") == (5 if executed_planning else 3)
-        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='process'") == (2 if executed_planning else 0)
+        assert count("audit_events", "event_type='provider.operation' AND json_extract(payload, '$.event')='process'") == (
+            2 * int(executed_planning) + int(executed_implementation)
+        )
         assert count("audit_events", "event_type='candidate.implementation_identity'") == 1
         assert count("evidence", "kind='REVIEW'") == 2
         assert count("candidates", "task_id=?", (task,)) == 1
@@ -750,6 +823,7 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(tmp_path,
         assert not transport.calls("PUT")  # External merge is observed, never repeated.
         posts = transport.calls("POST")
         assert len(posts) == 1 and posts[0][1].endswith("/issues/1000/comments")
-        assert len(cuts) == (25 if executed_planning else 22) and len(set(cuts)) == len(cuts)
+        assert len(cuts) == 22 + 3 * int(executed_planning) - int(executed_implementation)
+        assert len(set(cuts)) == len(cuts)
     finally:
         store.close()
