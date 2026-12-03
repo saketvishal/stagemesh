@@ -16,6 +16,7 @@ import contextlib
 import contextvars
 import os
 import re
+import tomllib
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -250,14 +251,58 @@ def refusal(
     )
 
 
+def _model_pin_value(raw: str, *, configuration: bool) -> str | None:
+    value = raw.strip()
+    if not configuration and value != raw:
+        return None  # A literal argv value must not be reported as a different model.
+    if configuration:
+        quoted = value.startswith(("'", '"'))
+        if "\n" in value or "\r" in value or quoted and (len(value) < 2 or value[-1] != value[0]):
+            return None
+        try:
+            parsed = tomllib.loads(f"model={value}")
+        except tomllib.TOMLDecodeError:
+            if quoted:
+                return None
+            # Retain the existing bare-identifier form without stringifying typed TOML values.
+        else:
+            if set(parsed) != {"model"} or not isinstance(parsed["model"], str):
+                return None
+            value = parsed["model"]
+    return value if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+\-]*", value) else None
+
+
 def pinned_model(argv: Sequence[str]) -> str | None:
-    """The model a command pins (`--model X`, `-m X`, `--model=X`, `-c model=X`), or None when the CLI's own default would apply."""
-    tokens = list(argv)
-    for index, token in enumerate(tokens):
-        if token in ("--model", "-m") and index + 1 < len(tokens):
-            return tokens[index + 1].strip() or None
-        if token.startswith("--model="):
-            return token.split("=", 1)[1].strip() or None
-        if token in ("-c", "--config") and index + 1 < len(tokens) and tokens[index + 1].startswith("model="):
-            return tokens[index + 1].split("=", 1)[1].strip("\"' ") or None
-    return None
+    """Return one unambiguous configured pin; None means absent or unverified, not necessarily a CLI default."""
+    model = None
+    index = 1  # The executable is never an option, even if its name resembles one.
+    while index < len(argv):
+        token = argv[index]
+        index += 1
+        if token == "--":
+            break
+        configuration = token in ("-c", "--config") or token.startswith(("-c", "--config="))
+        if token in ("--model", "-m", "-c", "--config"):
+            if index >= len(argv):
+                return None
+            raw = argv[index]
+            index += 1
+        elif token.startswith(("--model=", "--config=")):
+            raw = token.split("=", 1)[1]
+        elif token.startswith("-c") and not token.startswith("--"):
+            raw = token[2:]
+        else:
+            continue
+        if not raw.strip() or raw.lstrip().startswith("-"):
+            return None
+        if configuration:
+            key, separator, raw = raw.partition("=")
+            if not separator or not key.strip() or not raw.strip():
+                return None
+            if key.strip() != "model":
+                continue
+        value = _model_pin_value(raw, configuration=configuration)
+        if value is None or model is not None:
+            return None
+        model = value
+    return model

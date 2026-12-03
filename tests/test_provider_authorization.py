@@ -180,6 +180,110 @@ def test_pinned_model_is_read_from_the_command(argv, model):
     assert pa.pinned_model(argv) == model
 
 
+@pytest.mark.parametrize("arguments, expected", [
+    (["--", "--model", "prompt-text"], None),
+    (["--model", "--sandbox", "workspace-write"], None),
+    (["--model", "first", "--model", "second"], None),
+    (["--model", "same", "-m", "same"], None),
+    (["--model", "valid", "--model"], None),
+    (["--model", "valid", "--model="], None),
+    (["--model", "valid", "-c", "model="], None),
+    (["--model", "valid", "-c", "model=\"broken"], None),
+    (["--model", "valid", "--config"], None),
+    (["--model", "valid", "--config", "malformed"], None),
+    (["-cmodel=approved"], "approved"),
+    (["--config=model=approved"], "approved"),
+    (["--config", "model='approved'"], "approved"),
+    (["-c", 'model="approved"'], "approved"),
+    (["-c", 'model="approved\\u002dname"'], "approved-name"),
+    (["-c", 'model="broken'], None),
+    (["-c", "model='broken"], None),
+    (["-c", 'model="approved" trailing'], None),
+    (["-c", 'model="approved"\nother="value"'], None),
+    (["-c", "model=--sandbox"], None),
+    (["--model", "valid", "--config=model=other"], None),
+    (["-c", "model_reasoning_effort=high"], None),
+    (["-c", "model_provider=elsewhere"], None),
+    (["--model", "valid", "-c", "model_reasoning_effort=high"], "valid"),
+    (["-c", "unrelated=--model", "value"], None),
+    (["--model", "valid", "--", "--model", "prompt-text"], "valid"),
+    (["--model", "--model=accidental"], None),
+    (["--model", "'literal-quotes'"], None),
+    (["--model", " approved "], None),
+    (["--model= approved "], None),
+    (["-m", "approved "], None),
+    (["-c", " model = approved "], "approved"),
+    (["-c", "model=123"], None),
+    (["--config=model=true"], None),
+    (["-cmodel=2026-01-01"], None),
+    (["-c", 'model="123"'], "123"),
+    (["--model", "123"], "123"),
+])
+def test_model_pin_extraction_is_conservative(arguments, expected):
+    assert pa.pinned_model(["codex", "exec", *arguments]) == expected
+
+
+def test_model_pin_never_reads_executable_as_an_option():
+    assert pa.pinned_model(["--model", "not-a-pin"]) is None
+    assert pa.pinned_model(["--model=not-a-pin"]) is None
+
+
+@pytest.mark.parametrize("arguments", [
+    "-- --model prompt-text",
+    "--model --sandbox workspace-write",
+    "--model first --model second",
+])
+def test_false_model_pins_block_startup_and_report_unknown(tmp_path, monkeypatch, capsys, arguments):
+    from stagemesh import provider_auth
+    from stagemesh.cli import _real_provider_auth_blockers, main
+
+    def no_process(*args, **kwargs):
+        pytest.fail("model-pin inspection must not launch a process")
+
+    monkeypatch.setattr("subprocess.Popen", no_process)
+    monkeypatch.setattr("stagemesh.config.detect_github_repository", lambda project: None)
+    monkeypatch.setattr(provider_auth, "check", lambda names=None, **kw: {"ok": True, "blockers": []})
+    monkeypatch.setenv(pa.UNATTENDED_ENV, "1")
+    project = project_with(tmp_path, {
+        "authorization": {"unattended_providers": ["codex"]},
+        "providers": {"codex": f"codex exec {arguments}"},
+    })
+    assert any("model is not pinned" in item for item in _real_provider_auth_blockers(project))
+    assert main(["--project", str(project), "provider-authorization"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["model_calls_made"] == 0
+    provider, = report["providers"]
+    assert all(stage["model"] is None for stage in provider["stages"].values())
+
+
+def test_attached_model_pins_reach_each_stage_report_without_invocation(tmp_path, monkeypatch, capsys):
+    from stagemesh import provider_auth
+    from stagemesh.cli import _real_provider_auth_blockers, main
+
+    def no_process(*args, **kwargs):
+        pytest.fail("model-pin inspection must not launch a process")
+
+    monkeypatch.setattr("subprocess.Popen", no_process)
+    monkeypatch.setattr("stagemesh.config.detect_github_repository", lambda project: None)
+    monkeypatch.setattr(provider_auth, "check", lambda names=None, **kw: {"ok": True, "blockers": []})
+    monkeypatch.setenv(pa.UNATTENDED_ENV, "1")
+    project = project_with(tmp_path, {
+        "authorization": {"unattended_providers": ["codex"]},
+        "providers": {"codex": {
+            "command": "codex exec --model fallback",
+            "implement_command": "codex exec -cmodel=builder",
+            "review_command": "codex exec --config=model=reviewer",
+        }},
+    })
+    assert _real_provider_auth_blockers(project) == []
+    assert main(["--project", str(project), "provider-authorization"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    provider, = report["providers"]
+    assert report["model_calls_made"] == 0
+    assert provider["stages"]["code"]["model"] == "builder"
+    assert provider["stages"]["review"]["model"] == "reviewer"
+
+
 def test_unpinned_codex_model_blocks_unattended_startup(tmp_path, monkeypatch):
     """First live failure: no `--model`, so the CLI default (rejected for ChatGPT sign-in) applied."""
     from stagemesh import provider_auth
@@ -299,7 +403,8 @@ def test_bare_name_resolving_into_the_project_or_via_relative_path_is_refused(tm
     monkeypatch.setenv("PATH", "nothing-here" + os.pathsep + str(tmp_path / "elsewhere") + os.pathsep + os.environ["PATH"])
     (tmp_path / "elsewhere").mkdir()
     ok = tmp_path / "elsewhere" / fake.name
-    ok.write_text(fake.read_text()); ok.chmod(ok.stat().st_mode | stat.S_IXUSR)
+    ok.write_text(fake.read_text())
+    ok.chmod(ok.stat().st_mode | stat.S_IXUSR)
     assert pa.denial("codex", ["codex", "exec"], {"codex"}, unattended=True, project=proj) is None
 
 

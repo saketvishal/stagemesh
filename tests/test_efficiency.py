@@ -1055,3 +1055,237 @@ def test_the_default_configuration_is_bounded_by_the_earlier_guard(tmp_path: Pat
         if rig.store.get_task(TASK)["status"] == TaskStatus.BLOCKED:
             break
     assert rig.store.get_task(TASK)["status"] == TaskStatus.BLOCKED and rig.spent <= 5
+
+
+def _timed_execution(store, task_id, *, start, finish, kind="VALIDATION", status="SUCCEEDED"):
+    from stagemesh.domain import ExecutionKind
+
+    execution = store.start_execution(task_id=task_id, claim_id=None, kind=ExecutionKind.VALIDATION)
+    # Corrupt and incomplete rows intentionally use the durable schema directly.
+    store.conn.execute(
+        "UPDATE executions SET kind=?, status=?, started_at=?, updated_at=?, actor=?, result=? WHERE id=?",
+        (kind, status, start, finish, "private actor", "private result", execution),
+    )
+    store.conn.commit()
+    return execution
+
+
+def test_validation_report_honors_cutoff_and_does_not_time_incomplete_executions(tmp_path):
+    from stagemesh.efficiency import task_efficiency
+
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for at in (9, 10, 20, 21):
+        evidence = store.add_evidence("T1", "a" * 40, EvidenceKind.VALIDATION, EvidenceStatus.PASSED,
+                                      {"validation_reuse": {"ran": ["unit"], "reused": ["lint"]}})
+        store.conn.execute("UPDATE evidence SET created_at=? WHERE id=?", (at, evidence))
+    store.conn.commit()
+    for start, finish, status in [(10, 12, "SUCCEEDED"), (20, 20, "FAILED"), (21, 25, "SUCCEEDED"),
+                                  (11, 18, "RUNNING"), (12, 19, "UNKNOWN"), (13, 22, "SUCCEEDED")]:
+        _timed_execution(store, "T1", start=start, finish=finish, status=status)
+    try:
+        result = task_efficiency(store, "T1", since=10, until=20)
+        assert (result["checks_executed"], result["checks_reused"]) == (2, 2)
+        assert result["validation_seconds"] == 2
+    finally:
+        store.close()
+
+
+def test_validation_report_missing_timing_is_unknown(tmp_path):
+    from stagemesh.efficiency import format_efficiency, task_efficiency
+
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    _timed_execution(store, "T1", start=10, finish=18, status="RUNNING")
+    try:
+        assert task_efficiency(store, "T1", since=10, until=20)["validation_seconds"] is None
+        report = efficiency_report(store, ["T1"], since=10, until=20)
+        assert report["totals"]["validation_seconds"] is None
+        assert "validation time unknown" in "\n".join(format_efficiency(report))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3, 19, 20])
+def test_execution_elapsed_quantiles_use_raw_global_samples(tmp_path, count):
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    for task in ("T1", "T2"):
+        store.upsert_task(task, source_id=task)
+    for index in range(count):
+        # Deliberately unequal task populations: averaging task medians is wrong.
+        _timed_execution(store, "T1" if index == 0 else "T2", start=10, finish=10 + index, kind="REVIEW")
+    try:
+        report = efficiency_report(store, ["T1", "T2", "T2"], since=10, until=40)
+        summary = report["totals"]["execution_elapsed"]
+        assert summary["sample_count"] == summary["selected_count"] == count
+        assert summary["missing_count"] == 0
+        assert summary["sum_seconds"] == (sum(range(count)) if count else None)
+        assert summary["p50_seconds"] == ((count - 1) / 2 if count >= 2 else None)
+        assert summary["p95_seconds"] == (18 if count == 20 else None)
+        assert summary["minimum_samples"] == {"p50": 2, "p95": 20}
+        assert summary["p95_method"] == "nearest_rank"
+        assert len(report["tasks"]) == min(count, 2)
+        if count:
+            assert summary["by_kind"][0]["p50_seconds"] == summary["p50_seconds"]
+        assert report["totals"]["provider_attempts"] == 0
+        assert report["totals"]["invocation_elapsed"]["sample_count"] == 0
+    finally:
+        store.close()
+
+
+def test_execution_elapsed_marks_invalid_and_incomplete_records_without_disclosing_them(tmp_path):
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    rows = [
+        (10, 10, "VALIDATION", "SUCCEEDED"),  # zero is a measured sample
+        (10, 12, "IMPLEMENTATION", "FAILED"),
+        (19, 20, "INTEGRATION", "SUCCEEDED"),
+        (9, 12, "REVIEW", "SUCCEEDED"),  # outside cohort
+        (21, 22, "REVIEW", "SUCCEEDED"),
+        (11, 12, "REVIEW", "RUNNING"),
+        (11, 12, "REVIEW", "UNKNOWN"),
+        (11, 12, "REVIEW", "private status"),
+        (11, 12, "private kind", "SUCCEEDED"),
+        (11, "private finish", "REVIEW", "SUCCEEDED"),
+        (11, float("inf"), "REVIEW", "SUCCEEDED"),
+        (11, 10, "REVIEW", "SUCCEEDED"),
+        (11, 21, "REVIEW", "SUCCEEDED"),
+        ("private start", 12, "REVIEW", "SUCCEEDED"),
+        (float("inf"), 12, "REVIEW", "SUCCEEDED"),
+        (-float("inf"), 12, "REVIEW", "SUCCEEDED"),
+    ]
+    for start, finish, kind, status in rows:
+        _timed_execution(store, "T1", start=start, finish=finish, kind=kind, status=status)
+    try:
+        result = efficiency_report(store, ["T1"], since=10, until=20)
+        summary = result["totals"]["execution_elapsed"]
+        assert summary["selected_count"] == 11
+        assert summary["sample_count"] == 3 and summary["missing_count"] == 8
+        assert summary["unassignable_start_count"] == 3
+        assert summary["sum_seconds"] == 3
+        assert summary["missing_reasons"] == {
+            "running": 1, "unknown_status": 2, "unknown_kind": 1, "invalid_finish": 2,
+            "inverted_timestamps": 1, "unfinished_at_cutoff": 1,
+        }
+        assert {group["kind"] for group in summary["by_kind"]} == {
+            "IMPLEMENTATION", "VALIDATION", "REVIEW", "INTEGRATION", "UNKNOWN",
+        }
+        assert "private" not in json.dumps(result)
+        assert result["totals"]["validation_seconds"] == 0
+        from stagemesh.efficiency import format_efficiency
+        rendered = "\n".join(format_efficiency(result))
+        assert "recorded execution lifecycle elapsed" in rendered
+        assert "execution-start cohort" in rendered and "recovery terminalization" in rendered
+        assert "not overall wall time or provider process runtime" in rendered
+        assert "3 start(s) unassignable" in rendered
+        assert "validation time 0.0s (observed sum)" in rendered
+    finally:
+        store.close()
+
+
+def test_execution_elapsed_overflow_remains_unknown(tmp_path):
+    store = Store(tmp_path / "timing.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for _ in range(20):
+        _timed_execution(store, "T1", start=0, finish=1e308)
+    _timed_execution(store, "T1", start=-1e308, finish=1e308)
+    try:
+        report = efficiency_report(store, ["T1"], since=-1e308)
+        summary = report["totals"]["execution_elapsed"]
+        assert summary["sample_count"] == 20 and summary["missing_count"] == 1
+        assert summary["missing_reasons"] == {"unrepresentable_duration": 1}
+        assert summary["sum_seconds"] is None
+        assert summary["p50_seconds"] == summary["p95_seconds"] == 1e308
+        assert report["totals"]["validation_seconds"] is None
+    finally:
+        store.close()
+
+
+def test_execution_elapsed_is_read_only_deduplicated_and_survives_reopen(tmp_path):
+    database = tmp_path / "timing.db"
+    store = Store(database)
+    store.migrate()
+    for task in ("T1", "T2", "outside"):
+        store.upsert_task(task, source_id=task)
+    for task, start, finish in [("T1", 10, 20), ("T2", 15, 20), ("outside", 10, 20)]:
+        _timed_execution(store, task, start=start, finish=finish)
+    before = list(store.conn.iterdump())
+    expected = efficiency_report(store, ["T1", "T2"], since=10, until=20)
+    assert list(store.conn.iterdump()) == before
+    store.close()
+    store = Store(database)
+    try:
+        report = efficiency_report(store, ["T1", "T2", "T1"], since=10, until=20)
+        assert report == expected
+        assert report["totals"]["execution_elapsed"]["sum_seconds"] == 15
+        assert report["totals"]["execution_elapsed"]["p50_seconds"] == 7.5
+        assert report["tasks"][0]["execution_elapsed"]["sum_seconds"] == 10
+        assert report["tasks"][1]["execution_elapsed"]["sum_seconds"] == 5
+        assert "concurrent intervals overlap" in report["totals"]["execution_elapsed"]["note"]
+        assert efficiency_report(store, ["missing"])["totals"]["execution_elapsed"]["sample_count"] == 0
+    finally:
+        store.close()
+    other = Store(tmp_path / "other.db")
+    other.migrate()
+    try:
+        assert efficiency_report(other)["totals"]["execution_elapsed"]["sample_count"] == 0
+    finally:
+        other.close()
+
+
+def test_planning_purposes_survive_recording_reopen_and_budgets(tmp_path):
+    from stagemesh.efficiency import format_efficiency
+
+    roles = ["planning_planner", "planning_planner_revision", "planning_challenger", "planning_challenger_migration"]
+    database = tmp_path / "roles.db"
+    store = Store(database)
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    for role in roles:
+        record_provider_call(store, task_id="T1", purpose=role, provider="fixture", outcome="succeeded",
+                             duration_seconds=2, usage=Usage(input=3, output=1))
+    assert [call["purpose"] for call in provider_calls(store, "T1")] == roles
+    store.close()
+    store = Store(database)
+    try:
+        before = list(store.conn.iterdump())
+        report = efficiency_report(store)
+        assert {row["role"] for row in report["by_role"]} == set(roles)
+        assert report["tasks"][0]["attempts_by_purpose"] == dict.fromkeys(roles, 1)
+        assert report["totals"]["provider_attempts"] == 4 and report["totals"]["usage"]["input"] == 12
+        assert report["totals"]["invocation_elapsed"]["sum_seconds"] == 8
+        rendered = "\n".join(format_efficiency(report))
+        assert all(role in rendered for role in roles)
+        assert "historical receipts" in rendered
+        assert check_task_budget(store, "T1", BudgetPolicy(max_provider_calls_per_task=4)).exceeded == "provider_calls"
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+
+def test_unknown_provider_purposes_never_become_implementation_or_escape_reports(tmp_path):
+    from stagemesh.efficiency import format_efficiency
+
+    store = Store(tmp_path / "roles.db")
+    store.migrate()
+    store.upsert_task("task", source_id="T1")
+    record_provider_call(store, task_id="T1", purpose="private new purpose", provider="fixture", outcome="succeeded", duration_seconds=1)
+    for role in ["private historical purpose", None, {"private": "purpose"}, "implementation"]:
+        store.add_audit_event(PROVIDER_CALL, {"task_id": "T1", "purpose": role, "outcome": "succeeded"})
+    try:
+        before = list(store.conn.iterdump())
+        calls = provider_calls(store, "T1")
+        assert [call["purpose"] for call in calls] == ["unknown"] * 4 + ["implementation"]
+        report = efficiency_report(store)
+        assert report["tasks"][0]["attempts_by_purpose"] == {"unknown": 4, "implementation": 1}
+        assert report["totals"]["provider_attempts"] == 5
+        assert "private" not in json.dumps(report) + "\n".join(format_efficiency(report))
+        assert "historical receipts" in report["purpose_note"]
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()

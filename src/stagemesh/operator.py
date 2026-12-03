@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .block_kinds import BlockKind
 from .delivery_state import DELIVERY_UNBLOCKED, EXTERNALLY_BLOCKED
-from .efficiency import invocation_elapsed, usage_totals
+from .efficiency import PURPOSE_NOTE, invocation_elapsed, provider_purpose, usage_totals
 from .execution_ownership import recovery_identity_state, tree_cleanup_state
 from .external_evidence import external_evidence_records
 from .observability import health
@@ -306,7 +306,8 @@ def _recent_efficiency_row(store: Store) -> Mapping[str, object]:
     return {
         "scope": f"latest {RECENT_METRIC_LIMIT} records per type; samples, not lifetime totals",
         "provider_attempts": len(calls),
-        "attempts_by_purpose": dict(Counter(str(call.get("purpose") or "unknown") for call in calls)),
+        "attempts_by_purpose": dict(Counter(provider_purpose(call.get("purpose")) for call in calls)),
+        "purpose_note": PURPOSE_NOTE,
         "failed_provider_attempts": sum(call.get("outcome") in ("failed", "timeout") for call in calls),
         "provider_outcome_unknown": sum(call.get("outcome") not in ("succeeded", "failed", "timeout") for call in calls),
         "provider_seconds": elapsed["sum_seconds"],

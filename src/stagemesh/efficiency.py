@@ -35,12 +35,17 @@ from pathlib import Path
 from typing import Any
 
 from .audit import record_audit
+from .domain import ExecutionKind
 from .persistence import Store
 from .redaction import redact_mapping
 
 PROVIDER_CALL = "provider.call"
 STAGE_TRANSITION = "stage.transition"
-PURPOSES = ("diagnosis", "implementation", "remediation", "review", "research")
+PURPOSES = (
+    "diagnosis", "implementation", "remediation", "review", "research",
+    "planning_planner", "planning_planner_revision", "planning_challenger", "planning_challenger_migration",
+)
+PURPOSE_NOTE = "Recorded purpose only; historical receipts coerced to implementation cannot be reclassified."
 BUDGET_EXHAUSTED = "task.budget_exhausted"
 OPERATOR_OBSERVATION = "efficiency.operator_observation"
 _OBSERVATION_CHECKPOINT = "efficiency.operator_observation_checkpoint"
@@ -312,6 +317,11 @@ def _valid_duration(value: object) -> float | None:
     return None
 
 
+def provider_purpose(value: object) -> str:
+    """Preserve only known producer roles; unknown history cannot establish implementation."""
+    return value if isinstance(value, str) and value in PURPOSES else "unknown"
+
+
 def record_provider_call(
     store: Store,
     *,
@@ -325,8 +335,7 @@ def record_provider_call(
     usage: Usage | None = None,
 ) -> None:
     """Record one provider invocation. Never raises: measurement must not change what it measures."""
-    if purpose not in PURPOSES:
-        purpose = "implementation"
+    purpose = provider_purpose(purpose)
     duration = _valid_duration(duration_seconds)
     try:
         record_audit(store, PROVIDER_CALL, {
@@ -387,7 +396,10 @@ def provider_calls(store: Store, task_id: str, since: float = 0.0, until: float 
         "AND (? IS NULL OR created_at<=?) ORDER BY created_at, rowid",
         (PROVIDER_CALL, task_id, since, until, until),
     ).fetchall()
-    return [{**_loads(row["payload"]), "at": float(row["created_at"])} for row in rows]
+    calls = [{**_loads(row["payload"]), "at": float(row["created_at"])} for row in rows]
+    for call in calls:
+        call["purpose"] = provider_purpose(call.get("purpose"))
+    return calls
 
 
 def equivalent_failure_streak(calls: list[dict[str, Any]]) -> tuple[int, str | None]:
@@ -497,6 +509,81 @@ def invocation_elapsed(calls: list[dict[str, Any]]) -> dict[str, Any]:
         "source": "recorded_invocation_duration", "window_basis": "receipt_recorded_at",
         "note": "sum of observed invocation durations, not wall time; missing durations and unrepresentable sums are unknown",
     }
+
+
+def _finite_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _execution_sample(row: sqlite3.Row, until: float | None) -> tuple[float | None, str | None]:
+    if row["kind"] not in tuple(ExecutionKind):
+        return None, "unknown_kind"
+    status = row["status"]
+    if status not in ("SUCCEEDED", "FAILED"):
+        return None, "running" if status == "RUNNING" else "unknown_status"
+    finished = _finite_timestamp(row["updated_at"])
+    if finished is None:
+        return None, "invalid_finish"
+    if finished < row["started_at"]:
+        return None, "inverted_timestamps"
+    if until is not None and finished > until:
+        return None, "unfinished_at_cutoff"
+    duration = _valid_duration(finished - row["started_at"])
+    return duration, "unrepresentable_duration" if duration is None else None
+
+
+def _execution_summary(records: list[tuple[str, float | None, str | None]]) -> dict[str, Any]:
+    summary = invocation_elapsed([{"duration_seconds": duration} for _kind, duration, _reason in records])
+    reasons: dict[str, int] = {}
+    for _kind, _duration, reason in records:
+        if reason is not None:
+            reasons[reason] = reasons.get(reason, 0) + 1
+    return {
+        **summary, "selected_count": len(records), "missing_reasons": reasons,
+        "source": "recorded_execution_lifecycle_elapsed", "window_basis": "execution_started_at",
+        "note": "sum of observed execution lifecycle durations, not overall wall time or provider process runtime; "
+                "concurrent intervals overlap, recovery terminalization may include delay, and inter-stage waiting is absent; "
+                "no samples or an unrepresentable sum remains unknown",
+    }
+
+
+def execution_elapsed(store: Store, task_ids: list[str], since: float, until: float | None) -> dict[str, Any]:
+    """Read the execution-start cohort; invalid starts cannot be assigned to its window."""
+    records: list[tuple[str, float | None, str | None]] = []
+    unassignable = 0
+    for task_id in dict.fromkeys(task_ids):
+        for row in store.conn.execute(
+            "SELECT kind,status,started_at,updated_at FROM executions WHERE task_id=? ORDER BY rowid", (task_id,),
+        ):
+            started = _finite_timestamp(row["started_at"])
+            if started is None:
+                unassignable += 1
+                continue
+            if started < since or (until is not None and started > until):
+                continue
+            kind = str(row["kind"]) if row["kind"] in tuple(ExecutionKind) else "UNKNOWN"
+            records.append((kind, *_execution_sample(row, until)))
+    return {
+        **_execution_summary(records), "unassignable_start_count": unassignable,
+        "by_kind": [
+            {"kind": kind, **_execution_summary([record for record in records if record[0] == kind])}
+            for kind in sorted({record[0] for record in records})
+        ],
+    }
+
+
+def _validation_seconds(summary: dict[str, Any]) -> float | None:
+    for group in summary["by_kind"]:
+        if group["kind"] == "VALIDATION":
+            value = group["sum_seconds"]
+            return None if value is None else round(value, 3)
+    return None
 
 
 def _grouped_usage(calls: list[dict[str, Any]], field: str, label: str) -> list[dict[str, Any]]:
@@ -683,15 +770,14 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
         )
     ]
     ran = reused = 0
-    validation_seconds = 0.0
-    for row in store.conn.execute("SELECT payload FROM evidence WHERE task_id=? AND kind='VALIDATION' AND created_at>=?", (task_id, since)):
+    elapsed = execution_elapsed(store, [task_id], since, until)
+    for row in store.conn.execute(
+        "SELECT payload FROM evidence WHERE task_id=? AND kind='VALIDATION' AND created_at>=? "
+        "AND (? IS NULL OR created_at<=?)", (task_id, since, until, until),
+    ):
         reuse = _loads(row["payload"]).get("validation_reuse") or {}
         ran += len(reuse.get("ran") or [])
         reused += len(reuse.get("reused") or [])
-    for row in store.conn.execute(
-        "SELECT started_at, updated_at FROM executions WHERE task_id=? AND kind='VALIDATION' AND started_at>=?", (task_id, since)
-    ):
-        validation_seconds += max(0.0, float(row["updated_at"]) - float(row["started_at"]))
     task = store.get_task(task_id)
     merged = store.conn.execute(
         "SELECT created_at FROM audit_events WHERE event_type='window.fast_forward_merged' AND json_extract(payload, '$.task_id') = ? "
@@ -702,6 +788,7 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
         "current_merge_verification": current_merge_verification(store, task_id, since, until),
         "provider_attempts": len(calls),
         "attempts_by_purpose": by_purpose,
+        "purpose_note": PURPOSE_NOTE,
         "usage_by_role": _grouped_usage(calls, "purpose", "role"),
         "usage_by_provider": _grouped_usage(calls, "provider", "provider"),
         "usage_by_model": _grouped_usage(calls, "model", "model"),
@@ -713,7 +800,8 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
         "stage_transitions": len(transitions),
         "checks_executed": ran,
         "checks_reused": reused,
-        "validation_seconds": round(validation_seconds, 3),
+        "validation_seconds": _validation_seconds(elapsed),
+        "execution_elapsed": elapsed,
         "usage": usage_totals(calls),
         "created_at": None if task is None else float(task["created_at"]),
         "merged_at": None if merged is None else float(merged["created_at"]),
@@ -948,7 +1036,10 @@ def efficiency_report(
 ) -> dict[str, Any]:
     ids = list(dict.fromkeys(task_ids)) if task_ids is not None else [str(r["id"]) for r in store.tasks()]
     all_tasks = [task_efficiency(store, task_id, since, until) for task_id in ids]
-    tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"] or t["current_merge_verification"]["observation_count"]]
+    tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"]
+             or t["current_merge_verification"]["observation_count"] or t["execution_elapsed"]["selected_count"]
+             or t["execution_elapsed"]["unassignable_start_count"]]
+    elapsed = execution_elapsed(store, ids, since, until)
     delivery = [task["current_merge_verification"] for task in all_tasks]
     verified = [item for item in delivery if item["state"] == "CURRENTLY_VERIFIED_MERGED"]
     calls = [call for t in ids for call in provider_calls(store, t, since, until)]
@@ -980,6 +1071,7 @@ def efficiency_report(
         "by_outcome": _grouped_usage(calls, "outcome", "outcome"),
         "window": {"since": since, "until": until},
         "project_scope": "current_store",
+        "purpose_note": PURPOSE_NOTE,
         **({"operator_observations": _operator_observation_report(store, observation_providers, datetime.now(UTC))}
            if task_ids is None and observation_providers is not None else {}),
         "totals": {
@@ -988,7 +1080,8 @@ def efficiency_report(
             "stage_transitions": sum(t["stage_transitions"] for t in tasks),
             "checks_executed": sum(t["checks_executed"] for t in tasks),
             "checks_reused": sum(t["checks_reused"] for t in tasks),
-            "validation_seconds": round(sum(t["validation_seconds"] for t in tasks), 3),
+            "validation_seconds": _validation_seconds(elapsed),
+            "execution_elapsed": elapsed,
             "usage": usage_totals(calls),
             "invocation_elapsed": invocation_elapsed(calls),
         },
@@ -1001,12 +1094,12 @@ def efficiency_report(
     }
 
 
-def _format_elapsed(summary: dict[str, Any]) -> str:
+def _format_elapsed(summary: dict[str, Any], label: str = "observed invocation sum") -> str:
     def seconds(key: str) -> str:
         value = summary[key]
         return "unknown" if value is None else f"{value:.3f}s"
 
-    return (f"observed invocation sum {seconds('sum_seconds')} (not wall time); "
+    return (f"{label} {seconds('sum_seconds')} (not wall time); "
             f"{summary['sample_count']} duration sample(s), {summary['missing_count']} missing; "
             f"p50 {seconds('p50_seconds')} (min 2), p95 {seconds('p95_seconds')} (nearest rank, min 20)")
 
@@ -1027,12 +1120,24 @@ def _format_observations(summary: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _format_execution_elapsed(elapsed: dict[str, Any]) -> list[str]:
+    lines = ["recorded execution lifecycle elapsed: execution-start cohort; " + elapsed["note"] +
+             f"; {elapsed['selected_count']} selected, {elapsed['sample_count']} sample(s), {elapsed['missing_count']} missing; "
+             f"{elapsed['unassignable_start_count']} start(s) unassignable to window"]
+    for group in elapsed["by_kind"]:
+        detail = _format_elapsed(group, "observed lifecycle sum")
+        lines.append(f"  stage {group['kind']}: " + detail + f"; missing reasons {group['missing_reasons']}")
+    return lines
+
+
 def format_efficiency(report: dict[str, Any]) -> list[str]:
     totals = report["totals"]
     usage = totals["usage"]
+    validation_time = "unknown" if totals["validation_seconds"] is None else f"{totals['validation_seconds']:.1f}s (observed sum)"
     lines = [
         f"provider attempts: {totals['provider_attempts']} (equivalent-failure retries: {totals['equivalent_failure_retries']})",
-        f"checks executed: {totals['checks_executed']}, reused: {totals['checks_reused']}; validation time {totals['validation_seconds']:.1f}s; stage transitions: {totals['stage_transitions']}",
+        PURPOSE_NOTE,
+        f"checks executed: {totals['checks_executed']}, reused: {totals['checks_reused']}; validation time {validation_time}; stage transitions: {totals['stage_transitions']}",
         "usage (provider-reported): "
         + (f"input {usage['input']}, output {usage['output']}, cached input {usage['cached_input']}" if usage["calls_reporting"] else "unknown")
         + f"; {usage['calls_reporting']} call(s) reported, {usage['calls_unknown']} unknown",
@@ -1051,6 +1156,8 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
                      "current local authority, merge receipt recorded-time window; not historical acceptance or live hosting status")
     if "invocation_elapsed" in totals:
         lines.append(_format_elapsed(totals["invocation_elapsed"]) + "; window: receipt recorded time")
+    if "execution_elapsed" in totals:
+        lines.extend(_format_execution_elapsed(totals["execution_elapsed"]))
     if "operator_observations" in report:
         lines.extend(_format_observations(report["operator_observations"]))
     for grouping, label in (("by_provider", "provider"), ("by_role", "role"), ("by_model", "model"), ("by_outcome", "outcome")):
@@ -1070,6 +1177,8 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
             + ("" if task["seconds_to_merge"] is None else f", {task['seconds_to_merge']:.0f}s to merge")
             + ("; " + _format_elapsed(task["invocation_elapsed"]) if "invocation_elapsed" in task else "")
         )
+        for group in task.get("execution_elapsed", {}).get("by_kind", []):
+            lines.append(f"    stage {group['kind']}: " + _format_elapsed(group, "observed lifecycle sum"))
     return lines
 
 
