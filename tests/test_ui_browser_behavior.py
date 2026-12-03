@@ -90,6 +90,17 @@ DRIVER = r"""
       if (body.items.length) body.items.push({...body.items[0], task_id: "new-recorded-action", recorded_at: "2099-01-01T00:00:00Z"});
       return new Response(JSON.stringify(body), {status: res.status, headers: {"Content-Type": "application/json"}});
     }
+    if (u.includes("/api/v1/providers") && scenario.startsWith("providerModels")) {
+      control.log.push("providers " + (opts?.method || "GET"));
+      const body = await res.json();
+      if (scenario === "providerModelsLegacy") {
+        for (const provider of body.providers) delete provider.model_catalog;
+      } else if (scenario === "providerModelsText") {
+        body.providers.find((provider) => provider.name === "codex").model_catalog.models[0].id =
+          '<img src=x onerror="window.modelMarkupExecuted=true">';
+      }
+      return new Response(JSON.stringify(body), {status: res.status, headers: {"Content-Type": "application/json"}});
+    }
     if (!activity) return res;
     if (control.dropKey) {
       const body = await res.json();
@@ -514,6 +525,23 @@ DRIVER = r"""
       out.refreshed = $("providers-summary").textContent.includes("Provider calls 0");
     },
 
+    async providerModels() {
+      $("show-providers").click();
+      await until(() => $("providers-summary").textContent.includes("Observed"), "provider model snapshot");
+      const headers = [...$("providers-table").querySelectorAll("thead th")];
+      const column = headers.findIndex((header) => header.textContent === "Models");
+      out.modelHeader = column >= 0 && headers[column].scope === "col";
+      out.models = Object.fromEntries([...$("provider-rows").rows].map((row) =>
+        [row.cells[0].textContent, column >= 0 ? row.cells[column].textContent : null]));
+      out.modelElements = column < 0 ? -1 : [...$("provider-rows").rows].reduce(
+        (count, row) => count + row.cells[column].querySelectorAll("img,script,input,button,select").length, 0);
+      out.markupExecuted = window.modelMarkupExecuted === true;
+      out.summary = $("providers-summary").textContent;
+      out.providerRequests = control.log.filter((entry) => entry.startsWith("providers "));
+    },
+    async providerModelsLegacy() { await scenarios.providerModels(); },
+    async providerModelsText() { await scenarios.providerModels(); },
+
     // Load more is accepted but its second-page response is still in flight when a refresh happens.
     async pending() {
       await until(() => rows() === 100, "first page");
@@ -825,6 +853,26 @@ def status_base(tmp_path: Path):
     httpd.server_close()
 
 
+@pytest.fixture
+def model_status_base(status_base, tmp_path: Path):
+    config_dir = tmp_path / ".stagemesh"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.json").write_text(json.dumps({
+        "providers": {
+            "codex": {"command": "model-test-not-installed", "operator_models": ["publisher/model-1", "model_2"]},
+            "claude": {"command": "model-test-not-installed"},
+        },
+    }), encoding="utf-8")
+    store = Store(tmp_path / "status-ui.sqlite3")
+    task = store.upsert_task("Recorded provider", source="local", source_id="recorded-provider")
+    execution = store.start_execution(
+        task_id=task, claim_id=None, kind=ExecutionKind.REVIEW, actor="retired"
+    )
+    store.finish_execution(execution, ExecutionStatus.FAILED, actor="retired")
+    store.close()
+    yield status_base
+
+
 def run_scenario(base: str, scenario: str, tmp_path: Path) -> dict:
     browser = _find_browser()
     if browser is None:
@@ -1011,6 +1059,26 @@ def test_provider_view_distinguishes_recorded_invocation_and_never_probes_provid
     assert result["invokedRows"] == 2
     assert result["emptyRows"] == 0 and "No loaded providers match" in result["emptyMessage"]
     assert result["refreshed"] is True
+
+
+@pytest.mark.parametrize("scenario", ["providerModels", "providerModelsLegacy", "providerModelsText"])
+def test_provider_models_are_unverified_text_without_discovery_or_controls(model_status_base, tmp_path: Path, scenario: str):
+    result = run_scenario(model_status_base, scenario, tmp_path)
+    assert result["modelHeader"] is True
+    assert result["modelElements"] == 0 and result["markupExecuted"] is False
+    assert result["providerRequests"] == ["providers GET"]
+    assert "Provider calls 0, network calls 0, database writes 0" in result["summary"]
+    if scenario == "providerModelsLegacy":
+        assert set(result["models"].values()) == {"Discovery unsupported or unknown; availability unverified"}
+    else:
+        assert result["models"]["claude"] == "Discovery unsupported or unknown; availability unverified"
+        assert result["models"]["retired"] == "Not configured"
+        assert "operator-entered; availability unverified" in result["models"]["codex"]
+        assert "model_2" in result["models"]["codex"]
+        if scenario == "providerModelsText":
+            assert '<img src=x onerror="window.modelMarkupExecuted=true">' in result["models"]["codex"]
+        else:
+            assert "publisher/model-1" in result["models"]["codex"]
 
 
 def test_desktop_palette_keyboard_map_and_explicit_notifications_are_bounded(status_base, tmp_path: Path):
