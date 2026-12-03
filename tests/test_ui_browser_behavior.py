@@ -102,10 +102,17 @@ DRIVER = r"""
       control.log.push("providers " + (opts?.method || "GET"));
       const body = await res.json();
       if (scenario === "providerModelsLegacy") {
-        for (const provider of body.providers) delete provider.model_catalog;
+        for (const provider of body.providers) {
+          delete provider.model_catalog;
+          delete provider.configured_model_pins;
+        }
       } else if (scenario === "providerModelsText") {
-        body.providers.find((provider) => provider.name === "codex").model_catalog.models[0].id =
-          '<img src=x onerror="window.modelMarkupExecuted=true">';
+        const codex = body.providers.find((provider) => provider.name === "codex");
+        const markup = '<img src=x onerror="window.modelMarkupExecuted=true">';
+        codex.model_catalog.models[0].id = markup;
+        codex.configured_model_pins.IMPLEMENT = markup;
+        body.providers.find((provider) => provider.name === "claude").configured_model_pins =
+          {IMPLEMENT: "unsupported-stage", REVIEW: {id: "invalid-shape"}};
       }
       return new Response(JSON.stringify(body), {status: res.status, headers: {"Content-Type": "application/json"}});
     }
@@ -554,11 +561,17 @@ DRIVER = r"""
       await until(() => $("providers-summary").textContent.includes("Observed"), "provider model snapshot");
       const headers = [...$("providers-table").querySelectorAll("thead th")];
       const column = headers.findIndex((header) => header.textContent === "Models");
+      const pinColumn = headers.findIndex((header) => header.textContent === "Configured model pins");
       out.modelHeader = column >= 0 && headers[column].scope === "col";
+      out.pinHeader = pinColumn >= 0 && headers[pinColumn].scope === "col";
       out.models = Object.fromEntries([...$("provider-rows").rows].map((row) =>
         [row.cells[0].textContent, column >= 0 ? row.cells[column].textContent : null]));
+      out.pins = Object.fromEntries([...$("provider-rows").rows].map((row) =>
+        [row.cells[0].textContent, pinColumn >= 0 ? row.cells[pinColumn].textContent : null]));
       out.modelElements = column < 0 ? -1 : [...$("provider-rows").rows].reduce(
         (count, row) => count + row.cells[column].querySelectorAll("img,script,input,button,select").length, 0);
+      out.pinElements = pinColumn < 0 ? -1 : [...$("provider-rows").rows].reduce(
+        (count, row) => count + row.cells[pinColumn].querySelectorAll("img,script,input,button,select").length, 0);
       out.markupExecuted = window.modelMarkupExecuted === true;
       out.summary = $("providers-summary").textContent;
       out.providerRequests = control.log.filter((entry) => entry.startsWith("providers "));
@@ -886,8 +899,12 @@ def model_status_base(status_base, tmp_path: Path):
     config_dir.mkdir(exist_ok=True)
     (config_dir / "config.json").write_text(json.dumps({
         "providers": {
-            "codex": {"command": "model-test-not-installed", "operator_models": ["publisher/model-1", "model_2"]},
-            "claude": {"command": "model-test-not-installed"},
+            "codex": {
+                "command": "model-test-not-installed --model builder-v1",
+                "review_command": "model-test-not-installed --model publisher/model-1",
+                "operator_models": ["publisher/model-1", "model_2"],
+            },
+            "claude": {"command": "model-test-not-installed", "capabilities": ["REVIEW"]},
         },
     }), encoding="utf-8")
     store = Store(tmp_path / "status-ui.sqlite3")
@@ -1096,14 +1113,18 @@ def test_provider_view_distinguishes_recorded_invocation_and_never_probes_provid
 
 
 @pytest.mark.parametrize("scenario", ["providerModels", "providerModelsLegacy", "providerModelsText"])
-def test_provider_models_are_unverified_text_without_discovery_or_controls(model_status_base, tmp_path: Path, scenario: str):
+def test_provider_catalog_and_configured_pins_are_read_only_text(model_status_base, tmp_path: Path, scenario: str):
     result = run_scenario(model_status_base, scenario, tmp_path)
-    assert result["modelHeader"] is True
-    assert result["modelElements"] == 0 and result["markupExecuted"] is False
+    assert result["modelHeader"] is True and result["pinHeader"] is True
+    assert result["modelElements"] == result["pinElements"] == 0
+    assert result["markupExecuted"] is False
     assert result["providerRequests"] == ["providers GET"]
     assert "Provider calls 0, network calls 0, database writes 0" in result["summary"]
+    assert result["pins"]["claude"] == "Review: Unknown"
+    assert result["pins"]["retired"] == "Not applicable"
     if scenario == "providerModelsLegacy":
         assert set(result["models"].values()) == {"Discovery unsupported or unknown; availability unverified"}
+        assert result["pins"]["codex"] == "Implement: Unknown / Review: Unknown"
     else:
         assert result["models"]["claude"] == "Discovery unsupported or unknown; availability unverified"
         assert result["models"]["retired"] == "Not configured"
@@ -1111,8 +1132,12 @@ def test_provider_models_are_unverified_text_without_discovery_or_controls(model
         assert "model_2" in result["models"]["codex"]
         if scenario == "providerModelsText":
             assert '<img src=x onerror="window.modelMarkupExecuted=true">' in result["models"]["codex"]
+            assert result["pins"]["codex"] == (
+                'Implement: <img src=x onerror="window.modelMarkupExecuted=true"> / Review: publisher/model-1'
+            )
         else:
             assert "publisher/model-1" in result["models"]["codex"]
+            assert result["pins"]["codex"] == "Implement: builder-v1 / Review: publisher/model-1"
 
 
 def test_desktop_palette_keyboard_map_and_explicit_notifications_are_bounded(status_base, tmp_path: Path):

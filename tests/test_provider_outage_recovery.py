@@ -180,6 +180,89 @@ def test_recorded_weekly_deadline_survives_restart_and_fixed_lookback(tmp_path, 
         store.close()
 
 
+@pytest.mark.parametrize("stage", [IMPLEMENT, REVIEW])
+@pytest.mark.parametrize("older_reason,older_wait,newer_wait,expected_reason", [
+    ("quota_rate_limit", 86400, 300, "quota_rate_limit"),
+    ("quota_rate_limit", 300, 86400, "transient_provider_failure"),
+    ("quota_rate_limit", 86400, 86400, "transient_provider_failure"),
+    ("authentication_failure", 300, 86400, "authentication_failure"),
+])
+def test_pool_display_uses_governing_cooldown_after_restart(
+    tmp_path, monkeypatch, stage, older_reason, older_wait, newer_wait, expected_reason,
+):
+    now = 100000.0
+    monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: now))
+
+    def unexpected_launch(*_args, **_kwargs):
+        pytest.fail("cooldown reporting launched a provider")
+
+    monkeypatch.setattr(RuntimeCommandAdapter, "execute", unexpected_launch)
+    monkeypatch.setattr(RuntimeCommandAdapter, "review_candidate", unexpected_launch)
+    path = tmp_path / "cooldown.db"
+    with closing(Store(path)) as store:
+        store.migrate()
+        for index, (reason, wait) in enumerate(((older_reason, older_wait), ("transient_provider_failure", newer_wait))):
+            store.add_audit_event("provider.failure", {
+                "task_id": "A", "stage": stage, "provider": "scripted", "reason": reason, "retry_at": now + wait,
+            })
+            store.conn.execute("UPDATE audit_events SET created_at=? WHERE rowid=last_insert_rowid()", (now - 2 + index,))
+        store.conn.commit()
+
+    pool = pool_for()
+    with closing(Store(path)) as store:
+        before = list(store.conn.iterdump())
+        verdict, = pool.evaluate(store, stage, "A")
+        cooldown, = active_cooldowns(store, pool.cooldown_seconds, now=now)
+        assert not verdict.eligible
+        assert verdict.reason.startswith(f"provider_cooldown: {expected_reason}")
+        assert cooldown["failure_class"] == expected_reason
+        if expected_reason == "authentication_failure":
+            assert pool.next_retry_at(store, stage, "A") is None
+        else:
+            governing_wait = max(older_wait, newer_wait)
+            assert f"{governing_wait}s left" in verdict.reason
+            assert pool.next_retry_at(store, stage, "A") == cooldown["retry_at"] == now + governing_wait
+        assert list(store.conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("durable_reason,durable_wait,limiter_reason,limiter_wait,display", [
+    ("quota_rate_limit", 86400, "transient_provider_failure", 300, "durable"),
+    ("quota_rate_limit", 300, "transient_provider_failure", 86400, "limiter"),
+    ("quota_rate_limit", 86400, "transient_provider_failure", 86400, "limiter"),
+    ("authentication_failure", 300, "transient_provider_failure", 86400, "durable"),
+    ("quota_rate_limit", 86400, "authentication_failure", 300, "limiter"),
+])
+def test_pool_display_compares_durable_and_in_memory_deadlines(
+    tmp_path, monkeypatch, durable_reason, durable_wait, limiter_reason, limiter_wait, display,
+):
+    from stagemesh import concurrency
+
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(provider_pool_module, "time", clock)
+    monkeypatch.setattr(concurrency, "time", clock)
+    pool = pool_for()
+    pool.limiter = concurrency.ProviderLimiter()
+    pool.limiter.cool_down("scripted", limiter_wait, limiter_reason)
+    with closing(Store(tmp_path / "cooldown.db")) as store:
+        store.migrate()
+        store.add_audit_event("provider.failure", {
+            "task_id": "A", "stage": IMPLEMENT, "provider": "scripted",
+            "reason": durable_reason, "retry_at": now + durable_wait,
+        })
+        verdict, = pool.evaluate(store, IMPLEMENT, "A")
+        assert not verdict.eligible
+        if display == "limiter":
+            assert verdict.reason == pool.limiter.cooling("scripted")
+        else:
+            assert verdict.reason.startswith(f"provider_cooldown: {durable_reason}")
+            assert f"{durable_wait}s left" in verdict.reason
+        if "authentication_failure" in {durable_reason, limiter_reason}:
+            assert pool.next_retry_at(store, IMPLEMENT, "A") is None
+        else:
+            assert pool.next_retry_at(store, IMPLEMENT, "A") == now + max(durable_wait, limiter_wait)
+
+
 @pytest.mark.parametrize("reason,temporary", [
     ("transient_provider_failure", True), ("quota_rate_limit", True),
     ("authentication_failure", False), ("provider_unavailable", False),

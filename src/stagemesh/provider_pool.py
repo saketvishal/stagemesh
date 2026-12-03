@@ -190,6 +190,7 @@ class _RecentProviderFailure:
     reason: str
     detail: str
     event_id: str
+    retry_at: float
 
 
 class ProviderLog:
@@ -380,7 +381,10 @@ class ProviderPool:
                 verdicts.append(Verdict(name, False, _capacity_reason(adapter, capacity, capability)))
             else:
                 cooling = self.limiter.cooling(name) if self.limiter is not None else None
-                if cooling is not None and self.limiter is not None and self.limiter.temporary_retry_at(name) is None:
+                limiter_retry_at = (
+                    self.limiter.temporary_retry_at(name) if cooling is not None and self.limiter is not None else None
+                )
+                if cooling is not None and limiter_retry_at is None:
                     verdicts.append(Verdict(name, False, cooling))
                     continue
                 check_authority()
@@ -388,7 +392,11 @@ class ProviderPool:
                 if recent is not None and recent.reason == PROVIDER_UNAVAILABLE and stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
                     record_provider_availability(store, name, stage, recent.event_id)
                     recent = self._recent_failure(store, stage, task_id, name, shared_quota=shared_quota)
-                if recent is not None and (cooling is None or recent.reason not in _TEMPORARY_CAPACITY_OUTCOMES):
+                if recent is not None and (
+                    limiter_retry_at is None
+                    or recent.reason not in _TEMPORARY_CAPACITY_OUTCOMES
+                    or recent.retry_at > limiter_retry_at
+                ):
                     verdicts.append(Verdict(name, False, recent.detail))
                 elif cooling is not None:
                     verdicts.append(Verdict(name, False, cooling))
@@ -464,10 +472,10 @@ class ProviderPool:
                 detail = f"recent_failure: {reason} {age}s ago (cooldown {int(cooldown)}s)"
             else:
                 continue
-            failure = _RecentProviderFailure(reason, detail, str(row["id"]))
+            failure = _RecentProviderFailure(reason, detail, str(row["id"]), retry_at)
             if reason not in _TEMPORARY_CAPACITY_OUTCOMES:
                 return failure
-            if temporary is None:
+            if temporary is None or failure.retry_at > temporary.retry_at:
                 temporary = failure
         return temporary
 

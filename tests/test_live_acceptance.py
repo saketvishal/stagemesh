@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import urllib.error
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,16 @@ from stagemesh.domain import ExecutionKind, ExecutionStatus
 from stagemesh.e2e_acceptance import END_TO_END_REQUIREMENTS, end_to_end_acceptance
 from stagemesh.final_report import candidate_sha, render_final_report
 from stagemesh.persistence import Store
+from stagemesh.provider_operations import (
+    DispatchIntent,
+    OperationInputs,
+    bind_process,
+    cancel_unstarted,
+    finish_attempt,
+    reserve_attempt,
+)
 from stagemesh.qualification import qualification_commands
+from stagemesh.review_identity import command_snapshot
 
 
 def _store(root: Path) -> Store:
@@ -29,7 +39,8 @@ def test_provider_execution_status_is_not_proven_without_store(tmp_path: Path) -
     assert provider_execution_status(tmp_path, "codex") == "NOT_PROVEN"
 
 
-def test_provider_execution_status_uses_completed_provider_execution(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outcome", [ExecutionStatus.FAILED, ExecutionStatus.SUCCEEDED])
+def test_provider_execution_status_rejects_completion_without_launch(tmp_path: Path, outcome: ExecutionStatus) -> None:
     store = _store(tmp_path)
     try:
         execution_id = store.start_execution(
@@ -38,11 +49,74 @@ def test_provider_execution_status_uses_completed_provider_execution(tmp_path: P
             kind=ExecutionKind.IMPLEMENTATION,
             actor="codex",
         )
-        store.finish_execution(execution_id, ExecutionStatus.FAILED, result="provider_timeout")
+        store.finish_execution(execution_id, outcome)
     finally:
         store.close()
 
-    assert provider_execution_status(tmp_path, "codex") == "PROVEN"
+    assert provider_execution_status(tmp_path, "codex") == "NOT_PROVEN"
+
+
+def _reserve_provider_operation(store: Store, role: str, provider: str = "codex") -> DispatchIntent:
+    inputs = OperationInputs(
+        task_id="T-1", repository="owner/project", baseline_sha="a" * 40, contract_digest="b" * 64,
+        workload_digest="c" * 64, role=role, candidate_sha=None, plan_digest=None, challenge_digest=None,
+        approval_digest=None,
+    )
+    return reserve_attempt(
+        store, inputs, claim_id=None, command=command_snapshot(provider, ["codex", "--synthetic-fixture"]),
+    )
+
+
+def test_provider_execution_status_rejects_durable_no_start_receipt(tmp_path: Path) -> None:
+    with closing(_store(tmp_path)) as store:
+        intent = _reserve_provider_operation(store, "IMPLEMENT")
+        cancel_unstarted(store, intent, result="provider_unavailable")
+
+    assert provider_execution_status(tmp_path, "codex") == "NOT_PROVEN"
+
+
+@pytest.mark.parametrize("kind", [ExecutionKind.IMPLEMENTATION, ExecutionKind.REVIEW])
+def test_provider_execution_status_distinguishes_child_and_review_owner(tmp_path: Path, kind: ExecutionKind) -> None:
+    with closing(_store(tmp_path)) as store:
+        execution_id = store.start_execution(
+            task_id="T-1", claim_id=None, kind=kind, actor="codex", pid=1234,
+            process_create_time=123.0, boot_id="fixture-boot", executable="/fixture/recorded-process",
+        )
+        store.finish_execution(execution_id, ExecutionStatus.FAILED, result="fixture-failure")
+
+    expected = "PROVEN" if kind == ExecutionKind.IMPLEMENTATION else "NOT_PROVEN"
+    assert provider_execution_status(tmp_path, "codex") == expected
+
+
+def test_provider_execution_status_requires_launch_receipt_for_recovery_setup_actor_collision(tmp_path: Path) -> None:
+    provider = "fixture:tool-recovery-setup"
+    with closing(_store(tmp_path)) as store:
+        execution_id = store.start_execution(
+            task_id="T-1", claim_id=None, kind=ExecutionKind.IMPLEMENTATION, actor=provider, pid=1234,
+            process_create_time=123.0, boot_id="fixture-boot", executable="/fixture/owner",
+        )
+        store.finish_execution(execution_id, ExecutionStatus.FAILED, result="tool_recovery_setup_not_started")
+        assert provider_execution_status(tmp_path, provider) == "NOT_PROVEN"
+
+        intent = _reserve_provider_operation(store, "IMPLEMENT", provider)
+        bind_process(store, intent, pid=1235, process_create_time=124.0, boot_id="fixture-boot", executable="/fixture/child")
+        finish_attempt(store, intent, ExecutionStatus.SUCCEEDED)
+
+    assert provider_execution_status(tmp_path, provider) == "PROVEN"
+
+
+@pytest.mark.parametrize("role", ["IMPLEMENT", "REVIEW_NORMAL", "REVIEW_ADVERSE"])
+@pytest.mark.parametrize("outcome", [ExecutionStatus.FAILED, ExecutionStatus.SUCCEEDED])
+def test_provider_execution_status_accepts_bound_terminal_child(
+    tmp_path: Path, role: str, outcome: ExecutionStatus,
+) -> None:
+    with closing(_store(tmp_path)) as store:
+        intent = _reserve_provider_operation(store, role)
+        bind_process(store, intent, pid=1234, process_create_time=123.0, boot_id="fixture-boot", executable="/fixture/child")
+        assert provider_execution_status(tmp_path, "codex") == "NOT_PROVEN"
+        finish_attempt(store, intent, outcome)
+
+    assert provider_execution_status(tmp_path, "CODEX") == "PROVEN"
 
 
 def test_provider_execution_status_ignores_non_provider_stage(tmp_path: Path) -> None:

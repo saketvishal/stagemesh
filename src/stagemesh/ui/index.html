@@ -314,10 +314,10 @@
     <button type="button" id="providers-refresh">Refresh providers</button>
   </form>
   <p id="providers-message" role="status" aria-live="polite"></p>
-  <p class="muted">Executable discovery does not invoke a provider. Durable live acceptance and recorded executions are independent evidence. Billing usage remains unknown unless a provider reports it. Model IDs entered by an operator are unverified; model discovery may be unsupported or unknown.</p>
+  <p class="muted">Executable discovery does not invoke a provider. Durable live acceptance and recorded executions are independent evidence. Billing usage remains unknown unless a provider reports it. Model availability and discovery may be unknown. Configured pins show the model IDs set for each stage.</p>
   <table id="providers-table" tabindex="-1">
     <caption class="sr">Configured, authorized, locally discovered, live-accepted, cooling, and recorded provider invocation states.</caption>
-    <thead><tr><th scope="col">Provider</th><th scope="col">Source</th><th scope="col">Capabilities</th><th scope="col">Models</th><th scope="col">Authorization</th><th scope="col">Executable</th><th scope="col">Live acceptance</th><th scope="col">Cooldown</th><th scope="col">Invocations</th><th scope="col">Last recorded use</th></tr></thead>
+    <thead><tr><th scope="col">Provider</th><th scope="col">Source</th><th scope="col">Capabilities</th><th scope="col">Models</th><th scope="col">Configured model pins</th><th scope="col">Authorization</th><th scope="col">Executable</th><th scope="col">Live acceptance</th><th scope="col">Cooldown</th><th scope="col">Invocations</th><th scope="col">Last recorded use</th></tr></thead>
     <tbody id="provider-rows"></tbody>
   </table>
 </main>

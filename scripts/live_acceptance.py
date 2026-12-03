@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+# The executable adds the checkout source path before importing StageMesh.
+# ruff: noqa: E402
+
 import argparse
 import json
+import math
 import sys
 import urllib.error
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,24 +18,24 @@ from stagemesh.config import load_config
 from stagemesh.domain import ExecutionKind, ExecutionStatus
 from stagemesh.github import GitHubClient, UrlLibGitHubTransport
 from stagemesh.persistence import Store
+from stagemesh.provider_operations import OperationRefusal, _history
 from stagemesh.providers import ProviderValidationError, adapters_from_config
 
 
 def provider_execution_status(root: Path, provider: str) -> str:
+    """Report recorded subprocess execution, independent of success or account identity."""
     db = root / ".stagemesh" / "stagemesh.sqlite3"
     if not db.is_file():
         return "NOT_PROVEN"
-    store = Store(db)
-    try:
-        row = store.conn.execute(
+    with closing(Store(db)) as store:
+        rows = store.conn.execute(
             """
-            SELECT 1
+            SELECT id, kind
             FROM executions
             WHERE lower(actor)=lower(?)
               AND kind IN (?, ?)
               AND status IN (?, ?)
-            ORDER BY updated_at DESC, rowid DESC
-            LIMIT 1
+              AND pid IS NOT NULL
             """,
             (
                 provider,
@@ -39,10 +44,47 @@ def provider_execution_status(root: Path, provider: str) -> str:
                 ExecutionStatus.SUCCEEDED,
                 ExecutionStatus.FAILED,
             ),
-        ).fetchone()
-    finally:
-        store.close()
-    return "PROVEN" if row else "NOT_PROVEN"
+        ).fetchall()
+        needs_launch_receipt: set[str] = set()
+        # Recovery setup uses a pseudo-actor that can collide with a configured provider.
+        setup_actor = provider.lower().endswith(":tool-recovery-setup")
+        for row in rows:
+            process = store.execution_process_identity(row["id"])
+            if not (
+                process.is_known
+                and type(process.pid) is int and process.pid > 0
+                and isinstance(process.create_time, (int, float))
+                and math.isfinite(process.create_time) and process.create_time > 0
+                and isinstance(process.boot_id, str) and process.boot_id.strip()
+                and isinstance(process.executable, str) and process.executable.strip()
+            ):
+                continue
+            # Ordinary implementation rows record the child. Review and setup
+            # rows can record the StageMesh owner before launching any child.
+            if row["kind"] == ExecutionKind.IMPLEMENTATION and not setup_actor:
+                return "PROVEN"
+            needs_launch_receipt.add(row["id"])
+        if needs_launch_receipt and _bound_child_launch_recorded(store, needs_launch_receipt):
+            return "PROVEN"
+    return "NOT_PROVEN"
+
+
+def _bound_child_launch_recorded(store: Store, execution_ids: set[str]) -> bool:
+    try:
+        history = _history(store)
+    except OperationRefusal:
+        return False
+    launched = {row["intent_digest"] for row in history if row["event"] == "process"}
+    terminal = {
+        row["intent_digest"] for row in history
+        if row["event"] == "terminal" and row["status"] in {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED}
+    }
+    return any(
+        row["execution_id"] in execution_ids
+        and row["inputs"]["role"] in {"IMPLEMENT", "REVIEW_NORMAL", "REVIEW_ADVERSE"}
+        and row["digest"] in launched and row["digest"] in terminal
+        for row in history if row["event"] == "intent"
+    )
 
 
 def live_acceptance_checks(root: Path = ROOT) -> list[dict[str, str]]:

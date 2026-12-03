@@ -1100,6 +1100,14 @@
     return "Discovery unsupported or unknown; availability unverified";
   }
 
+  function providerModelPins(provider) {
+    const stages = [["IMPLEMENT", "Implement"], ["REVIEW", "Review"]];
+    return stages.filter(([stage]) => provider.capabilities.includes(stage)).map(([stage, label]) => {
+      const pin = provider.configured_model_pins?.[stage];
+      return label + ": " + (typeof pin === "string" && pin ? pin : "Unknown");
+    }).join(" / ") || "Not applicable";
+  }
+
   function providerRows() {
     if (!providersSnapshot) return [];
     const search = $("provider-search").value.trim().toLocaleLowerCase();
@@ -1153,6 +1161,7 @@
       cell(row, provider.name); cell(row, provider.command_source);
       cell(row, provider.capabilities.join(", ") || "recorded only");
       cell(row, providerModels(provider));
+      cell(row, providerModelPins(provider));
       cell(row, provider.authorization_configured
         ? provider.authorized_for_unattended ? "authorized" : "not authorized"
         : "allowlist absent");
