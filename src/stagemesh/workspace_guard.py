@@ -356,6 +356,20 @@ class WorkspaceLease:
         if owner is not None and owner.get("token") == self._token:
             _atomic_write(self._gitdir / OWNER_FILE, {**owner, "execution_id": execution_id})
 
+    def bind_before_launch(self, execution_id: str | None) -> str:
+        """Bind a reserved execution, or allocate its ID before a legacy process starts."""
+        execution_id = str(uuid.uuid4()) if execution_id is None else execution_id
+        self.execution_id = execution_id
+        try:
+            with _owner_mutex(self._gitdir) as locked:
+                if not locked:
+                    raise self._fail("before_launch", "workspace_owned_by_another_execution", observed=None)
+                owner = self._check_ownership("before_launch", observed_head=None)
+                _atomic_write(self._gitdir / OWNER_FILE, {**owner, "execution_id": execution_id})
+        except OSError as exc:
+            raise self._fail("before_launch", "ownership_record_unwritable", observed=None, detail=str(exc)) from exc
+        return execution_id
+
     def _read_owner(self) -> dict[str, Any] | None:
         try:
             return _read_json(self._gitdir / OWNER_FILE)
@@ -380,7 +394,7 @@ class WorkspaceLease:
 
     # -- checks ---------------------------------------------------------------------------------------------------------
 
-    def _check_ownership(self, stage: str, observed_head: str | None) -> None:
+    def _check_ownership(self, stage: str, observed_head: str | None) -> dict[str, Any]:
         try:
             owner = _read_json(self._gitdir / OWNER_FILE)
             ledger_bytes = (self._gitdir / LEDGER_FILE).read_bytes()
@@ -390,6 +404,7 @@ class WorkspaceLease:
             raise self._fail(stage, "workspace_ownership_lost", observed=observed_head, detail=f"owner is now {(owner or {}).get('execution_id') or (owner or {}).get('claim_id')}")
         if ledger_bytes != self._ledger_bytes:
             raise self._fail(stage, "ownership_ledger_changed", observed=observed_head)
+        return owner
 
     def _observe(self, stage: str) -> dict[str, Any]:
         try:

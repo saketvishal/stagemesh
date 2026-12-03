@@ -210,6 +210,22 @@ def _validate_process(store: Store, value: JsonObject, intent: JsonObject) -> No
             raise ValueError('process identity changed')
 
 
+def _workspace_binding_refused(store: Store, intent: JsonObject) -> bool:
+    from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION
+
+    if _input(intent['inputs']).role != 'IMPLEMENT':
+        return False
+    events = store.task_audit_events(EXTERNAL_WORKSPACE_MUTATION, str(intent['task_id']))
+    details = (json.loads(row['payload'], object_pairs_hook=_unique) for row in events)
+    return sum(
+        isinstance(detail, dict)
+        and detail.get('execution_id') == intent['execution_id']
+        and detail.get('claim_id') == intent['claim_id']
+        and detail.get('stage') == 'IMPLEMENTATION:before_launch'
+        for detail in details
+    ) == 1
+
+
 def _validate_outcome(store: Store, value: JsonObject, intent: JsonObject) -> None:
     if value['event'] == 'process':
         _validate_process(store, value, intent)
@@ -222,7 +238,10 @@ def _validate_outcome(store: Store, value: JsonObject, intent: JsonObject) -> No
         raise ValueError('candidate')
     row = store.conn.execute('SELECT * FROM executions WHERE id=?', (intent['execution_id'],)).fetchone()
     if value['status'] == 'NOT_STARTED':
-        if value['result'] not in {'provider_unavailable', 'agy_settings_unavailable'}:
+        from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION
+
+        if (value['result'] not in {'provider_unavailable', 'agy_settings_unavailable'}
+                and not (value['result'] == EXTERNAL_WORKSPACE_MUTATION and _workspace_binding_refused(store, intent))):
             raise ValueError('no-start reason invalid')
         if row['status'] != ExecutionStatus.FAILED or row['pid'] is not None or row['result'] != value['result'] or row['candidate_sha'] != value['candidate_sha']:
             raise ValueError('no-start evidence invalid')
@@ -380,14 +399,12 @@ def _current_delivery_inputs(store: Store, project: object, task: str, role: str
     from pathlib import Path
     from .config import load_config
     from .contracts import bind_contract, bound_contract_from_record
-    from .exact_delivery import required
     from .workload_preflight import preflight_workload, frozen_workload_selection_problem, workload_identity
 
     if not isinstance(project, Path):
         raise OperationRefusal('operation_project_invalid')
     config = load_config(project)
-    history = _history(store)
-    if config.governance_profile != 'governed-sdd' and not required(store, task, project) and not any(row['task_id'] == task for row in history):
+    if not delivery_operation_required(store, project, task, governance_profile=config.governance_profile):
         return None
     report = preflight_workload(project, store)
     problem = frozen_workload_selection_problem(project, store, task, report=report)
@@ -414,6 +431,14 @@ def _current_delivery_inputs(store: Store, project: object, task: str, role: str
         None if candidate is None else str(candidate['sha']), plan, challenge, approval)
     result.validate()
     return result
+
+
+def delivery_operation_required(store: Store, project: Path, task: str, *, governance_profile: str | None) -> bool:
+    """Recognize the same durable delivery scope before reservation and when projecting capacity."""
+    from .exact_delivery import required
+
+    history = _history(store)
+    return governance_profile == 'governed-sdd' or required(store, task, project) or any(row['task_id'] == task for row in history)
 
 
 def _implementation_planning(store: Store, project: object, task: str, baseline: str, contract: str, *, boundary: str) -> tuple[str | None, str | None, str | None]:

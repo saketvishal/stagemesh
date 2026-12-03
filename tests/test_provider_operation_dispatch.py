@@ -73,6 +73,45 @@ def test_readiness_invalidation_after_reservation_is_proved_not_started(tmp_path
         rig.store.close()
 
 
+@pytest.mark.parametrize('runtime', [False, True])
+def test_workspace_binding_refusal_after_reservation_is_proved_not_started(tmp_path, monkeypatch, runtime):
+    from contextlib import closing
+
+    from stagemesh.execution import SubprocessExecutor
+    from stagemesh.persistence import Store
+    from stagemesh.workspace_guard import EXTERNAL_WORKSPACE_MUTATION, WorkspaceLease
+
+    rig = Rig(tmp_path, {'first': 'ok'})
+    bind_inputs(monkeypatch, rig)
+    adapter = rig.pool.adapters['first']
+    executor = adapter if runtime else SubprocessExecutor(adapter.command, name=adapter.name)
+    popen = providers.subprocess.Popen
+
+    def forbid_provider_launch(argv, *args, **kwargs):
+        if tuple(argv)[1:] == tuple(adapter.command)[1:]:
+            pytest.fail('provider launched after the workspace binding refused dispatch')
+        return popen(argv, *args, **kwargs)
+
+    def refuse_binding(lease, execution_id):
+        assert execution_id is not None
+        lease.execution_id = execution_id
+        raise lease._fail('before_launch', 'workspace_ownership_lost', observed=None)
+
+    monkeypatch.setattr(providers.subprocess, 'Popen', forbid_provider_launch)
+    monkeypatch.setattr(WorkspaceLease, 'bind_before_launch', refuse_binding)
+    try:
+        result = executor.run(rig.store, TASK, None, rig.project)
+        assert result.failure_reason == EXTERNAL_WORKSPACE_MUTATION
+        with closing(Store(rig.store.db_path)) as reopened:
+            intent, terminal = provider_operations._history(reopened)
+            assert terminal['intent_digest'] == intent['digest']
+            assert (terminal['status'], terminal['result']) == ('NOT_STARTED', EXTERNAL_WORKSPACE_MUTATION)
+            assert reopened.execution_process_identity(intent['execution_id']).pid is None
+            assert provider_operations.recovery_problem(reopened, task_id=TASK) is None
+    finally:
+        rig.store.close()
+
+
 def test_missing_receipt_does_not_prevent_independently_qualified_fallback(tmp_path, monkeypatch):
     rig = Rig(tmp_path, {'unqualified': 'ok', 'qualified': 'ok'})
     bind_inputs(monkeypatch, rig, readiness=False)

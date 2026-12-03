@@ -825,7 +825,7 @@ def test_runtime_records_redacted_observed_load_receipt_before_candidate(
     lease = SimpleNamespace(
         path=tmp_path,
         check=lambda _phase: None,
-        bind_execution=lambda _execution_id: None,
+        bind_before_launch=lambda execution_id: execution_id or "fixture-execution",
         after_agent=lambda: None,
         seal=lambda _sha: None,
     )
@@ -958,7 +958,7 @@ def test_runtime_activates_claude_plugin_skill_and_requires_load_evidence(
     lease = SimpleNamespace(
         path=tmp_path,
         check=lambda _phase: None,
-        bind_execution=lambda _execution_id: None,
+        bind_before_launch=lambda execution_id: execution_id or "fixture-execution",
         after_agent=lambda: None,
         seal=lambda _sha: None,
     )
@@ -1103,7 +1103,7 @@ def test_runtime_configures_codex_mcp_and_requires_invocation_receipt(
     lease = SimpleNamespace(
         path=tmp_path,
         check=lambda _phase: None,
-        bind_execution=lambda _execution_id: None,
+        bind_before_launch=lambda execution_id: execution_id or "fixture-execution",
         after_agent=lambda: None,
         seal=lambda _sha: None,
     )

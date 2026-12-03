@@ -26,6 +26,108 @@ def pool_for(cooldown=0.2):
                         cooldown_seconds=cooldown, log=ProviderLog(echo=False))
 
 
+def _record_protected_delivery_scope(store, task_id):
+    from stagemesh.exact_delivery import POLICY_EVENT
+
+    store.add_audit_event(POLICY_EVENT, {"task_id": task_id})
+
+
+@pytest.fixture
+def governed_review_outage(tmp_path):
+    from test_provider_acceptance import _dispatch_receipt
+    from test_provider_operations import inputs
+    from test_provider_pool import _provider_executables
+
+    from stagemesh import provider_operations as operations
+    from stagemesh.contracts import bind_contract
+    from stagemesh.provider_acceptance import record_dispatch_qualification
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity
+
+    runtime = tmp_path / ".stagemesh"
+    runtime.mkdir()
+    (runtime / "config.json").write_text('{"github":{"owner":"org","repo":"repo"}}', encoding="utf-8")
+    store = Store(runtime / "stagemesh.sqlite3")
+    try:
+        store.migrate()
+        store.upsert_task("fixture delivery", source="github", source_id="1")
+        baseline = store.set_task_baseline("1", "a" * 40)
+        bound = bind_contract(tmp_path, "1", baseline_sha=baseline)
+        store.bind_task_contract("1", baseline, bound.version, bound.digest, bound.canonical_json)
+        builder = RuntimeCommandAdapter("builder", (sys.executable, "-c", "print('build fixture')"))
+        alias = RuntimeCommandAdapter("reviewer", (sys.executable, "-c", "print('review fixture')"))
+        fallback_path = _provider_executables(tmp_path / "cli", ["fallback"])["fallback"]
+        fallback = RuntimeCommandAdapter("fallback", (fallback_path, "-c", "print('fallback fixture')"))
+        for adapter in (builder, alias, fallback):
+            _dispatch_receipt(store, adapter)
+        command = command_snapshot(builder.name, builder.command_for("code"), builder.all_commands())
+        intent = operations.reserve_attempt(
+            store, inputs(contract_digest=bound.digest, workload_digest=None), claim_id=None, command=command,
+        )
+        record_dispatch_qualification(store, intent, adapter=builder, capability="code", launch_cwd=tmp_path)
+        candidate = "d" * 40
+        store.add_candidate("1", candidate, builder.name, True)
+        operations.finish_attempt(store, intent, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
+        record_implementation_identity(store, "1", candidate, intent.execution_id, command)
+        yield tmp_path, store, candidate, builder, alias, fallback
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("require_independent", [False, True])
+def test_governed_review_pool_never_waits_for_an_executable_alias(
+    governed_review_outage, monkeypatch, require_independent,
+):
+    from stagemesh import provider_operations as operations
+    from stagemesh import provider_review_operations as review_operations
+    from stagemesh.review_identity import command_snapshot
+
+    project, store, candidate, builder, alias, _fallback = governed_review_outage
+    deadline = time.time() + 6 * 86400
+    store.add_audit_event("provider.failure", {
+        "task_id": "2", "stage": IMPLEMENT, "provider": alias.name,
+        "reason": "quota_rate_limit", "retry_at": deadline,
+    })
+    pool = ProviderPool(
+        [builder, alias], {REVIEW: (alias.name,)}, project=project, require_independent=require_independent,
+    )
+    before = list(store.conn.iterdump())
+    token = review_operations.enter_review(store, project, "1", candidate, "normal")
+    try:
+        command = command_snapshot(alias.name, alias.command_for("review"), alias.all_commands())
+        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
+            review_operations.reserve_review(store, project, "1", candidate, command, adapter=alias, launch_cwd=project)
+    finally:
+        review_operations.leave_review(token)
+    assert pool.next_retry_at(store, REVIEW, "1", builder.name) is None
+    monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: deadline))
+    verdict, = pool.evaluate(store, REVIEW, "1", builder.name)
+    assert not verdict.eligible and verdict.reason.startswith("operation_review_not_independent")
+    assert list(store.conn.iterdump()) == before
+
+
+def test_governed_review_pool_preserves_only_a_qualified_fallback_deadline(governed_review_outage, monkeypatch):
+    from test_provider_acceptance import _dispatch_receipt
+
+    project, store, candidate, builder, alias, fallback = governed_review_outage
+    now = time.time()
+    for adapter, deadline in ((alias, now + 20), (fallback, now + 40)):
+        store.add_audit_event("provider.failure", {
+            "task_id": "2", "stage": IMPLEMENT, "provider": adapter.name,
+            "reason": "quota_rate_limit", "retry_at": deadline,
+        })
+    pool = ProviderPool([builder, alias, fallback], {REVIEW: (alias.name, fallback.name)}, project=project)
+    before = list(store.conn.iterdump())
+    assert pool.next_retry_at(store, REVIEW, "1", builder.name) == now + 40
+    assert list(store.conn.iterdump()) == before
+    _dispatch_receipt(store, fallback, checked_at=0)
+    assert pool.next_retry_at(store, REVIEW, "1", builder.name) is None
+    _dispatch_receipt(store, fallback)
+    monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: now + 40, monotonic=time.monotonic))
+    adapter, verdicts = pool.review_adapter(store, "1", candidate, builder.name)
+    assert adapter is not None and [item.name for item in adapter.adapters] == [fallback.name]
+    assert {item.provider: item.eligible for item in verdicts} == {alias.name: False, fallback.name: True}
+
+
 @pytest.mark.parametrize("stage", [IMPLEMENT, REVIEW])
 @pytest.mark.parametrize("later_short_wait", [False, True])
 @pytest.mark.parametrize("clear_provider", ["scripted", "*"])
@@ -125,6 +227,7 @@ def test_shared_capacity_wait_crosses_stages_without_breaking_independence(tmp_p
 @pytest.mark.parametrize(("recorded_stage", "restart_stage"), [(IMPLEMENT, REVIEW), (REVIEW, IMPLEMENT)])
 def test_provider_quota_remains_shared_across_stages_after_reopen(tmp_path, monkeypatch, recorded_stage, restart_stage):
     rig = Rig(tmp_path, ["A", "B"])
+    _record_protected_delivery_scope(rig.store, "B")
     deadline = time.time() + 7 * 86400
     rig.store.add_audit_event("provider.failure", {
         "task_id": "A", "stage": recorded_stage, "provider": "scripted",
@@ -161,11 +264,29 @@ def test_task_local_failure_does_not_cross_stages_after_reopen(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize(("recorded_stage", "next_stage"), [(IMPLEMENT, REVIEW), (REVIEW, IMPLEMENT)])
+def test_legacy_quota_does_not_inherit_another_tasks_protection(tmp_path, recorded_stage, next_stage):
+    with closing(Store(tmp_path / ".stagemesh" / "cooldowns.db")) as store:
+        store.migrate()
+        _record_protected_delivery_scope(store, "governed")
+        deadline = time.time() + 86400
+        store.add_audit_event("provider.failure", {
+            "task_id": "governed", "stage": recorded_stage, "provider": "scripted",
+            "reason": "quota_rate_limit", "retry_at": deadline,
+        })
+        pool = pool_for(cooldown=60)
+        assert pool.evaluate(store, next_stage, "legacy", "other")[0].eligible
+        assert pool.next_retry_at(store, next_stage, "legacy", "other") is None
+        assert not pool.evaluate(store, recorded_stage, "legacy", "other")[0].eligible
+        assert pool.next_retry_at(store, recorded_stage, "legacy", "other") == deadline
+
+
 def test_available_cli_does_not_clear_the_same_providers_active_quota(tmp_path):
-    path = tmp_path / "cooldowns.db"
+    path = tmp_path / ".stagemesh" / "cooldowns.db"
     now = time.time()
     with closing(Store(path)) as store:
         store.migrate()
+        _record_protected_delivery_scope(store, "B")
         store.add_audit_event("provider.failure", {
             "task_id": "A", "stage": IMPLEMENT, "provider": "scripted",
             "reason": "quota_rate_limit", "retry_at": now + 86400,
@@ -192,8 +313,9 @@ def test_available_cli_does_not_clear_the_same_providers_active_quota(tmp_path):
     ("no_implementation_change", False),
 ])
 def test_only_active_non_temporary_failure_can_mask_cross_stage_quota(tmp_path, reason, active):
-    with closing(Store(tmp_path / "cooldowns.db")) as store:
+    with closing(Store(tmp_path / ".stagemesh" / "cooldowns.db")) as store:
         store.migrate()
+        _record_protected_delivery_scope(store, "B")
         now = time.time()
         store.add_audit_event("provider.failure", {
             "task_id": "A", "stage": IMPLEMENT, "provider": "scripted",
@@ -217,8 +339,9 @@ def test_active_auth_block_never_projects_a_quota_wake_for_that_provider(tmp_pat
     from stagemesh.concurrency import ProviderLimiter
 
     now = time.time()
-    with closing(Store(tmp_path / "cooldowns.db")) as store:
+    with closing(Store(tmp_path / ".stagemesh" / "cooldowns.db")) as store:
         store.migrate()
+        _record_protected_delivery_scope(store, "B")
         auth = {
             "task_id": "A", "stage": REVIEW, "provider": "scripted",
             "reason": "authentication_failure", "retry_at": now + 600,
@@ -255,8 +378,9 @@ def test_active_auth_block_never_projects_a_quota_wake_for_that_provider(tmp_pat
 
 def test_successful_review_does_not_leave_a_task_local_wake_blocker(tmp_path):
     now = time.time()
-    with closing(Store(tmp_path / "cooldowns.db")) as store:
+    with closing(Store(tmp_path / ".stagemesh" / "cooldowns.db")) as store:
         store.migrate()
+        _record_protected_delivery_scope(store, "A")
         store.add_audit_event("provider.failure", {
             "task_id": "A", "stage": REVIEW, "provider": "scripted",
             "reason": "review_failure", "retry_at": now + 600,
@@ -280,8 +404,9 @@ def test_live_shared_auth_block_masks_only_its_own_cross_stage_quota(tmp_path, m
     fake_time = SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic)
     monkeypatch.setattr(concurrency_module, "time", fake_time)
     monkeypatch.setattr(provider_pool_module, "time", fake_time)
-    with closing(Store(tmp_path / "cooldowns.db")) as store:
+    with closing(Store(tmp_path / ".stagemesh" / "cooldowns.db")) as store:
         store.migrate()
+        _record_protected_delivery_scope(store, "B")
         store.add_audit_event("provider.failure", {
             "task_id": "A", "stage": IMPLEMENT, "provider": "scripted",
             "reason": "authentication_failure", "retry_at": now + 10,

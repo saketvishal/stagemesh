@@ -477,6 +477,7 @@ class Store:
         candidate_sha: str | None = None,
         actor: str | None = None,
         process_tree_scope: str | None = None,
+        execution_id: str | None = None,
     ) -> str:
         task_id = _validate_text(task_id, "task id")
         claim_id = _validate_optional_text(claim_id, "claim id")
@@ -487,7 +488,7 @@ class Store:
             process_tree_scope != RESEARCH_PROCESS_TREE or kind != ExecutionKind.REVIEW
         ):
             raise StoreValidationError("unsupported execution process tree scope")
-        execution_id = str(uuid.uuid4())
+        execution_id = _validate_optional_text(execution_id, "execution id") or str(uuid.uuid4())
         now = time.time()
         with self.conn:
             self.conn.execute(
