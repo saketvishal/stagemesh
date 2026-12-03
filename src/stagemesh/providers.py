@@ -692,6 +692,15 @@ class RuntimeCommandAdapter:
                                 actor=f"{self.name}:tool-recovery-setup", **owner_execution_fields(),
                             )
                             lease.bind_execution(setup_execution_id)
+                            if protected_setup:
+                                try:
+                                    argv = distinct_setup_command(project, run_path, argv, self.all_commands())
+                                except ToolRecoveryRefused:
+                                    provider_operations.finish_execution(
+                                        store, setup_execution_id, ExecutionStatus.FAILED,
+                                        result="tool_recovery_setup_not_started",
+                                    )
+                                    raise
                             try:
                                 setup_proc = subprocess.Popen(
                                     argv, cwd=run_path, text=True, encoding="utf-8", errors="replace",
