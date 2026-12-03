@@ -1538,3 +1538,177 @@ def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkey
         assert empty["subscription_allocation"]["entries"] == []
     finally:
         other.close()
+
+
+def test_efficiency_keeps_provider_reported_model_and_role_together(tmp_path):
+    from stagemesh.efficiency import format_efficiency
+
+    path = tmp_path / "joint.db"
+    store = Store(path)
+    store.migrate()
+    for task in ("T1", "T2"):
+        store.upsert_task(task, source_id=task)
+    calls = [
+        ("T1", "alpha", "implementation", Usage(input=0, model="shared", cost_amount="0.10", cost_currency="USD")),
+        ("T1", "alpha", "implementation", Usage(input=0, model="shared", cost_amount="0.10", cost_currency="EUR")),
+        ("T1", "alpha", "review", Usage(output=3, model="shared")),
+        ("T2", "beta", "review", Usage(input=4, model="shared")),
+        ("T2", "beta", "review", Usage(input=2, model="vendor/model:2026.12+fast")),
+        ("T2", "beta", "planning_planner", Usage(cached_input=2)),
+        ("T2", "unknown", "planning_planner", Usage(model="unknown")),
+    ]
+    for task, provider, purpose, usage in calls:
+        record_provider_call(store, task_id=task, provider=provider, purpose=purpose,
+                             outcome="succeeded", duration_seconds=2, usage=usage)
+    store.add_audit_event(PROVIDER_CALL, {
+        "task_id": "T1", "provider": {"private": "history"}, "purpose": "malformed", "usage": ["private"],
+    })
+    store.add_audit_event(PROVIDER_CALL, {
+        "task_id": "T2", "provider": "bad\u0085label", "purpose": "review",
+        "usage": {"identity": {"model": "sk-" + "A" * 32}},
+    })
+    for provider, model, provenance in [
+        ("my private task notes", "https://example.test/private", "PROVIDER_REPORTED"),
+        ("C:/Users/synthetic/private-document", "C:/Users/synthetic/private-document", "PROVIDER_REPORTED"),
+        ("account@example.test", "private note", "PROVIDER_REPORTED"),
+        ("beta", "configured-not-reported", "OPERATOR_INPUT"),
+    ]:
+        store.add_audit_event(PROVIDER_CALL, {
+            "task_id": "T2", "provider": provider, "purpose": "review",
+            "usage": {"identity": {"model": model}, "provenance": {"model": provenance}},
+        })
+    for malformed_usage in ({"reported": "false", "input": 9}, {"reported": True, "input": False}):
+        store.add_audit_event(PROVIDER_CALL, {"task_id": "T2", "purpose": "review", "usage": malformed_usage})
+    with store.conn:
+        store.conn.execute(
+            "UPDATE audit_events SET created_at=10 WHERE event_type=?", (PROVIDER_CALL,),
+        )
+    record_provider_call(store, task_id="T2", provider="outside", purpose="review",
+                         outcome="succeeded", duration_seconds=999, usage=Usage(model="outside"))
+    store.close()
+
+    store = Store(path)
+    try:
+        before = list(store.conn.iterdump())
+        report = efficiency_report(store, ["T1", "T2", "T1"], since=10, until=10)
+        rows = report["by_provider_model_role"]
+        groups = {(item["provider"], item["model"], item["role"]): item for item in rows}
+        assert set(groups) == {
+            ("alpha", "shared", "implementation"), ("alpha", "shared", "review"),
+            ("beta", "shared", "review"), ("beta", "vendor/model:2026.12+fast", "review"),
+            ("beta", None, "planning_planner"), ("beta", None, "review"),
+            ("unknown", "unknown", "planning_planner"), (None, None, "unknown"), (None, None, "review"),
+        }
+        assert sum(row["provider_attempts"] for row in rows) == report["totals"]["provider_attempts"] == 15
+        assert report["totals"]["usage"]["calls_reporting"] == 6
+        assert report["totals"]["usage"]["calls_unknown"] == 9
+        assert report["totals"]["usage"]["input"] == 6
+        assert sum(row["usage"]["calls_unknown"] for row in rows) == report["totals"]["usage"]["calls_unknown"]
+        implementation = groups["alpha", "shared", "implementation"]
+        assert implementation["usage"]["input"] == 0
+        assert implementation["usage"]["output"] is None
+        assert implementation["usage"]["costs"] == [
+            {"currency": "EUR", "amount": "0.10"}, {"currency": "USD", "amount": "0.10"},
+        ]
+        assert implementation["invocation_elapsed"]["sum_seconds"] == 4
+        per_task = {task["task_id"]: task["usage_by_provider_model_role"] for task in report["tasks"]}
+        assert sum(row["provider_attempts"] for row in per_task["T1"]) == 4
+        assert sum(row["provider_attempts"] for row in per_task["T2"]) == 11
+        rendered = json.dumps(report)
+        assert all(value not in rendered for value in ("private", "sk-", "example.test", "configured-not-reported"))
+        assert any("alpha" in line and "shared" in line and "implementation" in line for line in format_efficiency(report))
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+    other = Store(tmp_path / "other.db")
+    try:
+        other.migrate()
+        assert efficiency_report(other)["by_provider_model_role"] == []
+    finally:
+        other.close()
+
+
+def test_efficiency_reports_typed_retry_request_cohorts(tmp_path):
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.efficiency import format_efficiency
+
+    path = tmp_path / "retry-report.db"
+    store = Store(path)
+    store.migrate()
+    for task in ("T1", "T2"):
+        store.upsert_task(task, source_id=task)
+    superseded = store.add_audit_event("task.remediation_queued", {"task_id": "T1"})
+    completed = store.add_audit_event("task.operator_retry_requested", {"task_id": "T1"})
+    first_claim = store.acquire_claim("T1", "worker")
+    assert first_claim is not None
+    store.release_claim(first_claim)
+    claim = store.acquire_claim("T1", "worker")
+    assert claim is not None
+    execution = store.start_execution(task_id="T1", claim_id=claim, kind=ExecutionKind.VALIDATION)
+    store.finish_execution(execution, ExecutionStatus.SUCCEEDED)
+    store.release_claim(claim)
+
+    legacy = store.add_audit_event("task.auto_retried_provider_failure", {"task_id": "T2"})
+    damaged = store.add_audit_event("task.block_reentered", {"task_id": "T2"})
+    mismatched = store.add_audit_event("task.operator_retry_requested", {"task_id": "T2"})
+    unrelated = store.start_execution(task_id="T1", claim_id=None, kind=ExecutionKind.VALIDATION)
+    with store.conn:
+        for event, at in [(superseded, 10), (completed, 20), (legacy, 11), (damaged, 12), (mismatched, 13)]:
+            store.conn.execute("UPDATE audit_events SET created_at=? WHERE id=?", (at, event))
+            store.conn.execute("UPDATE retry_attempts SET created_at=? WHERE retry_event_id=?", (at, event))
+        store.conn.execute("DELETE FROM retry_attempts WHERE retry_event_id=?", (legacy,))
+        store.conn.execute("UPDATE retry_attempts SET kind='private',state='private' WHERE retry_event_id=?", (damaged,))
+        store.conn.execute(
+            "UPDATE retry_attempts SET execution_id=?,claim_id=?,state='FAILED' WHERE retry_event_id=?",
+            (unrelated, first_claim, mismatched),
+        )
+    released = store.acquire_claim("T2", "worker")
+    assert released is not None
+    store.release_claim(released)
+    invalid_queue = store.add_audit_event("task.remediation_queued", {"task_id": "T2"})
+    ambiguous = store.add_audit_event("task.remediation_queued", {"task_id": "T2"})
+    store.add_audit_event("task.remediation_queued", {"task_id": "T2"})
+    with store.conn:
+        store.conn.execute(
+            "UPDATE audit_events SET payload=?,created_at=15 WHERE id=?",
+            ('{"task_id":"T2","task_id":"T1"}', ambiguous),
+        )
+        store.conn.execute("UPDATE retry_attempts SET created_at=15 WHERE retry_event_id=?", (ambiguous,))
+        store.conn.execute("UPDATE audit_events SET created_at=14 WHERE id=?", (invalid_queue,))
+        store.conn.execute(
+            "UPDATE retry_attempts SET state='QUEUED',claim_id=?,created_at=14 WHERE retry_event_id=?",
+            (released, invalid_queue),
+        )
+    store.close()
+
+    store = Store(path)
+    try:
+        before = list(store.conn.iterdump())
+        report = efficiency_report(store, ["T1", "T2", "T2"], since=10, until=20)
+        retry = report["totals"]["recorded_retry_requests"]
+        assert retry["request_count"] == 6 and retry["execution_bound_count"] == 1
+        assert retry["window_basis"] == "retry_request_recorded_at"
+        assert retry["state_basis"] == "current_retry_ledger"
+        states = {(g["kind"], g["state"]): (g["request_count"], g["execution_bound_count"]) for g in retry["groups"]}
+        assert states == {
+            ("automatic_provider", "NO_TYPED_ROW"): (1, 0), ("blocked_reentry", "UNVERIFIABLE"): (1, 0),
+            ("operator", "SUCCEEDED"): (1, 1), ("operator", "UNVERIFIABLE"): (1, 0),
+            ("remediation", "SUPERSEDED"): (1, 0), ("remediation", "UNVERIFIABLE"): (1, 0),
+        }
+        tasks = {row["task_id"]: row["recorded_retry_requests"]["request_count"] for row in report["tasks"]}
+        assert tasks == {"T1": 2, "T2": 4}
+        assert report["totals"]["provider_attempts"] == 0
+        assert report["totals"]["usage"]["calls_reporting"] == 0
+        assert "private" not in json.dumps(report)
+        assert "6 recorded retry request(s)" in "\n".join(format_efficiency(report))
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+    other = Store(tmp_path / "other.db")
+    try:
+        other.migrate()
+        assert efficiency_report(other)["totals"]["recorded_retry_requests"]["request_count"] == 0
+    finally:
+        other.close()

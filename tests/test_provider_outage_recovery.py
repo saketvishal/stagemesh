@@ -601,3 +601,73 @@ def test_queue_recovers_independent_review_without_reimplementing(tmp_path, monk
     assert summary.succeeded, summary.to_dict()
     assert len(reviews) == 2 and reviews[0] == reviews[1]
     assert len([entry for entry in executor.log if entry[0] == "start"]) == 1
+
+
+def test_three_provider_quota_cohort_reopens_at_the_first_known_reset(tmp_path, monkeypatch):
+    names = ("fixture-primary", "fixture-secondary", "fixture-tertiary")
+    adapters = [RuntimeCommandAdapter(name, (sys.executable, "-c", name)) for name in names]
+    pool = ProviderPool(adapters, {IMPLEMENT: names}, log=ProviderLog(echo=False))
+    database = tmp_path / "quota-ledger.db"
+    observed = [time.time()]
+    resets = (observed[0] + 7 * 86400, observed[0] + 2 * 86400, observed[0] + 4 * 86400)
+    monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: observed[0], monotonic=time.monotonic))
+
+    def eligible(store):
+        return tuple(item.provider for item in pool.evaluate(store, IMPLEMENT, "A") if item.eligible)
+
+    with closing(Store(database)) as store:
+        store.migrate()
+        store.upsert_task("fixture", source_id="A")
+        assert eligible(store) == names
+        for index, (name, reset) in enumerate(zip(names, resets, strict=True)):
+            store.add_audit_event("provider.failure", {
+                "task_id": "A", "stage": IMPLEMENT, "provider": name,
+                "reason": "quota_rate_limit", "retry_at": reset,
+            })
+            assert eligible(store) == names[index + 1:]
+        assert pool.next_retry_at(store, IMPLEMENT, "A") == resets[1]
+
+    # A fresh pool must reconstruct the deadline from the Store alone.
+    pool = ProviderPool(adapters, {IMPLEMENT: names}, log=ProviderLog(echo=False))
+    with closing(Store(database)) as store:
+        before = list(store.conn.iterdump())
+        observed[0] = resets[1] - 0.01
+        assert eligible(store) == ()
+        assert pool.next_retry_at(store, IMPLEMENT, "A") == resets[1]
+        observed[0] = resets[1]
+        assert eligible(store) == ("fixture-secondary",)
+        assert pool.next_retry_at(store, IMPLEMENT, "A") == resets[2]
+        assert list(store.conn.iterdump()) == before
+
+
+def test_review_reserved_cli_is_not_pulled_into_an_exhausted_coding_pool(tmp_path, monkeypatch):
+    builder = RuntimeCommandAdapter("fixture-builder", (sys.executable, "-c", "builder"), capabilities=("code", "review"))
+    backup = RuntimeCommandAdapter("fixture-backup", (str(tmp_path / "missing-backup-cli"),))
+    reserve = RuntimeCommandAdapter("fixture-review-reserve", (sys.executable, "-c", "review"), capabilities=("code", "review"))
+    routing = {IMPLEMENT: (builder.name, backup.name), REVIEW: (builder.name, reserve.name)}
+    pool = ProviderPool([builder, backup, reserve], routing, require_independent=True, log=ProviderLog(echo=False))
+    now = time.time()
+    builder_reset, backup_reset = now + 7 * 86400, now + 3600
+    monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    with closing(Store(tmp_path / "reserve-ledger.db")) as store:
+        store.migrate()
+        store.upsert_task("fixture", source_id="A")
+
+        # Before exhaustion, the coding provider remains ineligible to review its own candidate.
+        candidates = pool.evaluate(store, REVIEW, "A", builder.name)
+        assert [(v.provider, v.eligible) for v in candidates] == [(builder.name, False), (reserve.name, True)]
+        assert candidates[0].reason.startswith("not_independent")
+        for provider, deadline in [(builder, builder_reset), (backup, backup_reset)]:
+            store.add_audit_event("provider.failure", {
+                "task_id": "A", "stage": IMPLEMENT, "provider": provider.name,
+                "reason": "quota_rate_limit", "retry_at": deadline,
+            })
+
+        before = list(store.conn.iterdump())
+        assert [(v.provider, v.eligible) for v in pool.evaluate(store, IMPLEMENT, "A")] == [
+            (builder.name, False), (backup.name, False),
+        ]
+        assert pool.next_retry_at(store, IMPLEMENT, "A") == builder_reset
+        assert [v.provider for v in pool.evaluate(store, REVIEW, "A", builder.name) if v.eligible] == [reserve.name]
+        assert pool.next_retry_at(store, REVIEW, "A", builder.name) is None
+        assert list(store.conn.iterdump()) == before

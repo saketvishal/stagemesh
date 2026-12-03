@@ -34,10 +34,11 @@ from functools import reduce
 from pathlib import Path
 from typing import Any
 
+from .activity import RETRY_STATES
 from .audit import record_audit
 from .domain import ExecutionKind
-from .persistence import Store
-from .redaction import redact_mapping
+from .persistence import RETRY_EVENT_KINDS, Store
+from .redaction import redact_mapping, redact_output
 
 PROVIDER_CALL = "provider.call"
 STAGE_TRANSITION = "stage.transition"
@@ -417,6 +418,11 @@ def equivalent_failure_streak(calls: list[dict[str, Any]]) -> tuple[int, str | N
     return streak, signature
 
 
+def _recorded_usage(call: dict[str, Any]) -> dict[str, Any]:
+    value = call.get("usage")
+    return value if isinstance(value, dict) else {}
+
+
 def usage_totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
     """Totals over reported telemetry only; unknown fields are never converted to zero.
 
@@ -431,14 +437,13 @@ def usage_totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
     costs: dict[str, Decimal] = {}
     cost_reported = 0
     for call in calls:
-        usage = call.get("usage") or {}
-        if usage.get("reported"):
-            token_reported += 1
-            for name in ("input", "output", "cached_input"):
-                value = usage.get(name)
-                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                    field_reported[name] += 1
-                    totals[name] = (totals[name] or 0) + value
+        usage = _recorded_usage(call)
+        if usage.get("reported") is True:
+            reported_fields = [name for name in totals if type(usage.get(name)) is int and usage[name] >= 0]
+            token_reported += bool(reported_fields)
+            for name in reported_fields:
+                field_reported[name] += 1
+                totals[name] = (totals[name] or 0) + usage[name]
         requests = usage.get("requests")
         if isinstance(requests, int) and not isinstance(requests, bool) and requests >= 0:
             request_reported += 1
@@ -586,19 +591,47 @@ def _validation_seconds(summary: dict[str, Any]) -> float | None:
     return None
 
 
+def _receipt_label(value: object) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,127}", value):
+        return None
+    if "://" in value or re.match(r"^[A-Za-z]:/", value) or redact_output(value) != value:
+        return None
+    return value
+
+
+def _receipt_model(call: dict[str, Any]) -> str | None:
+    usage = _recorded_usage(call)
+    provenance = usage.get("provenance", {})
+    if not isinstance(provenance, dict) or provenance.get("model", "PROVIDER_REPORTED") != "PROVIDER_REPORTED":
+        return None
+    identity = usage.get("identity")
+    return _receipt_label(identity.get("model")) if isinstance(identity, dict) else None
+
+
+def _usage_summary(calls: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"provider_attempts": len(calls), "usage": usage_totals(calls), "invocation_elapsed": invocation_elapsed(calls)}
+
+
 def _grouped_usage(calls: list[dict[str, Any]], field: str, label: str) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for call in calls:
         value = call.get(field)
         if field == "model":
-            usage = call.get("usage")
-            identity = usage.get("identity") if isinstance(usage, dict) else None
-            value = _bounded_identity(identity, "model") if isinstance(identity, dict) else None
-        key = str(value) if value is not None else "unknown"
+            value = _receipt_model(call)
+        elif field == "provider":
+            value = _receipt_label(value)
+        groups.setdefault(str(value) if value is not None else "unknown", []).append(call)
+    return [{label: key, **_usage_summary(group)} for key, group in sorted(groups.items())]
+
+
+def _provider_model_role_usage(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[tuple[str | None, str | None, str], list[dict[str, Any]]] = {}
+    for call in calls:
+        key = (_receipt_label(call.get("provider")), _receipt_model(call), provider_purpose(call.get("purpose")))
         groups.setdefault(key, []).append(call)
     return [
-        {label: key, "provider_attempts": len(group), "usage": usage_totals(group), "invocation_elapsed": invocation_elapsed(group)}
-        for key, group in sorted(groups.items())
+        {"provider": provider, "model": model, "role": role, **_usage_summary(groups[provider, model, role])}
+        for provider, model, role in sorted(groups, key=lambda key: (key[0] or "", key[1] or "", key[2]))
     ]
 
 
@@ -758,6 +791,72 @@ def _current_merge_verification(store: Store, task_id: str, since: float, until:
     return result
 
 
+def _retry_groups(rows: list[tuple[str, str, int, int]]) -> dict[str, Any]:
+    groups: dict[tuple[str, str], list[int]] = {}
+    for kind, state, requests, bound_executions in rows:
+        counts = groups.setdefault((kind, state), [0, 0])
+        counts[0] += requests
+        counts[1] += bound_executions
+    return {
+        "request_count": sum(counts[0] for counts in groups.values()),
+        "execution_bound_count": sum(counts[1] for counts in groups.values()),
+        "window_basis": "retry_request_recorded_at",
+        "state_basis": "current_retry_ledger",
+        "groups": [
+            {"kind": kind, "state": state, "request_count": counts[0], "execution_bound_count": counts[1]}
+            for (kind, state), counts in sorted(groups.items())
+        ],
+    }
+
+
+def _retry_request_state(row: sqlite3.Row, kind: str, task_id: str) -> tuple[str, int]:
+    if row["retry_event_id"] is None:
+        return "NO_TYPED_ROW", 0
+    state = row["state"]
+    if row["kind"] != kind or row["task_id"] != task_id or row["request_at"] != row["retry_at"] or state not in RETRY_STATES:
+        return "UNVERIFIABLE", 0
+    if row["claim_id"] is not None and (row["linked_claim"] is None or state == "QUEUED"):
+        return "UNVERIFIABLE", 0
+    if state in ("RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"):
+        if row["linked_execution"] is not None and row["execution_status"] == state:
+            return state, 1
+        return "UNVERIFIABLE", 0
+    if row["execution_id"] is not None or (state == "CLAIMED" and row["claim_active"] != 1):
+        return "UNVERIFIABLE", 0
+    return state, 0
+
+
+def _recorded_retry_requests(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
+    from .exact_delivery import _unique_object
+
+    event_placeholders = ",".join("?" for _ in RETRY_EVENT_KINDS)
+    rows = store.conn.execute(
+        "SELECT a.event_type,a.payload,a.created_at AS request_at,r.retry_event_id,r.task_id,r.kind,r.state,"
+        "r.created_at AS retry_at,r.claim_id,r.execution_id,c.id AS linked_claim,c.active AS claim_active,"
+        "e.id AS linked_execution,e.status AS execution_status "
+        "FROM audit_events a LEFT JOIN retry_attempts r ON r.retry_event_id=a.id "
+        "LEFT JOIN claims c ON c.id=r.claim_id AND c.task_id=r.task_id "
+        "LEFT JOIN executions e ON e.id=r.execution_id AND e.task_id=r.task_id AND e.claim_id=c.id "
+        f"WHERE a.event_type IN ({event_placeholders}) AND a.created_at>=? AND (? IS NULL OR a.created_at<=?) "
+        "AND json_extract(CASE WHEN json_valid(a.payload) THEN a.payload ELSE '{}' END, '$.task_id')=?",
+        (*RETRY_EVENT_KINDS, since, until, until, task_id),
+    )
+    requests = []
+    for row in rows:
+        if _finite_timestamp(row["request_at"]) is None:
+            continue
+        try:
+            payload = json.loads(row["payload"], object_pairs_hook=_unique_object)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or payload.get("task_id") != task_id:
+            continue
+        kind = RETRY_EVENT_KINDS[row["event_type"]]
+        state, linked = _retry_request_state(row, kind, task_id)
+        requests.append((kind, state, 1, linked))
+    return _retry_groups(requests)
+
+
 def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float | None = None) -> dict[str, Any]:
     calls = provider_calls(store, task_id, since, until)
     by_purpose: dict[str, int] = {}
@@ -798,6 +897,8 @@ def task_efficiency(store: Store, task_id: str, since: float = 0.0, until: float
         "usage_by_role": _grouped_usage(calls, "purpose", "role"),
         "usage_by_provider": _grouped_usage(calls, "provider", "provider"),
         "usage_by_model": _grouped_usage(calls, "model", "model"),
+        "usage_by_provider_model_role": _provider_model_role_usage(calls),
+        "recorded_retry_requests": _recorded_retry_requests(store, task_id, since, until),
         "usage_by_outcome": _grouped_usage(calls, "outcome", "outcome"),
         "invocation_elapsed": invocation_elapsed(calls),
         "equivalent_failure_retries": sum(count - 1 for count in failures.values() if count > 1),
@@ -1137,7 +1238,7 @@ def efficiency_report(
     all_tasks = [task_efficiency(store, task_id, since, until) for task_id in ids]
     tasks = [t for t in all_tasks if t["provider_attempts"] or t["stage_transitions"] or t["checks_executed"] or t["checks_reused"]
              or t["current_merge_verification"]["observation_count"] or t["execution_elapsed"]["selected_count"]
-             or t["execution_elapsed"]["unassignable_start_count"]]
+             or t["execution_elapsed"]["unassignable_start_count"] or t["recorded_retry_requests"]["request_count"]]
     elapsed = execution_elapsed(store, ids, since, until)
     delivery = [task["current_merge_verification"] for task in all_tasks]
     verified = [item for item in delivery if item["state"] == "CURRENTLY_VERIFIED_MERGED"]
@@ -1182,6 +1283,7 @@ def efficiency_report(
         "by_provider": _grouped_usage(calls, "provider", "provider"),
         "by_role": _grouped_usage(calls, "purpose", "role"),
         "by_model": _grouped_usage(calls, "model", "model"),
+        "by_provider_model_role": _provider_model_role_usage(calls),
         "by_outcome": _grouped_usage(calls, "outcome", "outcome"),
         "window": {"since": since, "until": until},
         "project_scope": "current_store",
@@ -1197,6 +1299,10 @@ def efficiency_report(
         "totals": {
             "provider_attempts": sum(t["provider_attempts"] for t in tasks),
             "equivalent_failure_retries": sum(t["equivalent_failure_retries"] for t in tasks),
+            "recorded_retry_requests": _retry_groups([
+                (row["kind"], row["state"], row["request_count"], row["execution_bound_count"])
+                for task in all_tasks for row in task["recorded_retry_requests"]["groups"]
+            ]),
             "stage_transitions": sum(t["stage_transitions"] for t in tasks),
             "checks_executed": sum(t["checks_executed"] for t in tasks),
             "checks_reused": sum(t["checks_reused"] for t in tasks),
@@ -1255,7 +1361,7 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
     usage = totals["usage"]
     validation_time = "unknown" if totals["validation_seconds"] is None else f"{totals['validation_seconds']:.1f}s (observed sum)"
     lines = [
-        f"provider attempts: {totals['provider_attempts']} (equivalent-failure retries: {totals['equivalent_failure_retries']})",
+        f"provider attempts: {totals['provider_attempts']} (repeated equivalent failure receipts: {totals['equivalent_failure_retries']})",
         PURPOSE_NOTE,
         f"checks executed: {totals['checks_executed']}, reused: {totals['checks_reused']}; validation time {validation_time}; stage transitions: {totals['stage_transitions']}",
         "usage (provider-reported): "
@@ -1269,6 +1375,12 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
         + f"; {usage['cost_calls_reporting']} call(s) reported, {usage['cost_calls_unknown']} unknown"
         + ("; mixed currencies not summed" if len(usage["costs"]) > 1 else ""),
     ]
+    retry = totals.get("recorded_retry_requests")
+    if retry is not None and retry["request_count"]:
+        lines.append(
+            f"{retry['request_count']} recorded retry request(s), {retry['execution_bound_count']} linked to an execution. "
+            "States are current for requests recorded in the selected window. Provider launches and costs are unavailable from this ledger."
+        )
     if "current_merge_verification" in report:
         delivery = report["current_merge_verification"]
         lines.append(f"CURRENTLY_VERIFIED_MERGED: {delivery['verified_task_count']} of {delivery['selected_task_count']} selected task(s), "
@@ -1295,6 +1407,15 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
                 lines.append(f"  {label} {group[label]}: " + _format_elapsed(group["invocation_elapsed"]))
     for group in report.get("by_model", []):
         lines.append(f"reported model {group['model']}: {group['provider_attempts']} invocation(s)")
+    for group in report.get("by_provider_model_role", []):
+        usage = group["usage"]
+        counts = ", ".join(f"{field.replace('_', ' ')} {usage[field] if usage[field] is not None else 'unknown'}"
+                           for field in ("input", "output", "cached_input"))
+        lines.append(
+            f"  provider transport {group['provider'] or '(unavailable)'}, provider-reported model {group['model'] or '(unavailable)'}, "
+            f"recorded role {group['role']}. {group['provider_attempts']} call(s). {counts}. "
+            + _format_elapsed(group["invocation_elapsed"])
+        )
     for group in report.get("by_outcome", []):
         cost = group["usage"]["costs"]
         amounts = ", ".join(f"{item['amount']} {item['currency']}" for item in cost) if cost else "unknown"
@@ -1302,7 +1423,7 @@ def format_efficiency(report: dict[str, Any]) -> list[str]:
     for task in report["tasks"]:
         lines.append(
             f"  {task['task_id']}: {task['provider_attempts']} attempt(s) {task['attempts_by_purpose']}, "
-            f"{task['equivalent_failure_retries']} equivalent retry(ies), {task['checks_executed']} ran/{task['checks_reused']} reused"
+            f"{task['equivalent_failure_retries']} repeated equivalent failure receipt(s), {task['checks_executed']} ran/{task['checks_reused']} reused"
             + ("" if task["seconds_to_merge"] is None else f", {task['seconds_to_merge']:.0f}s to merge")
             + ("; " + _format_elapsed(task["invocation_elapsed"]) if "invocation_elapsed" in task else "")
         )
