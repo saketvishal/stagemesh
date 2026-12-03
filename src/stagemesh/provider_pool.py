@@ -124,28 +124,30 @@ def _shared_quota_applies(store: Store, task_id: str | None, project: Path | Non
 def _governed_review_problem(
     store: Store, task_id: str, adapter: RuntimeCommandAdapter, project: Path | None, candidate_sha: str | None,
 ) -> str | None:
+    """Project provider identity while leaving role authority and retries to reservation."""
+    from .config import load_config
     from .exact_delivery import project_root
-    from .provider_operations import OperationRefusal, current_review_inputs
+    from .provider_operations import OperationRefusal, delivery_operation_required
     from .provider_review_operations import require_review_dispatch_independence
 
     root = project_root(store, project)
     if root is None:
         return None
-    if candidate_sha is None:
-        candidate = store.latest_candidate(task_id)
-        if candidate is None:
-            return None
-        candidate_sha = str(candidate["sha"])
+    candidate = store.latest_candidate(task_id)
+    if candidate is None and candidate_sha is None:
+        return None
     try:
-        if current_review_inputs(store, root, task_id, candidate_sha, "REVIEW_NORMAL") is None:
+        if not delivery_operation_required(store, root, task_id, governance_profile=load_config(root).governance_profile):
             return None
+        if candidate is None or (candidate_sha is not None and candidate_sha != candidate["sha"]):
+            return "operation_candidate_changed"
         if is_provider_paused(store, adapter.name):
             return "paused_by_operator"
         if adapter.denied:
             return "not_authorized"
         command = command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands())
         # Match retained readiness from the current project. Dispatch must still prove the actual review checkout.
-        require_review_dispatch_independence(store, root, task_id, candidate_sha, command, adapter=adapter, launch_cwd=root)
+        require_review_dispatch_independence(store, root, task_id, str(candidate["sha"]), command, adapter=adapter, launch_cwd=root)
     except OperationRefusal as exc:
         return exc.code
     except (ValueError, OSError, GitError):
