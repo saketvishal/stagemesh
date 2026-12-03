@@ -618,6 +618,87 @@ def _execute_composed_reviews(project, task, store, candidate, adapters, reopen,
     assert len({row["operation_digest"] for row in boundaries}) == 2
 
 
+def _exercise_composed_publication(project, git, baseline, task, candidate, policy, transport, reopen, monkeypatch):
+    import json
+    import subprocess
+
+    from stagemesh.autonomy.github_adapter import required_check_runs_ready
+    from stagemesh.delivery_followup import register_pending_follow_ups
+    from stagemesh.delivery_state import PR_CREATION_INTENT, PR_MERGED_OBSERVED, record_publication, task_delivery
+    from stagemesh.github import GitHubClient
+    from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
+    from stagemesh.task_sources import GitHubOutboundSync
+
+    url = "https://github.com/o/r/pull/236"
+    remote = "https://github.com/o/r.git"
+    branch = f"wave/task-{task}"
+    git.run("remote", "add", "origin", remote)
+    git.run("update-ref", "refs/remotes/origin/main", baseline)
+    hosted_prs = []
+    writes = []
+    real_run = subprocess.run
+
+    def host_edge(argv, **kwargs):
+        args = tuple(argv)
+        if args[:2] == ("git", "push"):
+            assert args[2:] == (remote, f"{candidate}:refs/heads/{branch}")
+            writes.append("push")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if args[:3] in {("gh", "pr", "list"), ("gh", "pr", "create")}:
+            assert args[3:5] == ("--repo", "github.com/o/r")
+            assert args[args.index("--head") + 1] == branch
+            if args[2] == "list":
+                return subprocess.CompletedProcess(argv, 0, json.dumps(hosted_prs), "")
+            assert args[args.index("--base") + 1] == "main"
+            assert not hosted_prs
+            writes.append("create")
+            hosted_prs.append({
+                "url": url, "state": "OPEN", "headRefOid": candidate, "baseRefName": "main",
+                "headRefName": branch, "isCrossRepository": False,
+            })
+            return subprocess.CompletedProcess(argv, 0, url, "")
+        assert args[0] != "gh" and args[:2] not in {
+            ("git", "fetch"), ("git", "pull"), ("git", "clone"), ("git", "ls-remote"),
+        }
+        return real_run(argv, **kwargs)
+
+    def open_exact_pr():
+        with monkeypatch.context() as hosted:
+            hosted.setattr(subprocess, "run", host_edge)
+            return git_gh_pr_opener(project, base="main")(TaskRecord(task, integrated_candidate=candidate))
+
+    assert open_exact_pr() == url
+    store = reopen("hosted_creation_before_receipt")
+    assert not list(store.task_audit_events("delivery.pr_published", task))
+    assert open_exact_pr() == url
+    record_publication(store, task, url, candidate, "main", delivery_policy=policy)
+
+    transport.merged = False
+    transport.checks = "missing"
+    for cut in (None, "published_ci_pending"):
+        if cut is not None:
+            store = reopen(cut)
+        client = GitHubClient("o", "r", transport)
+        runs = client.check_runs(candidate)
+        assert runs.status == "OK"
+        assert not required_check_runs_ready(runs.payload, candidate, policy["required_checks"], policy["check_app_id"])
+        assert not GitHubOutboundSync(store, client).reconcile_merged(task)
+        delivery = task_delivery(store, task, "o/r")
+        assert not delivery.complete and (delivery.pr_url, delivery.head_sha) == (url, candidate)
+        (follow_up,) = register_pending_follow_ups(
+            store, project, [task], repository="o/r", open_prs=True, merge_authorized=False,
+            merge_policy=None, required_checks=policy["required_checks"], authorized_by="synthetic --pr-only",
+            window_id="composed-publication", base_argv=("run-window", "--pr-only"), base="main", scheduler=None,
+        )
+        assert follow_up["state"] == "not_followed" and "did not authorize merge" in follow_up["reason"]
+        assert not list(store.task_audit_events(PR_MERGED_OBSERVED, task))
+    assert open_exact_pr() == url and writes == ["push", "create"]
+    assert len(list(store.task_audit_events(PR_CREATION_INTENT, task))) == 1
+    assert not transport.calls("PUT") and not transport.calls("PATCH")
+    transport.merged = True  # Independent synthetic hosted merge for the existing reconciliation stage.
+    transport.checks = "success"
+
+
 @pytest.mark.parametrize(
     ("executed_planning", "executed_implementation", "executed_review"),
     [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, True, True)],
@@ -880,7 +961,10 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
         policy = exact_delivery.prepare_publication(store, task, candidate, "main")
         reopen("publication_policy")
         assert exact_delivery.prepare_publication(store, task, candidate, "main") == policy
-        record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
+        if executed_review:
+            _exercise_composed_publication(project, git, fixture.base, task, candidate, policy, transport, reopen, monkeypatch)
+        else:
+            record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
         reopen("publication")
         record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
         transport.app_id = 999
@@ -918,7 +1002,7 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
         assert not transport.calls("PUT")  # External merge is observed, never repeated.
         posts = transport.calls("POST")
         assert len(posts) == 1 and posts[0][1].endswith("/issues/1000/comments")
-        assert len(cuts) == 22 + 3 * int(executed_planning) - int(executed_implementation) - 2 * int(executed_review)
+        assert len(cuts) == 22 + 3 * int(executed_planning) - int(executed_implementation)
         assert len(set(cuts)) == len(cuts)
     finally:
         store.close()
