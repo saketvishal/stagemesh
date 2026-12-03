@@ -444,6 +444,67 @@ def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monk
         rig.store.close()
 
 
+@pytest.mark.parametrize('runtime', [False, True])
+def test_setup_disappearing_during_workspace_bind_never_reaches_launch(tmp_path, monkeypatch, runtime):
+    import shutil
+    import sys
+    from contextlib import closing
+    from pathlib import Path
+
+    from stagemesh.execution import SubprocessExecutor
+    from stagemesh.persistence import Store
+    from stagemesh.workspace_guard import WorkspaceLease
+
+    rig = Rig(tmp_path, {'first': 'ok'})
+    bind_inputs(monkeypatch, rig)
+    script = tmp_path / 'missing_dependency.py'
+    script.write_text("import sys\nprint('No module named setup_fixture', file=sys.stderr)\nsys.exit(1)\n")
+    setup = tmp_path / 'setup-tool.exe'
+    shutil.copy2(str(Path(shutil.which('git')).resolve()), setup)
+    setup.chmod(0o755)
+    command = (sys.executable, str(script))
+    action = (str(setup), '--version')
+    adapter = (
+        providers.RuntimeCommandAdapter('first', command, recovery_setup_actions=(('missing_dependency', action),))
+        if runtime else SubprocessExecutor(command, name='first', recovery_setup_actions={'missing_dependency': list(action)})
+    )
+    _dispatch_receipt(rig.store, adapter)
+    bind = WorkspaceLease.bind_execution
+    popen = providers.subprocess.Popen
+    removed = []
+
+    def remove_after_bind(lease, execution_id):
+        bound = bind(lease, execution_id)
+        row = rig.store.conn.execute('SELECT actor FROM executions WHERE id=?', (execution_id,)).fetchone()
+        if row is not None and row['actor'] == 'first:tool-recovery-setup':
+            setup.unlink()
+            removed.append(execution_id)
+        return bound
+
+    def forbid_setup_launch(argv, *args, **kwargs):
+        if argv[0] == str(setup):
+            pytest.fail('unavailable setup reached the launch boundary')
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(WorkspaceLease, 'bind_execution', remove_after_bind)
+    monkeypatch.setattr(providers.subprocess, 'Popen', forbid_setup_launch)
+    try:
+        rig.tick()
+        claim = rig.store.acquire_claim(TASK, 'worker')
+        adapter.run(rig.store, TASK, claim, rig.project)
+        assert len(removed) == 1
+        with closing(Store(rig.store.db_path)) as reopened:
+            row = reopened.conn.execute('SELECT status,result FROM executions WHERE id=?', (removed[0],)).fetchone()
+            assert row is not None and row['status'] == ExecutionStatus.FAILED
+            assert row['result'] == 'tool_recovery_setup_not_started'
+            assert provider_operations.recovery_problem(reopened, task_id=TASK, execution_id=removed[0]) is None
+        receipts = [json.loads(item['payload']) for item in rig.store.task_audit_events(TOOL_RECOVERY_EVENT, TASK)]
+        assert receipts[-1]['status'] == 'REFUSED'
+        assert receipts[-1]['failure'] == 'setup_executable_unavailable'
+    finally:
+        rig.store.close()
+
+
 def test_setup_path_resolution_preserves_launch_directory_and_explicit_paths(tmp_path, monkeypatch):
     import os
     import shutil
