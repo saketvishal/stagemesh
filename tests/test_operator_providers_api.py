@@ -144,6 +144,7 @@ def test_provider_status_separates_configuration_discovery_acceptance_cooldown_a
         ],
         "entitlement": "NOT_VERIFIED",
     }
+    assert smoke["configured_model_pins"] == {"IMPLEMENT": None, "REVIEW": None}
     assert smoke["live_acceptance"]["IMPLEMENT"]["state"] == "PASSING"
     assert smoke["live_acceptance"]["REVIEW"]["state"] == "PASSING"
     assert smoke["cooldown"]["active"] is True
@@ -158,6 +159,7 @@ def test_provider_status_separates_configuration_discovery_acceptance_cooldown_a
     assert legacy["executable_discovery"] == "NOT_APPLICABLE"
     assert legacy["model_catalog"]["state"] == "NOT_CONFIGURED"
     assert legacy["model_catalog"]["models"] == []
+    assert legacy["configured_model_pins"] == {}
     assert legacy["invocation"]["failed"] == 1
     assert headers["Cache-Control"] == "no-store"
     assert db.read_bytes() == before
@@ -194,6 +196,74 @@ def test_provider_status_never_invokes_a_provider_while_discovering_a_bare_comma
     assert smoke["model_catalog"]["models"] == []
     assert "smoke-cli" in calls
     assert body["provider_calls"] == body["network_calls"] == body["database_writes"] == 0
+
+
+def test_provider_status_projects_configured_pins_by_served_stage(project: tuple[Path, Path]) -> None:
+    root, db = project
+    secret = "PRIVATE-PIN-ARGUMENT-CANARY"
+    (root / ".stagemesh" / "config.json").write_text(
+        json.dumps({"providers": {
+            "codex": {
+                "command": f"codex exec --model builder-v1 --token {secret}",
+                "review_command": 'codex exec -c \'model="publisher/reviewer-v2"\' -- --model ignored',
+                "operator_models": ["publisher/reviewer-v2"],
+            },
+            "reviewer": {"command": "review-cli --model=review-v1:stable", "capabilities": ["REVIEW"]},
+        }}),
+        encoding="utf-8",
+    )
+    before = db.read_bytes()
+
+    status, body, _ = request(root, db)
+
+    assert status == 200
+    pins = {row["name"]: row["configured_model_pins"] for row in body["providers"]}
+    assert pins == {
+        "codex": {"IMPLEMENT": "builder-v1", "REVIEW": "publisher/reviewer-v2"},
+        "reviewer": {"REVIEW": "review-v1:stable"},
+    }
+    encoded = json.dumps(body)
+    assert all(part not in encoded for part in (secret, "--model", "--token", "review-cli", "ignored"))
+    assert body["provider_calls"] == body["network_calls"] == body["database_writes"] == 0
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("arguments", [
+    "--model builder-v1 --model builder-v2",
+    "--model --json",
+    "-- --model prompt-model",
+    "--model https://example.invalid/private-model",
+    "--model C:/private/model.bin",
+    "--model C:private-model.bin",
+    "--model file:private-model.bin",
+    "--model private/pin-without-a-declared-namespace",
+    "--model sk-model-value-should-be-withheld",
+    "--model github_pat_private-value-should-be-withheld",
+    "--model glpat-synthetic-value-should-be-withheld",
+    "--model hf_synthetic_value_should_be_withheld",
+    "--model vendor:glpat-synthetic-value-should-be-withheld",
+    "--model vendor+hf_synthetic_value_should_be_withheld",
+    "--model publisher.hf_synthetic_value_should_be_withheld",
+    "--model publisher-hf_synthetic_value_should_be_withheld",
+    "--model publisher_ghp_synthetic_value_should_be_withheld",
+    "--model " + "a" * 129,
+])
+def test_provider_status_withholds_unverified_or_unsafe_pin(
+    project: tuple[Path, Path], arguments: str,
+) -> None:
+    root, db = project
+    (root / ".stagemesh" / "config.json").write_text(
+        json.dumps({"providers": {"smoke": {
+            "command": f"smoke-cli {arguments}", "capabilities": ["IMPLEMENT"],
+        }}}),
+        encoding="utf-8",
+    )
+
+    status, body, _ = request(root, db)
+
+    assert status == 200
+    assert body["providers"][0]["configured_model_pins"] == {"IMPLEMENT": None}
+    assert arguments.split()[-1] not in json.dumps(body)
 
 
 def test_provider_status_bounds_rows_and_reports_truncation(
