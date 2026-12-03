@@ -390,10 +390,11 @@ FILE_TIER_MAP: dict[str, TestTier] = {
     "tests/test_provider_outage_recovery.py": TestTier.SERIAL_TIMING,
 
     # -------------------------------------------------------------------------
-    # 5. Native Platform (12 files - explicit bounded serial)
+    # 5. Native Platform (13 files - explicit bounded serial)
     # -------------------------------------------------------------------------
     "tests/test_active_gate_stop.py": TestTier.NATIVE_PLATFORM,
     "tests/test_bounded_execution.py": TestTier.NATIVE_PLATFORM,
+    "tests/test_config_edit.py": TestTier.NATIVE_PLATFORM,
     "tests/test_continuous_driver.py": TestTier.NATIVE_PLATFORM,
     "tests/test_gate_cleanup_confirmation.py": TestTier.NATIVE_PLATFORM,
     "tests/test_installed_runtime.py": TestTier.NATIVE_PLATFORM,

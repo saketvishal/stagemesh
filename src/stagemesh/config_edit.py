@@ -13,11 +13,8 @@ from itertools import count
 from pathlib import Path
 
 from .concurrency import IntegrationLock, IntegrationLockTimeout
+from .config import ConfigConflictError as ConfigConflictError
 from .config import ConfigValidationError
-
-
-class ConfigConflictError(ConfigValidationError):
-    """The config is locked by another writer or has changed since it was read."""
 
 
 def _linked(info: os.stat_result) -> bool:

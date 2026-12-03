@@ -22,6 +22,10 @@ class ConfigValidationError(ValueError):
     pass
 
 
+class ConfigConflictError(ConfigValidationError):
+    """The config is locked by another writer or has changed since it was read."""
+
+
 # Compatibility aliases for older callers. Runtime provider membership comes
 # from the project registry once ``stagemesh init`` has written one.
 BUILTIN_PROVIDERS = catalog_names()

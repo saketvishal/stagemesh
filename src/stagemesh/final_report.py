@@ -152,6 +152,12 @@ def _external_evidence_count(store: Store | None, candidate: str) -> int:
 
 
 def _completion_summary(root: Path, candidate: str, store: Store | None) -> str:
+    if store is None:
+        cached = _read_report_json(root / ".stagemesh" / "completion-audit.json")
+        if cached is not None:
+            cached_items = cached.get("items", []) if isinstance(cached, dict) else None
+            if not isinstance(cached_items, list) or not all(isinstance(item, dict) for item in cached_items):
+                return "invalid report"
     data = completion_audit(store, candidate, root=root)
     items = data["items"]
     if not isinstance(items, list):
@@ -161,6 +167,10 @@ def _completion_summary(root: Path, candidate: str, store: Store | None) -> str:
 
 
 def _matrix_summary(root: Path, candidate: str, store: Store | None) -> str:
+    if store is None:
+        cached = _read_report_json(root / ".stagemesh" / "acceptance-matrix.json")
+        if cached is not None and not isinstance(cached, dict):
+            return "invalid report"
     data = acceptance_matrix(store, candidate, root=root)
     return f"{data.get('status', 'UNKNOWN')} candidate={candidate} ({data.get('proven', 0)}/{data.get('total', 0)} rows proven)"
 
