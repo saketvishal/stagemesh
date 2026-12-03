@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import time
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from .config import BUILTIN_PROVIDERS, StageMeshConfig, load_config
 from .domain import ExecutionKind, ExecutionStatus
 from .persistence import Store
 from .provider_acceptance import LIVE_PROVIDER_ACCEPTANCE_EVENT
+from .provider_authorization import pinned_model
 from .provider_cooldown import (
     DEFAULT_FAILURE_COOLDOWN_SECONDS,
     DEFAULT_QUOTA_COOLDOWN_SECONDS,
@@ -28,12 +30,21 @@ from .provider_cooldown import (
 )
 from .provider_pause import is_provider_paused
 from .providers import RuntimeCommandAdapter, adapters_from_config
+from .redaction import SECRET_MARKERS, redact_output
 
 PROVIDERS_CONTRACT = "stagemesh.provider-status/1"
 PROVIDER_LIMIT = 100
 OBSERVED_PROVIDER_SCAN_LIMIT = 500
 ACCEPTANCE_SCAN_LIMIT = 5000
 _CAPABILITY_STAGES = {"code": "IMPLEMENT", "review": "REVIEW"}
+_CREDENTIAL_PREFIXES = (
+    "aiza", "akia", "asia", "dckr_pat_", "eyj", "gho_", "ghp_", "ghr_", "ghs_", "ghu_",
+    "github_pat_", "glpat-", "hf_", "npm_", "pypi-", "sk-", "xai-", "xoxa-", "xoxb-",
+    "xoxp-", "xoxr-", "xoxs-", "ya29.",
+)
+_CREDENTIAL_PREFIX = re.compile(
+    r"(?:^|[._:/+\-])(?:" + "|".join(map(re.escape, _CREDENTIAL_PREFIXES)) + ")",
+)
 
 
 def _command_discovery(adapter: RuntimeCommandAdapter) -> str:
@@ -67,6 +78,39 @@ def _model_catalog(adapter: RuntimeCommandAdapter | None, operator_models: tuple
             for model in operator_models
         ] if adapter is not None else [],
         "entitlement": "NOT_VERIFIED",
+    }
+
+
+def _displayable_model_pin(command: tuple[str, ...], operator_models: tuple[str, ...]) -> str | None:
+    model = pinned_model(command)
+    if model is None or len(model) > 128 or ":/" in model or model[1:2] == ":":
+        return None
+    parts = model.split("/")
+    # A namespaced model looks like a relative path without a matching declaration.
+    if len(parts) > 1 and (model not in operator_models or {"", ".", ".."}.intersection(parts)):
+        return None
+    lower = model.lower()
+    if (
+        lower.startswith("file:")
+        or any(marker in lower for marker in SECRET_MARKERS)
+        or redact_output(model) != model
+        or _CREDENTIAL_PREFIX.search(lower)
+    ):
+        return None
+    return model
+
+
+def _configured_model_pins(
+    adapter: RuntimeCommandAdapter | None, operator_models: tuple[str, ...],
+) -> dict[str, str | None]:
+    if adapter is None:
+        return {}
+    # Mirror command_for's stage selection without resolving an executable.
+    stage_commands = {"code": adapter.implement_command, "review": adapter.review_command}
+    return {
+        stage: _displayable_model_pin(stage_commands[capability] or adapter.command, operator_models)
+        for capability, stage in _CAPABILITY_STAGES.items()
+        if capability in adapter.capabilities
     }
 
 
@@ -305,6 +349,8 @@ class ProviderStatusProjection:
                 else []
             )
             cooldown = cooldown_by_name.get(key)
+            spec = config.provider_specs.get(name)
+            operator_models = spec.operator_models if spec is not None else ()
             result.append(
                 {
                     "name": name,
@@ -316,9 +362,8 @@ class ProviderStatusProjection:
                     "executable_discovery": (
                         _command_discovery(adapter) if adapter is not None else "NOT_APPLICABLE"
                     ),
-                    "model_catalog": _model_catalog(
-                        adapter, config.provider_specs[name].operator_models if name in config.provider_specs else (),
-                    ),
+                    "model_catalog": _model_catalog(adapter, operator_models),
+                    "configured_model_pins": _configured_model_pins(adapter, operator_models),
                     "live_acceptance": _live(
                         acceptance_payloads,
                         name,
