@@ -20,6 +20,7 @@ from .contracts import (
     bound_contract_from_record,
     canonical_contract_json,
     contract_admission_problem,
+    contract_scope_manifest,
     parse_contract,
     task_contract_path,
 )
@@ -70,6 +71,7 @@ def bind_task_contract(
                 else "placeholder_validation_gates",
                 problem,
             )
+        _require_audited_manifest(store, project, task_id, bound, baseline_sha)
         _require_source_scope(store, project, task_id, bound.contract)
         if store.latest_candidate(task_id) is None:
             _require_feasible(project, task_id, bound.contract)
@@ -85,6 +87,8 @@ def bind_task_contract(
         raise ContractRejected("invalid_contract", f"change contract is invalid: {exc}") from exc
     if not contract.explicit:
         raise ContractRejected("missing_explicit_contract", "change contract must be explicit")
+    if contract.scope_manifest_ref is not None:
+        raise ContractRejected("manifest_rebind_required", "bind manifest authority through rebind-contract --from-manifest")
     problem = contract_admission_problem(contract)
     if problem:
         raise ContractRejected(
@@ -151,15 +155,12 @@ def contract_for_candidate(
             else None
         )
         baseline = inherited or str(frozen["baseline_sha"])
+        candidate_bound = replace(base, baseline_sha=baseline, candidate_sha=candidate_sha)
+        _require_audited_manifest(store, project, task_id, candidate_bound, baseline)
         store.bind_contract(
             task_id, candidate_sha, baseline, base.version, base.digest, base.canonical_json
         )
-        return _require_candidate_workload_scope(
-            store,
-            project,
-            task_id,
-            replace(base, baseline_sha=baseline, candidate_sha=candidate_sha),
-        )
+        return _require_candidate_workload_scope(store, project, task_id, candidate_bound, manifest_verified=True)
 
     task_baseline = store.task_baseline(task_id)
     # Without a recorded task baseline (legacy/synthetic runs) there is no stable base to inherit: diff against the parent.
@@ -168,6 +169,7 @@ def contract_for_candidate(
     )
     baseline_sha = inherited or task_baseline or _candidate_parent(project, candidate_sha)
     bound = bind_contract(project, task_id, baseline_sha=baseline_sha, candidate_sha=candidate_sha)
+    _require_audited_manifest(store, project, task_id, bound, baseline_sha)
     store.bind_contract(
         task_id,
         candidate_sha,
@@ -176,7 +178,7 @@ def contract_for_candidate(
         bound.digest,
         bound.canonical_json,
     )
-    return _require_candidate_workload_scope(store, project, task_id, bound)
+    return _require_candidate_workload_scope(store, project, task_id, bound, manifest_verified=True)
 
 
 def _require_candidate_workload_scope(
@@ -184,15 +186,53 @@ def _require_candidate_workload_scope(
     project: Path,
     task_id: str,
     bound: BoundChangeContract,
+    *,
+    manifest_verified: bool = False,
 ) -> BoundChangeContract:
     from .workload_preflight import candidate_admission_problem
 
+    if not manifest_verified:
+        _require_audited_manifest(store, project, task_id, bound, bound.baseline_sha)
     problem = candidate_admission_problem(
         project, store, task_id, bound.baseline_sha, str(bound.candidate_sha or "")
     )
     if problem:
         raise ContractRejected("workload_scope", problem)
     return bound
+
+
+def _require_audited_manifest(
+    store: Store, project: Path, task: str, bound: BoundChangeContract, baseline: str | None,
+) -> None:
+    reference = bound.contract.scope_manifest_ref
+    if reference is None:
+        return
+    try:
+        if not baseline:
+            raise ContractError("a manifest-bound contract requires a baseline")
+        manifest = contract_scope_manifest(project, baseline, reference)
+        writable = (*bound.contract.allowed_files, *bound.contract.allowed_generated_files, *bound.contract.approved_scope_expansions)
+        if set(writable) != set(dict(manifest.files)):
+            raise ContractError("manifest paths differ from the bound write scope")
+        reference_digest = hashlib.sha256(reference.encode("utf-8")).hexdigest()
+        for row in store.task_audit_events("task.contract_rebound", task):
+            event = json.loads(row["payload"])
+            if (event.get("operator_action") in {"REBIND_MANIFEST", "ADD_REQUIRED_TESTS"}
+                    and event.get("new_digest") == bound.digest
+                    and event.get("manifest_reference_digest") == reference_digest
+                    and event.get("manifest_blob") == manifest.blob_sha):
+                break
+        else:
+            raise ContractRejected("manifest_rebind_required", "no audited operator binding matches the manifest and contract")
+    except ContractRejected:
+        raise
+    except (ContractError, ValueError, TypeError, AttributeError) as exc:
+        raise ContractRejected("manifest_scope_invalid", str(exc)) from exc
+    if bound.candidate_sha:
+        from .scoped_validation import candidate_operation_problem
+
+        if problem := candidate_operation_problem(project, baseline, bound.candidate_sha, dict(manifest.files)):
+            raise ContractRejected("scope_operation_not_approved", problem)
 
 
 def _inherited_baseline(

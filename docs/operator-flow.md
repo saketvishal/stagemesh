@@ -112,6 +112,20 @@ An infrastructure task that edits a normally forbidden workflow needs a project-
 contract naming that workflow and its other approved files. Keep the default profile protection for
 other tasks. Rebind any stale contract through the audited rebind command before starting the window.
 
+Before implementation, an operator can preview and apply either contract amendment.
+
+- `stagemesh rebind-contract --task TASK --from-manifest FULL_COMMIT:docs/scope.json --plan` previews the
+  binding of literal create, modify or delete operations from the reviewed Git blob. In a separate invocation,
+  omit `--plan` to apply it. Use `--allow-workflow-modification` only for an existing workflow explicitly
+  named by its modify operation.
+- `stagemesh rebind-contract --task TASK --add-required-tests checks.json --reason "Approved check" --plan`
+  previews an append from a JSON list of named check objects. Omit `--plan` to apply it. An identical check
+  already present is reused. Existing gates, file scope and capability bindings are preserved.
+
+Each amendment commits its frozen binding and audit together. Existing task holds continue to apply.
+For governed tasks, the result must also match the current explicit contract and applicable workload authority.
+Automatic missing-gate recovery retains the exact operator-approved checks.
+
 This discipline lives in `src/stagemesh/providers.py` so it applies to Codex, Claude, Grok, Agy and any configured command provider. It is covered by `tests/test_canary_regression.py`.
 
 StageMesh also selects [bundled agent skills](agent-skills.md) automatically from the task title, bound contract and remediation state.

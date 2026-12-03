@@ -201,8 +201,9 @@ from .stage_dispatch import stage_dispatch_refusal
 from .task_sources import (
     GitHubOutboundSync,
     LocalBacklogSource,
+    SourceRefreshBusy,
     TaskSourceValidationError,
-    reconcile_project_spec_dependencies,
+    refresh_unscoped_sources,
     sync_source,
     task_sources_from_config,
 )
@@ -953,7 +954,8 @@ def command_init(args: argparse.Namespace) -> int:
             config = replace(config, github=replace(config.github, token=token))
             github_auth_source = "gh_cli"
     try:
-        _sync_all_sources(store, project, config, getattr(args, "task", None))
+        if _sync_all_sources(store, project, config, getattr(args, "task", None)) is not None:
+            source_sync = {"status": "deferred", "error_type": "github_source_unavailable"}
     except Exception as exc:  # noqa: BLE001 - initialization remains usable while an external task source is unavailable.
         source_sync = {"status": "deferred", "error_type": type(exc).__name__[:80]}
     schema_version = store.schema_version()
@@ -972,7 +974,8 @@ def command_init(args: argparse.Namespace) -> int:
         github_classification = classify_unlabeled_github_issues(store, project, config)
         if github_classification.changed:
             try:
-                _sync_all_sources(store, project, config, getattr(args, "task", None))
+                if _sync_all_sources(store, project, config, getattr(args, "task", None)) is not None:
+                    source_sync = {"status": "deferred", "error_type": "github_source_unavailable"}
             except Exception as exc:  # noqa: BLE001 - labels are durable remotely; a later sync can recover local state.
                 source_sync = {"status": "deferred", "error_type": type(exc).__name__[:80]}
         store.close()
@@ -1247,14 +1250,11 @@ def _sync_all_sources(
     *,
     preserve_existing_dependencies: bool = False,
     integration_ref: str | None = None,
-) -> None:
-    backlog = project / ".stagemesh" / "backlog.json"
-    sync_source(store, _filter_targeted_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
-                preserve_existing_dependencies=preserve_existing_dependencies)
-    for source in task_sources_from_config(config):
-        discovered = reconcile_project_spec_dependencies(source.discover(), project, integration_ref)
-        sync_source(store, _filter_targeted_tasks(discovered, targeted_task_id),
-                    preserve_existing_dependencies=preserve_existing_dependencies)
+) -> str | None:
+    return refresh_unscoped_sources(
+        store, project, task_sources_from_config(config), targeted_task_id=targeted_task_id,
+        preserve_existing_dependencies=preserve_existing_dependencies, integration_ref=integration_ref,
+    )
 
 
 # Live provider acceptance in provider selection. Default queue runs only skip providers whose recorded live check failed; refusing
@@ -1682,13 +1682,19 @@ def _repair_command(args: argparse.Namespace, action) -> int:  # type: ignore[no
 def command_rebind_contract(args: argparse.Namespace) -> int:
     def run(store, project):  # type: ignore[no-untyped-def]
         report = rebind_contract(store, project, args.task, validate=args.validate, reason=args.reason, force=args.force,
-                                 review_invariants=tuple(args.review_invariant), command_invariants=tuple(args.command_invariant), plan=args.plan)
+                                 review_invariants=tuple(args.review_invariant), command_invariants=tuple(args.command_invariant),
+                                 plan=args.plan, from_manifest=args.from_manifest, add_required_tests=args.add_required_tests,
+                                 allow_workflow_modification=args.allow_workflow_modification)
         if report.get("plan"):
             if not args.json:
                 print(f"task {args.task}: rebind plan only; no task, contract file, evidence or binding changed")
                 for item in report["classification"]:
                     print(f"  invariant {item['index']} -> {item['kind']}: {item['original']}")
                 print(f"  {len(report['invalidated_evidence'])} passed evidence row(s) would stop counting; --force required: {report['requires_force']}")
+            return report
+        if args.add_required_tests is not None and not report["digest_changed"]:
+            if not args.json:
+                print(f"task {args.task}: all supplied required checks are already bound")
             return report
         if not args.json:
             old, new = (report["old_digest"] or "none")[:12], report["new_digest"][:12]
@@ -2123,6 +2129,7 @@ def command_run_window(args: argparse.Namespace) -> int:
         WindowOptions,
         check_pr_window_baseline,
         format_left_alone,
+        format_window_checks,
         format_window_report,
         parse_duration,
         planned_selection,
@@ -2155,13 +2162,16 @@ def command_run_window(args: argparse.Namespace) -> int:
     if missing_source is not None:
         payload = {"preflight": [missing_source], "would_run": [], "left_alone": {}, "ok": False}
         early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-        if not args.plan or args.report:
+        write_report = not args.plan or bool(args.report)
+        if write_report:
             early_report.parent.mkdir(parents=True, exist_ok=True)
             early_report.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print(f"[FAIL] {missing_source['name']}: {missing_source['detail']}")
+            if write_report:
+                print(f"report: {early_report}")
             print(f"next: {missing_source['fix']}")
         return 2
     try:
@@ -2223,14 +2233,29 @@ def command_run_window(args: argparse.Namespace) -> int:
             except _SetupError as exc:
                 return exc.code
             if scope is None:
-                _sync_all_sources(
-                    store,
-                    project,
-                    config,
-                    None,
-                    preserve_existing_dependencies=True,
-                    integration_ref=base_ref,
-                )
+                try:
+                    _sync_all_sources(
+                        store,
+                        project,
+                        config,
+                        None,
+                        preserve_existing_dependencies=True,
+                        integration_ref=base_ref,
+                    )
+                except (SourceRefreshBusy, sqlite3.Error) as exc:
+                    if isinstance(exc, SourceRefreshBusy):
+                        check = Check(exc.code, False, str(exc), fix="stagemesh run-window")
+                    else:
+                        check = Check(
+                            "source_refresh_incomplete", False,
+                            f"source refresh incomplete ({type(exc).__name__}); no new work admitted",
+                            fix="stagemesh run-window",
+                        )
+                    if args.json:
+                        print(json.dumps({"preflight": [check.to_dict()], "would_run": [], "left_alone": {}, "ok": False}))
+                    else:
+                        print(f"[FAIL] {check.name}: {check.detail}", file=sys.stderr)
+                    return 2
             else:
                 options.required_label = scope.label
                 options.scope_id = scope.id
@@ -2283,11 +2308,11 @@ def command_run_window(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(payload, indent=2, sort_keys=True))
             else:
-                for c in checks:
-                    print(f"[{'ok' if c.ok else 'FAIL' if c.fatal else 'warn'}] {c.name}: {c.detail}")
+                for line in format_window_checks(checks, verbose=args.verbose):
+                    print(line)
                 print("would run: " + (", ".join(picked) or "nothing (no eligible work)"))
                 if skipped:
-                    print(format_left_alone(skipped))
+                    print(format_left_alone(skipped, verbose=args.verbose))
             return 0 if payload["ok"] else 2
         if not args.no_progress:  # progress goes to stderr, so the report (and --json) on stdout is unchanged
             from .progress import ProgressReporter, with_progress
@@ -2330,7 +2355,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True, default=str))
     else:
-        print(format_window_report(report))
+        print(format_window_report(report, verbose=args.verbose))
     if report.report_error:
         print(f"report not written: {report.report_error}", file=sys.stderr)
     return report.exit_code
@@ -3358,17 +3383,6 @@ def _current_branch_ref(project: Path) -> str | None:
     result = GitWorkspace(project).run("symbolic-ref", "-q", "HEAD", check=False)
     ref = result.stdout.strip()
     return ref if result.returncode == 0 and ref else None
-
-
-def _filter_targeted_tasks(tasks, targeted_task_id: str | None):
-    if targeted_task_id is None:
-        return tasks
-    parent_task_id = targeted_task_id.removesuffix("-PLANNER")
-    return [
-        task
-        for task in tasks
-        if task.source_id == targeted_task_id or task.source_id == parent_task_id
-    ]
 
 
 def command_status(args: argparse.Namespace) -> int:
@@ -6612,6 +6626,10 @@ def build_parser() -> argparse.ArgumentParser:
     rebind.add_argument("--validate", action="store_true", help="Validate the latest candidate against the new contract and advance if it passes")
     rebind.add_argument("--force", action="store_true", help="Accept that passed evidence bound to the old contract stops counting (it is kept as history)")
     rebind.add_argument("--reason", help="Why the contract changed (recorded in the audit event)")
+    amendment = rebind.add_mutually_exclusive_group()
+    amendment.add_argument("--from-manifest", metavar="COMMIT:PATH", help="Bind exact file operations from a reviewed Git manifest")
+    amendment.add_argument("--add-required-tests", type=Path, metavar="FILE", help="Append approved named checks from a JSON list before implementation")
+    rebind.add_argument("--allow-workflow-modification", action="store_true", help="Permit only existing workflow modifications declared in the manifest")
     rebind.add_argument("--review-invariant", type=int, action="append", default=[], metavar="INDEX", help="Explicitly classify an ambiguous legacy invariant as a review requirement (one-based frozen index; repeatable; --reason required)")
     rebind.add_argument("--command-invariant", type=int, action="append", default=[], metavar="INDEX", help="Explicitly classify a legacy invariant as an executable command (one-based frozen index; repeatable)")
     rebind.add_argument("--plan", action="store_true", help="Preview the rebind and evidence invalidation without changing task bindings or running validation")
@@ -6763,6 +6781,7 @@ def build_parser() -> argparse.ArgumentParser:
     window.add_argument("--allow-stale-runtime", action="store_true", help="Start even though the installed CLI is stale (development only; reported in the output)")
     window.add_argument("--plan", action="store_true", help="Read-only: run the preflight checks and show what would be picked, start nothing")
     window.add_argument("--report", metavar="PATH", help="Write the JSON report here (default: .stagemesh/reports/run-window/<timestamp>.json, created automatically)")
+    window.add_argument("--verbose", action="store_true", help="Show detailed terminal diagnostics, including all preflight checks and task exclusions")
     window.add_argument("--no-progress", action="store_true", help="Do not stream live progress lines to stderr")
     window.add_argument("--heartbeat", type=float, default=60.0, metavar="SECONDS", help="Seconds of silence before a running step prints a heartbeat line (default 60, 0 = off)")
     window.add_argument(
