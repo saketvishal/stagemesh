@@ -2123,6 +2123,7 @@ def command_run_window(args: argparse.Namespace) -> int:
         WindowOptions,
         check_pr_window_baseline,
         format_left_alone,
+        format_window_checks,
         format_window_report,
         parse_duration,
         planned_selection,
@@ -2155,13 +2156,16 @@ def command_run_window(args: argparse.Namespace) -> int:
     if missing_source is not None:
         payload = {"preflight": [missing_source], "would_run": [], "left_alone": {}, "ok": False}
         early_report = Path(args.report) if args.report else runtime_dir(project) / "reports" / "run-window" / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-        if not args.plan or args.report:
+        write_report = not args.plan
+        if write_report:
             early_report.parent.mkdir(parents=True, exist_ok=True)
             early_report.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print(f"[FAIL] {missing_source['name']}: {missing_source['detail']}")
+            if write_report:
+                print(f"report: {early_report}")
             print(f"next: {missing_source['fix']}")
         return 2
     try:
@@ -2283,11 +2287,11 @@ def command_run_window(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(payload, indent=2, sort_keys=True))
             else:
-                for c in checks:
-                    print(f"[{'ok' if c.ok else 'FAIL' if c.fatal else 'warn'}] {c.name}: {c.detail}")
+                for line in format_window_checks(checks, verbose=args.verbose):
+                    print(line)
                 print("would run: " + (", ".join(picked) or "nothing (no eligible work)"))
                 if skipped:
-                    print(format_left_alone(skipped))
+                    print(format_left_alone(skipped, verbose=args.verbose))
             return 0 if payload["ok"] else 2
         if not args.no_progress:  # progress goes to stderr, so the report (and --json) on stdout is unchanged
             from .progress import ProgressReporter, with_progress
@@ -2330,7 +2334,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True, default=str))
     else:
-        print(format_window_report(report))
+        print(format_window_report(report, verbose=args.verbose))
     if report.report_error:
         print(f"report not written: {report.report_error}", file=sys.stderr)
     return report.exit_code
@@ -6763,6 +6767,7 @@ def build_parser() -> argparse.ArgumentParser:
     window.add_argument("--allow-stale-runtime", action="store_true", help="Start even though the installed CLI is stale (development only; reported in the output)")
     window.add_argument("--plan", action="store_true", help="Read-only: run the preflight checks and show what would be picked, start nothing")
     window.add_argument("--report", metavar="PATH", help="Write the JSON report here (default: .stagemesh/reports/run-window/<timestamp>.json, created automatically)")
+    window.add_argument("--verbose", action="store_true", help="Show detailed terminal diagnostics, including all preflight checks and task exclusions")
     window.add_argument("--no-progress", action="store_true", help="Do not stream live progress lines to stderr")
     window.add_argument("--heartbeat", type=float, default=60.0, metavar="SECONDS", help="Seconds of silence before a running step prints a heartbeat line (default 60, 0 = off)")
     window.add_argument(

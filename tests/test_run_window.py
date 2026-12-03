@@ -370,22 +370,26 @@ def test_cli_human_plan_compacts_left_alone_tasks(
     store.close()
     monkeypatch.setattr(rw, "check_runtime", lambda project: FRESH)
 
-    code = cli_module.main(
-        [
-            "--project",
-            str(project),
-            "run-window",
-            "--plan",
-            "--label",
-            "mobile",
-        ]
-    )
+    argv = [
+        "--project", str(project), "run-window", "--plan", "--label", "mobile",
+        "--report", str(tmp_path / "plan.json"),
+    ]
+    assert cli_module.main(argv) in (0, 2)
+    compact = capsys.readouterr().out
+    assert "would run: 1" in compact
+    assert "left alone: 19 task(s)" in compact
+    assert "[ok]" not in compact
 
-    output = capsys.readouterr().out
-    assert code in (0, 2)
-    assert output.count("left alone:") == 1
-    assert "... (+11 more)" in output
-    assert "left alone 2:" not in output
+    assert cli_module.main([*argv, "--verbose"]) in (0, 2)
+    verbose = capsys.readouterr().out
+    assert "[ok]" in verbose
+    assert ", ".join(str(task_id) for task_id in range(2, 21)) in verbose
+
+    assert cli_module.main([*argv, "--json"]) in (0, 2)
+    structured = json.loads(capsys.readouterr().out)
+    assert cli_module.main([*argv, "--json", "--verbose"]) in (0, 2)
+    assert json.loads(capsys.readouterr().out) == structured
+    assert set(structured["left_alone"]) == set(task_ids[1:])
 
 
 def test_selection_picks_only_runnable_tasks_and_never_blocked_parked_or_claimed_ones(tmp_path: Path) -> None:
@@ -708,6 +712,76 @@ def test_a_window_runs_eligible_tasks_opens_prs_and_reports_everything(tmp_path:
     text = rw.format_window_report(report)
     for needle in ("run window", "preflight:", "what ran: 2 task(s)", "provider health:", "ledger:", "left behind: 0 running", "next:"):
         assert needle in text
+
+
+def test_compact_report_keeps_actionable_stops_and_retains_full_diagnostics(tmp_path: Path) -> None:
+    report, _, _, options = go(tmp_path, ["1"])
+    report.preflight.extend([
+        rw.Check("review", False, "independent review unavailable", fatal=False, fix="stagemesh capacity"),
+        rw.Check("runtime", True, "installed CLI is stale (allowed by --allow-stale-runtime)",
+                 fix="refresh the installed CLI"),
+    ])
+    report.not_selected = {
+        **{str(task_id): f"source contract declares BLOCKED - dependency {task_id}" for task_id in range(3, 153)},
+        "2": "revise the frozen plan; next: read the approved spec",
+    }
+    report_data = report.to_dict()
+    saved_report = options.report_path.read_bytes()
+
+    output = rw.format_window_report(report, verbose=False)
+
+    assert f"report: {options.report_path}" in output
+    assert "what ran: 1 task(s)" in output and "PR opened" in output
+    assert "[warn] review: independent review unavailable" in output
+    assert "[warn] runtime: installed CLI is stale" in output
+    assert "fix: stagemesh capacity" in output and "next:" in output
+    assert "left alone: 151 task(s)" in output and "read the approved spec" in output
+    assert "dependency 152" not in output and len(output.splitlines()) < 22
+    for detail in ("[ok]", "bounded work", "provider health:", "ledger:", "left behind:"):
+        assert detail not in output
+    verbose = rw.format_window_report(report, verbose=True)
+    assert "dependency 152" in verbose and "bounded work" in verbose
+    assert report.to_dict() == report_data
+    assert options.report_path.read_bytes() == saved_report
+
+
+def test_compact_report_surfaces_only_selected_scope_human_decisions() -> None:
+    report = rw.WindowReport("fixture", rw.WindowOptions())
+    report.not_selected = {"7": "BLOCKED_HUMAN_DECISION: Which behavior wins in shared.txt?"}
+    report.readiness = {"needs_decision": [
+        {"task_id": "7", "title": "Choose behavior"},
+        {"task_id": "88", "title": "Outside the selected scope"},
+    ]}
+    report.next_command = rw.next_command(report)
+
+    compact = rw.format_window_report(report, verbose=False)
+    assert "ended: selected work needs an operator decision" in compact
+    assert "7: BLOCKED_HUMAN_DECISION: Which behavior wins in shared.txt?" in compact
+    assert "next: stagemesh doctor  # tasks 7 need a design decision" in compact
+    assert "nothing to do" not in compact
+    assert "Outside the selected scope" not in compact
+    assert "88 Outside the selected scope" in rw.format_window_report(report, verbose=True)
+    assert report.to_dict()["readiness"]["needs_decision"] == report.readiness["needs_decision"]
+
+
+@pytest.mark.parametrize("reason", [
+    "source contract declares BLOCKED",
+    "blocked with no recorded cause",
+    "BLOCKED_EXTERNAL_DEPENDENCY: waiting for evidence",
+])
+def test_compact_report_bounds_generated_next_action_lists(reason: str) -> None:
+    report = rw.WindowReport("fixture", rw.WindowOptions())
+    report.not_selected = {str(task_id): reason for task_id in range(1, 152)}
+    report.next_command = rw.next_command(report)
+
+    compact = rw.format_window_report(report, verbose=False)
+    next_line = compact.splitlines()[-1]
+    assert next_line.startswith("next:")
+    assert "1, 2, 3, 4, 5, 6, 7, 8, ... (+143 more)" in next_line
+    assert ", 151" not in next_line
+    assert "use --verbose or --json" in compact
+    assert ", 151" in rw.format_window_report(report, verbose=True).splitlines()[-1]
+    assert report.to_dict()["next_command"] == report.next_command
 
 
 def test_window_report_includes_bounded_task_capability_evidence(tmp_path: Path) -> None:
@@ -1522,6 +1596,32 @@ def test_cli_default_report_path_is_auto_created(tmp_path: Path, monkeypatch: py
     # --plan is read-only, but its preflight proves the default report location is creatable
     reports = list((project / ".stagemesh" / "reports" / "run-window").glob("*.json"))
     assert len(reports) == 1
+
+
+def test_cli_plan_missing_github_source_leaves_explicit_report_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    runtime = tmp_path / ".stagemesh"
+    runtime.mkdir()
+    (runtime / "config.json").write_text('{"github":{"owner":"fixture","repo":"fixture"}}', encoding="utf-8")
+    target = tmp_path / "chosen-report.json"
+    args = ["--project", str(tmp_path), "run-window", "--label", "fixture", "--report", str(target)]
+
+    assert cli_module.main([*args, "--plan"]) == 2
+    human = capsys.readouterr().out
+    assert "[FAIL] task_sources" in human and "next: stagemesh init" in human
+    assert not target.exists()
+    original = b"existing caller report\n"
+    target.write_bytes(original)
+
+    assert cli_module.main([*args, "--plan", "--json", "--verbose"]) == 2
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["preflight"][0]["name"] == "task_sources" and not preview["ok"]
+    assert target.read_bytes() == original
+
+    assert cli_module.main([*args, "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == preview
+    assert json.loads(target.read_bytes()) == preview
 
 
 @pytest.mark.parametrize("strict", [False, True])
