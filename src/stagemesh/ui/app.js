@@ -1055,6 +1055,17 @@
     return typeof value === "string" ? value : value.state;
   }
 
+  function providerModels(provider) {
+    const catalog = provider.model_catalog;
+    if (catalog?.state === "NOT_CONFIGURED") return "Not configured";
+    if (catalog?.state === "OPERATOR_SPECIFIED_UNVERIFIED" && Array.isArray(catalog.models)) {
+      const ids = catalog.models.filter((model) => typeof model?.id === "string" && model.id.length)
+        .map((model) => model.id);
+      if (ids.length) return ids.join(", ") + " (operator-entered; availability unverified)";
+    }
+    return "Discovery unsupported or unknown; availability unverified";
+  }
+
   function providerRows() {
     if (!providersSnapshot) return [];
     const search = $("provider-search").value.trim().toLocaleLowerCase();
@@ -1107,6 +1118,7 @@
       const row = body.insertRow();
       cell(row, provider.name); cell(row, provider.command_source);
       cell(row, provider.capabilities.join(", ") || "recorded only");
+      cell(row, providerModels(provider));
       cell(row, provider.authorization_configured
         ? provider.authorized_for_unattended ? "authorized" : "not authorized"
         : "allowlist absent");
