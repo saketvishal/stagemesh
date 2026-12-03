@@ -256,7 +256,10 @@ class _ImplementationLineage:
                 if proof.get("execution_id") != origin["execution_id"]:
                     continue
                 self._check_executable_qualification(proof, intent)
-                values.update(_launch_executables(proof.get("executable"), proof.get("launch_executable"))[1])
+                values.update(_launch_executables(
+                    proof.get("executable"), proof.get("launch_executable"),
+                    linux_script_interpreter=proof.get("linux_script_interpreter"),
+                )[1])
             if not values:
                 raise ValueError("missing implementation executable provenance")
             result.append({"execution_id": origin["execution_id"], "executables": sorted(values)})
@@ -331,12 +334,16 @@ def _canonical_executable(value: object) -> str:
     return os.path.normcase(os.path.normpath(value))
 
 
-def _launch_executables(executable: object, launch_executable: object = None) -> tuple[str, set[str]]:
+def _launch_executables(
+    executable: object, launch_executable: object = None, *, linux_script_interpreter: object = None,
+) -> tuple[str, set[str]]:
     primary = _canonical_executable(executable)
     paths = {primary}
     launch = primary if launch_executable is None else _canonical_executable(launch_executable)
     if os.name == "nt" and any(Path(path).suffix.lower() in {".bat", ".cmd"} for path in (primary, launch)):
         paths.add(_windows_batch_host())
+    if linux_script_interpreter is not None:
+        paths.add(_canonical_executable(linux_script_interpreter))
     return primary, paths
 
 
@@ -368,7 +375,8 @@ def _same_executable(first: str, second: str) -> bool:
 
 def require_independent_implementation_lineage(
     store: Store, task: str, candidate: str, reviewer: dict, *,
-    executable: str | None = None, launch_executable: str | None = None, require_executable: bool = False,
+    executable: str | None = None, launch_executable: str | None = None,
+    linux_script_interpreter: str | None = None, require_executable: bool = False,
 ) -> dict:
     """Governed review rejects every recorded contributor, including failed attempts."""
     from .provider_operations import OperationRefusal
@@ -381,7 +389,9 @@ def require_independent_implementation_lineage(
         providers = sorted({row["provider"].casefold() for row in origins})
         aliases = sorted({alias for row in origins for alias in row["alias_digests"]})
         executable_origins = lineage.executable_origins(origins) if require_executable else None
-        selected = _launch_executables(executable, launch_executable) if require_executable else None
+        selected = _launch_executables(
+            executable, launch_executable, linux_script_interpreter=linux_script_interpreter,
+        ) if require_executable else None
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise OperationRefusal("operation_review_identity_unverified") from exc
     if reviewer["provider"].casefold() in providers or set(reviewer["alias_digests"]) & set(aliases):

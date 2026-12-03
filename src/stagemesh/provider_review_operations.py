@@ -94,7 +94,8 @@ def reserve_review(store: Store, project: Path, task: str, candidate: str, comma
     ttl = load_config(project).live_acceptance_ttl_seconds
     proof = require_dispatch_readiness(store, str(command['provider']), "review", adapter=adapter, ttl_seconds=ttl, launch_cwd=launch_cwd)
     require_independent_implementation_lineage(store, task, candidate, command,
-        executable=proof.get("executable"), launch_executable=proof.get("launch_executable"), require_executable=True)
+        executable=proof.get("executable"), launch_executable=proof.get("launch_executable"),
+        linux_script_interpreter=proof.get("linux_script_interpreter"), require_executable=True)
     scope.pending = reserve_attempt(store, inputs, claim_id=None, command=command)
     scope.cleanup_confirmed = False
     return scope.pending

@@ -1371,8 +1371,13 @@ def test_governed_review_refuses_distinct_windows_batch_files_with_same_process_
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux kernel shebang handling and procfs")
-@pytest.mark.parametrize("builder_is_script", [True, False])
-def test_governed_review_refuses_known_direct_linux_script_host(tmp_path, monkeypatch, builder_is_script):
+@pytest.mark.parametrize(
+    ("builder_is_script", "bind_builder_process"), [(True, True), (False, True), (True, False)],
+    ids=["script-to-script", "direct-to-script", "qualified-script-after-file-change"],
+)
+def test_governed_review_refuses_known_direct_linux_script_host(
+    tmp_path, monkeypatch, builder_is_script, bind_builder_process,
+):
     from test_provider_operations import inputs
 
     from stagemesh import provider_acceptance as acceptance
@@ -1400,7 +1405,8 @@ def test_governed_review_refuses_known_direct_linux_script_host(tmp_path, monkey
             assert interpreter.samefile(identity.executable)
             return identity
 
-    with contextlib.closing(Store(tmp_path / "linux-script-review.db")) as store:
+    database = tmp_path / "linux-script-review.db"
+    with contextlib.closing(Store(database)) as store:
         store.migrate()
         store.upsert_task("fixture work", source="github", source_id="1")
         _dispatch_receipt(store, builder)
@@ -1409,11 +1415,19 @@ def test_governed_review_refuses_known_direct_linux_script_host(tmp_path, monkey
         proof = acceptance.record_dispatch_qualification(store, implementation, adapter=builder, capability="code", launch_cwd=tmp_path)
         process = observe([proof["launch_executable"], *builder_argv[1:]])
         observe(reviewer.command)
-        operations.bind_process(store, implementation, pid=process.pid, process_create_time=process.create_time,
-            boot_id=process.boot_id, executable=process.executable)
+        if builder_is_script:
+            assert interpreter.samefile(proof["linux_script_interpreter"])
+        if bind_builder_process:
+            operations.bind_process(store, implementation, pid=process.pid, process_create_time=process.create_time,
+                boot_id=process.boot_id, executable=process.executable)
         store.add_candidate("1", candidate, builder.name, True)
         operations.finish_attempt(store, implementation, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
         record_implementation_identity(store, "1", candidate, implementation.execution_id, builder_command)
+    if not bind_builder_process:
+        # This synthetic ledger variant uses only the qualification receipt for launch identity.
+        builder_script.write_text("fixture source changed after dispatch\n", encoding="utf-8")
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
         _dispatch_receipt(store, reviewer)
         reviewer_command = command_snapshot(reviewer.name, reviewer.command)
         review_inputs = inputs("REVIEW_NORMAL", candidate_sha=candidate)
@@ -1438,3 +1452,26 @@ def test_governed_review_refuses_known_direct_linux_script_host(tmp_path, monkey
         assert store.conn.execute(
             "SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'"
         ).fetchone()[0] == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux interpreter path resolution")
+def test_linux_direct_script_readiness_binds_interpreter_symlink_target(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    interpreter = tmp_path / "fixture-interpreter"
+    interpreter.symlink_to(Path(sys.executable).resolve(strict=True))
+    launcher = tmp_path / "fixture-script"
+    launcher.write_text(f"#! \t{interpreter} -u\ninput()\n", encoding="utf-8")
+    launcher.chmod(0o700)
+    adapter = RuntimeCommandAdapter("fixture-script", (str(launcher),))
+
+    with contextlib.closing(Store(tmp_path / "linux-host-readiness.db")) as store:
+        store.migrate()
+        _dispatch_receipt(store, adapter)
+        proof = acceptance.require_dispatch_readiness(store, adapter.name, "review", adapter=adapter)
+        assert Path(proof["linux_script_interpreter"]).samefile(sys.executable)
+        interpreter.unlink()
+        interpreter.symlink_to("/bin/sh")
+        with pytest.raises(OperationRefusal, match="provider_qualification_command_changed"):
+            acceptance.require_dispatch_readiness(store, adapter.name, "review", adapter=adapter)
