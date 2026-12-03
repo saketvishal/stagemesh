@@ -139,6 +139,31 @@ def test_operator_projects_only_provider_reported_cost_and_keeps_currencies_sepa
     assert efficiency["usage"]["cost_calls_reporting"] == 2
 
 
+def test_operator_preserves_attempts_and_excludes_non_provider_usage_fields(store):
+    store.add_audit_event("provider.call", {
+        "task_id": "T1", "provider": "fixture", "purpose": "review", "outcome": "failed",
+        "usage": {
+            "reported": True, "input": 199, "output": 0, "requests": 5,
+            "cost": {"amount": "7.25", "currency": "USD", "reported": True},
+            "provenance": {
+                "input": "OPERATOR_INPUT", "output": "PROVIDER_REPORTED", "requests": "CALCULATED_ESTIMATE",
+                "cost": "BILLING_STATEMENT",
+            },
+        },
+    })
+    before = list(store.conn.iterdump())
+
+    row = sections(operator_report(store))["Recent Efficiency And Usage"][0]
+
+    assert row["provider_attempts"] == row["failed_provider_attempts"] == 1
+    assert row["provider_reported_cost"] == row["billing_cost"] == "UNKNOWN"
+    assert row["usage"]["input"] is None and row["usage"]["output"] == 0 and row["usage"]["requests"] is None
+    assert row["usage"]["calls_reporting"] == 1 and row["usage"]["cost_calls_unknown"] == 1
+    group, = row["provider_model_role"]
+    assert group["provider_attempts"] == 1 and group["usage"] == row["usage"]
+    assert list(store.conn.iterdump()) == before
+
+
 def test_bounded_legacy_provider_outcomes_remain_unknown_instead_of_failed(store):
     for _ in range(102):
         record_audit(store, "provider.call", {"task_id": "T1"})

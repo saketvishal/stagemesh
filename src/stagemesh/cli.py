@@ -3585,6 +3585,14 @@ def command_provider(args: argparse.Namespace) -> int:
         store.close()
 
 
+def command_provider_models(args: argparse.Namespace) -> int:
+    from .provider_models import SNAPSHOT_INSPECTED, inspect_model_snapshot
+
+    status, model_ids = inspect_model_snapshot(Path(args.project), args.provider, getattr(sys.stdin, "buffer", None))
+    print(json.dumps({"status": status, "model_ids": model_ids}, sort_keys=True))
+    return 0 if status == SNAPSHOT_INSPECTED else 2
+
+
 def command_retry_task(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     config = load_config(project)
@@ -7140,6 +7148,11 @@ def build_parser() -> argparse.ArgumentParser:
     provider_status = provider_sub.add_parser("status")
     provider_status.add_argument("--json", action="store_true")
     provider_status.set_defaults(func=command_provider)
+    provider_models = provider_sub.add_parser(
+        "models", help="Inspect a piped provider model snapshot without invoking a provider",
+    )
+    provider_models.add_argument("--provider", required=True, help="Configured provider that supplied the snapshot (agy)")
+    provider_models.set_defaults(func=command_provider_models)
     retry_task = sub.add_parser("retry-task", help="Return a BLOCKED task to OPEN with a fresh remediation budget")
     retry_task.add_argument("--task", required=True)
     retry_task.add_argument("--json", action="store_true")

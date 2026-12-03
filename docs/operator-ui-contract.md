@@ -627,6 +627,14 @@ providers show **Not applicable**. Pins describe configuration intent. Availabil
 and recorded invocation keep their own evidence. The view exposes no provider
 invocation or cooldown-clear control.
 
+To inspect saved Antigravity catalog text, pipe it into
+`stagemesh --project PATH provider models --provider agy`. The project must have
+an explicit authorized Antigravity CLI configuration. The command reads the
+documented aligned slug and label rows from standard input, discards the labels,
+and reports bounded IDs with `OPERATOR_SNAPSHOT_UNVERIFIED`. It reads the saved
+snapshot without launching a provider, contacting an account, writing project
+state, or changing routing. Interactive execution reports `SNAPSHOT_REQUIRED`.
+
 ## Human-action queue snapshot
 
 `GET /api/v1/attention` uses `stagemesh.attention-queue/1`. It accepts no query

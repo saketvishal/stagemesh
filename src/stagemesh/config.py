@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .domain import Stage
@@ -516,7 +516,9 @@ class TaskSourceConfig:
     excluded_labels: tuple[str, ...] = ()
 
 
-def load_config(project: Path, config_path: Path | None = None) -> StageMeshConfig:
+def load_config(
+    project: Path, config_path: Path | None = None, *, detect_remote: bool = True,
+) -> StageMeshConfig:
     project = project.resolve()
     path = config_path or project / ".stagemesh" / "config.json"
     data: dict[str, object] = {}
@@ -543,7 +545,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
     task_sources_data = data.get("task_sources", [])
     routing_data = _optional_mapping(data, "routing")
     stage_routes_data = _optional_mapping(routing_data, "stage_routes")
-    detected_github = detect_github_repository(project) if project.exists() else None
+    detected_github = detect_github_repository(project) if detect_remote and project.exists() else None
     auto_label_unlabeled = github_data.get("auto_label_unlabeled", False)
     if not isinstance(auto_label_unlabeled, bool):
         raise ConfigValidationError("github.auto_label_unlabeled must be a boolean")
@@ -608,15 +610,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
         raise ConfigValidationError(f"routing.provider_weights references unknown provider: {', '.join(unknown_weights)}")
     if _is_legacy_builtin_priority_routing(policy, provider_pools, provider_specs):
         policy = "round_robin"
-        provider_specs = {
-            name: ProviderSpec(
-                capabilities=spec.capabilities,
-                weight=spec.weight,
-                max_concurrency=spec.max_concurrency,
-                operator_models=spec.operator_models,
-            )
-            for name, spec in provider_specs.items()
-        }
+        provider_specs = {name: replace(spec, priority=None) for name, spec in provider_specs.items()}
     integration_ref = _string(data.get("integration_ref"))
     if integration_ref and not integration_ref.startswith("refs/"):
         integration_ref = f"refs/heads/{integration_ref}"
