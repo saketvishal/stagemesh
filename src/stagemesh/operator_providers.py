@@ -53,6 +53,23 @@ def _command_discovery(adapter: RuntimeCommandAdapter) -> str:
     return "DISCOVERED"
 
 
+def _model_catalog(adapter: RuntimeCommandAdapter | None, operator_models: tuple[str, ...]) -> dict[str, Any]:
+    """Project-entered IDs are visible, but never certified as account entitlements."""
+    return {
+        "state": (
+            "NOT_CONFIGURED" if adapter is None else
+            "OPERATOR_SPECIFIED_UNVERIFIED" if operator_models else "UNSUPPORTED_OR_UNKNOWN"
+        ),
+        "source": "PROJECT_CONFIG" if operator_models and adapter is not None else "NONE",
+        "checked_at": None,
+        "models": [
+            {"id": model, "provenance": "OPERATOR_INPUT", "availability": "NOT_VERIFIED"}
+            for model in operator_models
+        ] if adapter is not None else [],
+        "entitlement": "NOT_VERIFIED",
+    }
+
+
 def _configured_names(config: StageMeshConfig) -> set[str]:
     names = set(config.provider_commands) | set(config.provider_specs)
     if not config.providers_explicit:
@@ -298,6 +315,9 @@ class ProviderStatusProjection:
                     "authorized_for_unattended": key in authorized,
                     "executable_discovery": (
                         _command_discovery(adapter) if adapter is not None else "NOT_APPLICABLE"
+                    ),
+                    "model_catalog": _model_catalog(
+                        adapter, config.provider_specs[name].operator_models if name in config.provider_specs else (),
                     ),
                     "live_acceptance": _live(
                         acceptance_payloads,

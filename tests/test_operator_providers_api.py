@@ -70,6 +70,7 @@ def test_provider_status_separates_configuration_discovery_acceptance_cooldown_a
                     "smoke": {
                         "command": f'"{private_command}" --token {secret}',
                         "capabilities": ["IMPLEMENT", "REVIEW"],
+                        "operator_models": ["publisher/model-1", "model_2"],
                     },
                     "secret-provider": "must-not-be-projected",
                 },
@@ -133,6 +134,16 @@ def test_provider_status_separates_configuration_discovery_acceptance_cooldown_a
     assert smoke["configured"] is True
     assert smoke["authorized_for_unattended"] is True
     assert smoke["executable_discovery"] == "NOT_PROBED_PATH"
+    assert smoke["model_catalog"] == {
+        "state": "OPERATOR_SPECIFIED_UNVERIFIED",
+        "source": "PROJECT_CONFIG",
+        "checked_at": None,
+        "models": [
+            {"id": "publisher/model-1", "provenance": "OPERATOR_INPUT", "availability": "NOT_VERIFIED"},
+            {"id": "model_2", "provenance": "OPERATOR_INPUT", "availability": "NOT_VERIFIED"},
+        ],
+        "entitlement": "NOT_VERIFIED",
+    }
     assert smoke["live_acceptance"]["IMPLEMENT"]["state"] == "PASSING"
     assert smoke["live_acceptance"]["REVIEW"]["state"] == "PASSING"
     assert smoke["cooldown"]["active"] is True
@@ -145,6 +156,8 @@ def test_provider_status_separates_configuration_discovery_acceptance_cooldown_a
     assert legacy["configured"] is False
     assert legacy["command_source"] == "RECORDED_ONLY"
     assert legacy["executable_discovery"] == "NOT_APPLICABLE"
+    assert legacy["model_catalog"]["state"] == "NOT_CONFIGURED"
+    assert legacy["model_catalog"]["models"] == []
     assert legacy["invocation"]["failed"] == 1
     assert headers["Cache-Control"] == "no-store"
     assert db.read_bytes() == before
@@ -177,8 +190,10 @@ def test_provider_status_never_invokes_a_provider_while_discovering_a_bare_comma
 
     smoke = next(row for row in body["providers"] if row["name"] == "smoke")
     assert status == 200 and smoke["executable_discovery"] == "DISCOVERED"
+    assert smoke["model_catalog"]["state"] == "UNSUPPORTED_OR_UNKNOWN"
+    assert smoke["model_catalog"]["models"] == []
     assert "smoke-cli" in calls
-    assert body["provider_calls"] == 0
+    assert body["provider_calls"] == body["network_calls"] == body["database_writes"] == 0
 
 
 def test_provider_status_bounds_rows_and_reports_truncation(
@@ -302,10 +317,17 @@ def test_provider_status_route_fails_closed(
     expected: int,
 ) -> None:
     root, db = project
+    (root / ".stagemesh" / "config.json").write_text(
+        json.dumps({"providers": {"smoke": {
+            "command": "smoke-cli", "operator_models": ["private-model-identifier"],
+        }}}),
+        encoding="utf-8",
+    )
     status, body, _ = request(root, db, target, method=method, headers=headers)
     assert status == expected
     assert body["contract"] == PROVIDERS_CONTRACT
     assert set(body["error"]) == {"code", "message"}
+    assert "private-model-identifier" not in json.dumps(body)
 
 
 def test_provider_status_route_is_absent_without_an_explicit_projection(
