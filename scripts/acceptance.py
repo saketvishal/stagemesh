@@ -39,6 +39,10 @@ def run_failure(command: list[str], cwd: Path, expected: str, env: dict[str, str
 
 
 def main() -> int:
+    # Git hooks and operator credentials must not redirect or authenticate synthetic fixtures.
+    git_context = run(["git", "rev-parse", "--local-env-vars"], ROOT).splitlines()
+    for name in [*git_context, "STAGEMESH_GITHUB_OWNER", "STAGEMESH_GITHUB_REPO", "STAGEMESH_GITHUB_TOKEN"]:
+        os.environ.pop(name, None)
     with tempfile.TemporaryDirectory(prefix="stagemesh-acceptance-") as raw:
         project = Path(raw) / "project"
         project.mkdir()
@@ -1225,21 +1229,38 @@ def main() -> int:
         )
         if duplicate_demo.returncode != 2 or "demo error:" not in (duplicate_demo.stdout + duplicate_demo.stderr):
             raise AssertionError(duplicate_demo.stdout + duplicate_demo.stderr)
-        release_dir = ROOT / ".stagemesh" / "acceptance-release"
+        # Keep synthetic receipts and configuration separate from the candidate being qualified.
+        qualification_project = Path(raw) / "qualification"
+        qualification_sha = run(
+            ["git", "-c", f"safe.directory={ROOT.as_posix()}", "rev-parse", "HEAD"], ROOT, env,
+        ).strip()
+        run(
+            ["git", "-c", f"safe.directory={ROOT.as_posix()}", "clone", "--quiet", "--no-hardlinks",
+             "--no-checkout", "--", str(ROOT), str(qualification_project)],
+            ROOT,
+            env,
+        )
+        run(
+            ["git", "-c", f"core.hooksPath={qualification_project / '.git' / 'acceptance-hooks'}",
+             "checkout", "--quiet", "--detach", qualification_sha],
+            qualification_project,
+            env,
+        )
+        release_dir = qualification_project / ".stagemesh" / "acceptance-release"
         release_output = run(
             [
                 sys.executable,
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "release",
                 "--candidate-sha",
                 "abc1234",
                 "--output",
                 str(release_dir),
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         if (
@@ -1255,7 +1276,7 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "release",
                 "--candidate-sha",
                 "abc1234",
@@ -1263,7 +1284,7 @@ def main() -> int:
                 str(release_dir),
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         release_json_data = json.loads(release_json)
@@ -1284,14 +1305,14 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "release",
                 "--candidate-sha",
                 "../bad",
                 "--output",
                 str(release_dir),
             ],
-            cwd=ROOT,
+            cwd=qualification_project,
             text=True,
             capture_output=True,
             env={**os.environ.copy(), **env},
@@ -1560,20 +1581,20 @@ def main() -> int:
         )
         if not report.exists() or "report:" not in report_output:
             raise AssertionError(report_output)
-        acceptance_report = ROOT / ".stagemesh" / "acceptance-report.json"
+        acceptance_report = qualification_project / ".stagemesh" / "acceptance-report.json"
         report_output = run(
             [
                 sys.executable,
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "acceptance-report",
                 "--output",
                 str(acceptance_report),
                 "--skip-acceptance",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         if not acceptance_report.exists() or "acceptance-report:" not in report_output:
@@ -1590,14 +1611,14 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "acceptance-report",
                 "--output",
                 str(acceptance_report),
                 "--skip-acceptance",
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         acceptance_report_json_data = json.loads(acceptance_report_json)
@@ -1613,7 +1634,7 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "evidence",
                 "add",
                 "hosted-ci",
@@ -1622,22 +1643,22 @@ def main() -> int:
                 "--candidate-sha",
                 "abc1234",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
-        acceptance_matrix = ROOT / ".stagemesh" / "acceptance-matrix.json"
+        acceptance_matrix = qualification_project / ".stagemesh" / "acceptance-matrix.json"
         matrix_output = run(
             [
                 sys.executable,
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "acceptance-matrix",
                 "--output",
                 str(acceptance_matrix),
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         matrix_text = acceptance_matrix.read_text(encoding="utf-8") if acceptance_matrix.exists() else ""
@@ -1655,13 +1676,13 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "acceptance-matrix",
                 "--output",
                 str(acceptance_matrix),
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         matrix_json_data = json.loads(matrix_json)
@@ -1679,7 +1700,7 @@ def main() -> int:
                 "--output",
                 str(e2e_acceptance),
             ],
-            ROOT,
+            qualification_project,
             env,
             expected_exit=1,
         )
@@ -1703,26 +1724,26 @@ def main() -> int:
                 str(e2e_acceptance),
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
             expected_exit=1,
         )
         e2e_json_data = json.loads(e2e_json)
         if e2e_json_data["status"] != "INCOMPLETE" or e2e_json_data["proven"] != 0 or e2e_json_data["total"] != 18:
             raise AssertionError(e2e_json)
-        completion_audit = ROOT / ".stagemesh" / "completion-audit.json"
+        completion_audit = qualification_project / ".stagemesh" / "completion-audit.json"
         audit_output = run(
             [
                 sys.executable,
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "completion-audit",
                 "--output",
                 str(completion_audit),
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         if not completion_audit.exists() or "completion-audit:" not in audit_output:
@@ -1733,13 +1754,13 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "completion-audit",
                 "--output",
                 str(completion_audit),
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         completion_json_data = json.loads(completion_json)
@@ -1751,10 +1772,10 @@ def main() -> int:
             or completion_statuses.get("PostgreSQL storage") != "INTERFACE_READY"
         ):
             raise AssertionError(completion_json)
-        repo_report = ROOT / ".stagemesh" / "final-report.md"
+        repo_report = qualification_project / ".stagemesh" / "final-report.md"
         repo_report_output = run(
-            [sys.executable, "-m", "stagemesh.cli", "--project", str(ROOT), "report", "--output", str(repo_report)],
-            ROOT,
+            [sys.executable, "-m", "stagemesh.cli", "--project", str(qualification_project), "report", "--output", str(repo_report)],
+            qualification_project,
             env,
         )
         repo_report_text = repo_report.read_text(encoding="utf-8") if repo_report.exists() else ""
@@ -1770,40 +1791,39 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "report",
                 "--output",
                 str(repo_report),
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         repo_report_json_data = json.loads(repo_report_json)
         if (
-            repo_report_json_data["candidate_sha"]
-            != run(["git", "-c", f"safe.directory={ROOT.as_posix()}", "rev-parse", "HEAD"], ROOT).strip()
+            repo_report_json_data["candidate_sha"] != qualification_sha
             or repo_report_json_data["output"] != str(repo_report.resolve())
             or repo_report_json_data["bytes"] <= 0
             or repo_report_json_data["external_evidence_records_for_candidate"] != 0
         ):
             raise AssertionError(repo_report_json)
         assert_project_local_workflows()
-        readiness = ROOT / ".stagemesh" / "release-readiness.json"
+        readiness = qualification_project / ".stagemesh" / "release-readiness.json"
         readiness_output = run(
             [
                 sys.executable,
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "release-readiness",
                 "--output",
                 str(readiness),
                 "--skip-acceptance",
                 "--skip-checks",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         readiness_text = readiness.read_text(encoding="utf-8") if readiness.exists() else ""
@@ -1818,7 +1838,7 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "release-readiness",
                 "--output",
                 str(readiness),
@@ -1826,7 +1846,7 @@ def main() -> int:
                 "--skip-checks",
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         readiness_json_data = json.loads(readiness_json)
@@ -1903,7 +1923,7 @@ def main() -> int:
         )
         if invalid_capacity.returncode != 2 or "capacity error:" not in (invalid_capacity.stdout + invalid_capacity.stderr):
             raise AssertionError(invalid_capacity.stdout + invalid_capacity.stderr)
-        marker = ROOT / ".stagemesh-broken-feature"
+        marker = qualification_project / ".stagemesh-broken-feature"
         marker.unlink(missing_ok=True)
         ci = run(
             [
@@ -1911,12 +1931,12 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "ci",
                 "--future-feature-gate",
                 "--skip-acceptance",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         if (
@@ -1932,13 +1952,13 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "ci",
                 "--future-feature-gate",
                 "--skip-acceptance",
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         ci_data = json.loads(ci_json)
@@ -1953,13 +1973,13 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "ci-wait",
                 "pending",
                 "--elapsed-seconds",
                 "30",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         if "should_wait: True" not in ci_wait or "release_worker: True" not in ci_wait:
@@ -1970,14 +1990,14 @@ def main() -> int:
                 "-m",
                 "stagemesh.cli",
                 "--project",
-                str(ROOT),
+                str(qualification_project),
                 "ci-wait",
                 "pending",
                 "--elapsed-seconds",
                 "30",
                 "--json",
             ],
-            ROOT,
+            qualification_project,
             env,
         )
         ci_wait_data = json.loads(ci_wait_json)
@@ -1987,13 +2007,13 @@ def main() -> int:
             or ci_wait_data["reason"] != "ci pending"
         ):
             raise AssertionError(ci_wait_json)
-        root_config = ROOT / ".stagemesh" / "config.json"
+        root_config = qualification_project / ".stagemesh" / "config.json"
         original_root_config = root_config.read_text(encoding="utf-8") if root_config.exists() else None
         root_config.parent.mkdir(parents=True, exist_ok=True)
         root_config.write_text('{"providers":{"custom":"python --version"}}', encoding="utf-8")
         try:
-            live = run([sys.executable, "scripts/live_acceptance.py"], ROOT, env)
-            live_json = run([sys.executable, "scripts/live_acceptance.py", "--json"], ROOT, env)
+            live = run([sys.executable, "scripts/live_acceptance.py"], qualification_project, env)
+            live_json = run([sys.executable, "scripts/live_acceptance.py", "--json"], qualification_project, env)
         finally:
             if original_root_config is None:
                 root_config.unlink(missing_ok=True)
@@ -2022,7 +2042,7 @@ def main() -> int:
         try:
             invalid_live = subprocess.run(
                 [sys.executable, "scripts/live_acceptance.py", "--json"],
-                cwd=ROOT,
+                cwd=qualification_project,
                 text=True,
                 capture_output=True,
                 env={**os.environ.copy(), **env},
@@ -2047,13 +2067,13 @@ def main() -> int:
                     "-m",
                     "stagemesh.cli",
                     "--project",
-                    str(ROOT),
+                    str(qualification_project),
                     "ci",
                     "--future-feature-gate",
                     "--skip-acceptance",
                     "--json",
                 ],
-                cwd=ROOT,
+                cwd=qualification_project,
                 text=True,
                 capture_output=True,
                 env={**os.environ.copy(), **env},
