@@ -12,12 +12,14 @@ import json
 import os
 import re
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .audit import record_audit
 from .capabilities import capability_policy_snapshot
+from .concurrency import IntegrationLockTimeout
 from .contracts import (
     CONTRACT_VERSION,
     ChangeContract,
@@ -31,6 +33,7 @@ from .contracts import (
 from .persistence import MAX_CANONICAL_CONTRACT_CHARS, Store
 from .profile import ProfileError, load_profile, resolve_type
 from .profile import build_contract as build_profile_contract
+from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
 
 GENERATED_BY = "stagemesh-auto-plan"
 LEGACY_PYTEST_GATE = {
@@ -495,6 +498,15 @@ def _task_has_passed_evidence(store: Store, task_id: str) -> bool:
     return store.conn.execute("SELECT 1 FROM evidence WHERE task_id=? AND status='PASSED' LIMIT 1", (task_id,)).fetchone() is not None
 
 
+def _operator_checks_bound(store: Store, task_id: str, digest: str) -> bool:
+    return any(
+        (data.get("operator_action") == "ADD_REQUIRED_TESTS" or data.get("preserved_operator_checks") is True)
+        and data.get("new_digest") == digest
+        for row in store.task_audit_events("task.contract_rebound", task_id)
+        if isinstance(data := json.loads(row["payload"]), dict)
+    )
+
+
 def refresh_stale_generated_contract(store: Store, project: Path, task_id: str) -> AutoPlanResult | None:
     """Replace old generated broad-pytest contracts with the current project-owned smoke gate.
 
@@ -509,7 +521,8 @@ def refresh_stale_generated_contract(store: Store, project: Path, task_id: str) 
     if path is None and frozen is None:
         return None
     try:
-        existing = json.loads(path.read_text(encoding="utf-8")) if path is not None else json.loads(str(frozen["canonical_json"]))
+        original = path.read_text(encoding="utf-8") if path is not None else str(frozen["canonical_json"])
+        existing = json.loads(original)
     except (OSError, ValueError, TypeError):
         return None
     if not isinstance(existing, dict) or not _is_refreshable_generated_contract(existing, gates):
@@ -522,6 +535,8 @@ def refresh_stale_generated_contract(store: Store, project: Path, task_id: str) 
             return None
         if frozen is not None:
             frozen_contract = parse_contract(json.loads(str(frozen["canonical_json"])))
+            if frozen_contract.scope_manifest_ref or _operator_checks_bound(store, task_id, frozen["digest"]):
+                return None  # A generated template cannot overwrite an exact operator amendment.
             if source_file_scope_problem(store, task_id, frozen_contract):
                 return None
         payload = build_contract(store, project, task_id, gates)
@@ -531,10 +546,38 @@ def refresh_stale_generated_contract(store: Store, project: Path, task_id: str) 
         return None
     if contract_admission_problem(contract):
         return None
+    try:
+        database = connected_dispatch_database(store.conn)
+    except OSError:
+        return None
+    lock = stage_dispatch_lock(database, task_id).hold("generated contract refresh") if database is not None else nullcontext()
+    try:
+        with lock, store.conn.atomic():
+            if store.task_contract(task_id) != frozen or task_contract_path(project, task_id) != path:
+                return None
+            try:
+                disk_unchanged = path is None or path.read_text(encoding="utf-8") == original
+                amended = frozen is not None and _operator_checks_bound(store, task_id, frozen["digest"])
+            except (OSError, ValueError):
+                return None
+            if not disk_unchanged or amended or (frozen is not None and _task_has_passed_evidence(store, task_id)):
+                return None
+            if source_file_scope_problem(store, task_id, contract):
+                return None
+            return _publish_generated_refresh(store, project, task_id, path, frozen, payload, contract, gates, size)
+    except IntegrationLockTimeout:
+        return None
+
+
+def _publish_generated_refresh(
+    store: Store, project: Path, task_id: str, path: Path | None, frozen, payload: dict[str, Any],
+    contract: ChangeContract, gates: list[dict[str, Any]], size: int,
+) -> AutoPlanResult:
     canonical_json = canonical_contract_json(contract)
     digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
     names = tuple(str(gate["name"]) for gate in gates)
 
+    capability_policy = capability_policy_snapshot(project, contract.capability_refs) if frozen is not None else None
     if path is not None:
         temp = path.with_suffix(".json.tmp")
         temp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -543,7 +586,7 @@ def refresh_stale_generated_contract(store: Store, project: Path, task_id: str) 
         candidate = store.latest_candidate(task_id)
         candidate_sha = str(candidate["sha"]) if candidate is not None else None
         baseline_sha = str(frozen["baseline_sha"]) if frozen["baseline_sha"] is not None else None
-        capability_policy = capability_policy_snapshot(project, contract.capability_refs)
+        assert capability_policy is not None
         store.rebind_task_contract(
             task_id,
             CONTRACT_VERSION,
