@@ -366,6 +366,11 @@ def _actionable_source_reason(state: dict[str, Any], reason: str) -> str:
     """Turn an internal source refusal into a plain reason plus a safe next action."""
     if reason == "source synchronization incomplete":
         return "GitHub issue eligibility was not fully synchronized; next: rerun stagemesh init, then rerun stagemesh run-window"
+    if reason == "source unavailable":
+        detail = state.get("source_unavailable")
+        if not isinstance(detail, str) or not detail:
+            detail = "GitHub task source unavailable"
+        return f"{detail}; next: rerun stagemesh run-window after the source is available"
     if reason == "source closed" or str(state.get("state", "")).upper() == "CLOSED":
         return "GitHub issue is closed"
     if reason == "source contract declares BLOCKED":
@@ -1558,6 +1563,26 @@ def run_window(
         except Exception as exc:  # noqa: BLE001 - a follow-up problem is reported, never allowed to hide the window's result
             report.follow_ups = [{"state": "error", "reason": f"{type(exc).__name__}: {exc}"}]
 
+    def refresh_admission_sources() -> bool:
+        from .selection_scope import ScopeError, refresh
+        from .task_sources import SourceRefreshBusy, refresh_unscoped_sources, task_sources_from_config
+
+        try:
+            if getattr(store, "selection_scope", None):
+                refresh(store)
+            else:
+                refresh_unscoped_sources(
+                    store, project, task_sources_from_config(config),
+                    preserve_existing_dependencies=True, integration_ref=base_ref,
+                )
+        except ScopeError as exc:
+            report.stop_reason = str(exc)
+        except SourceRefreshBusy as exc:
+            report.stop_reason = f"{exc.code}: {exc}"
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            report.stop_reason = f"source_refresh_incomplete: source refresh incomplete ({type(exc).__name__}); no new work admitted"
+        return report.stop_reason is None
+
     try:
         if active_landing_recovery:
             accept_recovery(merge_pr.resume_recovery(deadline, hooks, options))
@@ -1574,12 +1599,6 @@ def run_window(
             report.merged_prs[-1]["resumed"] = True
             attempted.add(pending_record.task_id)
         while report.stop_reason is None:
-            from .selection_scope import ScopeError, refresh
-            try:
-                refresh(store)
-            except ScopeError as exc:
-                report.stop_reason = str(exc)
-                break
             if control.blocks_admission():
                 report.stop_reason = "queue admission " + control.state_label()
                 break
@@ -1591,6 +1610,9 @@ def run_window(
                 report.stop_reason = f"provider-call budget reached for this window ({window_budget.detail}; limit {window_budget.limit}); work is preserved"
                 break
             room = options.max_tasks - len(attempted) + len(resume)
+            source_version = store.conn.execute("PRAGMA data_version").fetchone()[0]
+            if room > 0 and not refresh_admission_sources():
+                break
             # Fill the bounded wave with compatible work, not merely the first
             # N queue entries that the wave would then have to serialize.
             def planned_baseline(task_id: str) -> str | None:
@@ -1610,22 +1632,6 @@ def run_window(
             if len(attempted) >= options.max_tasks and not continuing:
                 report.task_limit_reached = True
                 break
-            if room - len(continuing) > 0 and not getattr(store, "selection_scope", None):
-                try:
-                    from .task_sources import (
-                        LocalBacklogSource,
-                        reconcile_project_spec_dependencies,
-                        sync_source,
-                        task_sources_from_config,
-                    )
-                    backlog = project / ".stagemesh" / "backlog.json"
-                    if backlog.is_file():
-                        sync_source(store, LocalBacklogSource(backlog).discover(), preserve_existing_dependencies=True)
-                    for source in task_sources_from_config(config):
-                        discovered = reconcile_project_spec_dependencies(source.discover(), project, base_ref)
-                        sync_source(store, discovered, preserve_existing_dependencies=True)
-                except Exception:  # noqa: BLE001, S110 - best-effort refresh; selection below retains prior trusted state
-                    pass
             fresh, skipped = (
                 select_tasks(
                     store,
@@ -1668,16 +1674,18 @@ def run_window(
                     report.reentered.append(entry)
                 report.not_selected.pop(task_id, None)
             before = {task_id: progress_state(store, task_id) for task_id in batch}
-
             def admit_ready(*, fresh=fresh, batch=batch, before=before, planning_block=planning_block) -> list[str]:
-                try:
-                    refresh(store)
-                except ScopeError as exc:
-                    report.stop_reason = str(exc)
-                    return []
+                nonlocal source_version
                 remaining = options.max_tasks - len(attempted) - len(fresh)
                 if remaining <= 0:
                     return []
+                # Workers write through other connections. Reuse the refresh on
+                # an immediate repeat of this callback with no intervening commit.
+                version = store.conn.execute("PRAGMA data_version").fetchone()[0]
+                if getattr(store, "selection_scope", None) or version != source_version:
+                    if not refresh_admission_sources():
+                        return []
+                    source_version = version
                 added, reasons = select_tasks(
                     store, attempted=attempted | set(resume) | set(fresh), limit=remaining,
                     only=options.tasks, fingerprint=fingerprint, project=project, required_label=options.required_label,

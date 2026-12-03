@@ -388,6 +388,290 @@ def test_cli_human_plan_compacts_left_alone_tasks(
     assert "left alone 2:" not in output
 
 
+@pytest.mark.parametrize("failure", ["UNKNOWN", "transport", "partial-response"])
+def test_unscoped_cli_window_holds_unavailable_github_source_only(tmp_path, capsys, monkeypatch, failure):
+    from http.client import IncompleteRead
+
+    from test_run_ready import FAKE_CONTRACT, _project
+
+    from stagemesh.persistence import Store
+    from stagemesh.task_sources import DiscoveredTask, GitHubApiIssueSource
+
+    project = _project(tmp_path, ["local-task"], config={
+        "github": {"owner": "fixture", "repo": "disposable"},
+        "task_sources": [{"type": "github", "name": "work"}],
+    })
+    (project / ".stagemesh" / "contracts" / "101.json").write_text(json.dumps(FAKE_CONTRACT), encoding="utf-8")
+    github_tasks = [DiscoveredTask("github", "101", "Update tracked inventory")]
+    database = project / ".stagemesh" / "stagemesh.sqlite3"
+    argv = ["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--plan", "--json"]
+    availability = "OK"
+
+    def discover(_source):
+        if availability == "transport":
+            raise OSError("synthetic source read failure")
+        if availability == "partial-response":
+            raise IncompleteRead(b"", 1)
+        if availability == "empty":
+            return [], "OK", None
+        return (github_tasks, "OK", None) if availability == "OK" else ([], availability, None)
+
+    def sync():
+        store = Store(database)
+        try:
+            store.migrate()
+            cli_module._sync_all_sources(store, project, cli_module.load_config(project), None)
+            return store.source_state("github", "101")
+        finally:
+            store.close()
+
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", discover)
+    assert sync()["eligible"] is True
+    availability = failure
+    cli_module.main(argv)
+    held = json.loads(capsys.readouterr().out)
+    assert held["would_run"] == ["local-task"]
+    assert "unavailable" in held["left_alone"]["101"]
+    assert "rerun stagemesh run-window" in held["left_alone"]["101"]
+
+    stored = sync()
+    assert stored["eligible"] is True
+    assert "source_unavailable" in stored
+    observer = Store(database)
+    try:
+        assert observer.acquire_claim("101", "stale-worker") is None
+        assert not observer.has_active_claim("101")
+    finally:
+        observer.close()
+    availability = "empty"
+    assert "source_unavailable" in sync()  # A successful scan only refreshes the issues it actually observes.
+    availability = "OK"
+    cli_module.main(argv)
+    recovered = json.loads(capsys.readouterr().out)
+    assert "101" in recovered["would_run"] and "101" not in recovered["left_alone"]
+    assert "source_unavailable" not in sync()
+
+
+def test_unscoped_window_refresh_holds_github_after_a_healthy_wave(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from test_run_ready import FAKE_CONTRACT
+
+    from stagemesh.config import TaskSourceConfig
+    from stagemesh.task_sources import DiscoveredTask, GitHubApiIssueSource
+
+    store, project, rig, hooks, options, config, kwargs = window(
+        tmp_path, ["local-first", "local-next"], concurrency=1, integration_mode="local", open_prs=False,
+    )
+    config = replace(
+        config, github=replace(config.github, owner="fixture", repo="disposable"),
+        task_sources=(TaskSourceConfig(name="work", kind="github"),),
+    )
+    (project / ".stagemesh" / "contracts" / "101.json").write_text(json.dumps(FAKE_CONTRACT), encoding="utf-8")
+    store.add_dependency("local-next", "local-first")
+    scans = []
+    unavailable = False
+
+    def discover(_source):
+        scans.append(unavailable)
+        if unavailable:
+            return [], "UNKNOWN", None
+        return [DiscoveredTask("github", "101", "Cached work")], "OK", None
+
+    def finish_first(worker, task_id):
+        nonlocal unavailable
+        unavailable = True
+        return worker.finish_done(task_id)
+
+    def finish_next(worker, task_id):
+        assert scans.count(True) == 1
+        return worker.finish_done(task_id)
+
+    rig.behaviour["local-first"] = finish_first
+    rig.behaviour["local-next"] = finish_next
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", discover)
+    try:
+        cli_module._sync_all_sources(store, project, config, None)
+        assert store.source_state("github", "101")["eligible"] is True
+        store.add_dependency("101", "local-first")
+        report = rw.run_window(store, project, config, options, hooks, base_ref="refs/heads/main", **kwargs)
+        assert scans and scans[0] is False and True in scans[1:], report.stop_reason
+        assert rig.runs == ["local-first", "local-next"]
+        assert "unavailable" in report.not_selected["101"]
+        assert store.source_state("github", "101")["eligible"] is True
+        assert not store.has_active_claim("101")
+    finally:
+        store.close()
+
+
+def test_github_outage_fences_cached_objective_without_task_row(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from stagemesh.config import TaskSourceConfig
+    from stagemesh.selection_scope import parent_problem
+    from stagemesh.task_sources import GitHubApiIssueSource
+
+    store, project = make_store(tmp_path, ["local-task"])
+    try:
+        config = cli_module.load_config(project)
+        config = replace(
+            config, github=replace(config.github, owner="fixture", repo="disposable"),
+            task_sources=(TaskSourceConfig(name="work", kind="github"),),
+        )
+        store.selection_fresh = True
+        store.selection_seen = {("github", "90")}
+        store.selection_config = config
+        scope = SimpleNamespace(label="focus")
+        store.cache_source("github", "90", {
+            "state": "OPEN", "eligible": False, "labels": ["focus", "type:objective"],
+            "eligibility_reason": "source objective root",
+        }, "OPEN")
+        assert store.get_task("90") is None and parent_problem(store, scope, "90") is None
+        monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda _source: ([], "UNKNOWN", None))
+        cli_module._sync_all_sources(store, project, config, None)
+        assert "unavailable" in parent_problem(store, scope, "90")
+    finally:
+        store.close()
+
+
+def test_scoped_github_discovery_uses_source_publication_lock(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from stagemesh.concurrency import IntegrationLock, IntegrationLockTimeout
+    from stagemesh.config import TaskSourceConfig
+    from stagemesh.selection_scope import attach, refresh
+    from stagemesh.task_sources import GitHubApiIssueSource
+
+    store, project = make_store(tmp_path, ["local-task"])
+    config = cli_module.load_config(project)
+    config = replace(
+        config, github=replace(config.github, owner="fixture", repo="disposable"),
+        task_sources=(TaskSourceConfig(name="work", kind="github"),),
+    )
+    database = store.db_path
+    checked = []
+
+    def discover(_source):
+        lock = IntegrationLock(database.with_name(database.name + ".source-sync.lock"), timeout_seconds=0.01)
+        with pytest.raises(IntegrationLockTimeout), lock.hold("competing-refresh"):
+            pytest.fail("another source refresh could publish during GitHub discovery")
+        checked.append(True)
+        return [], "OK", None
+
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", discover)
+    try:
+        attach(store, project, config, SimpleNamespace(label=None))
+        refresh(store)
+        assert checked == [True] and store.selection_fresh is True
+    finally:
+        store.close()
+
+
+def test_scoped_first_outage_fences_another_store(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from stagemesh.config import TaskSourceConfig
+    from stagemesh.persistence import Store
+    from stagemesh.selection_scope import ScopeError, attach, refresh
+    from stagemesh.task_sources import DiscoveredTask, GitHubApiIssueSource
+
+    store, project = make_store(tmp_path, [])
+    config = cli_module.load_config(project)
+    config = replace(
+        config, github=replace(config.github, owner="fixture", repo="disposable"),
+        task_sources=(TaskSourceConfig(name="work", kind="github"),),
+    )
+    source = [DiscoveredTask("github", "101", "Cached work")]
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda _source: (source, "OK", None))
+    try:
+        attach(store, project, config, SimpleNamespace(label=None))
+        refresh(store)
+        assert store.selection_fresh and store.source_state("github", "101")["eligible"] is True
+        monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda _source: ([], "UNKNOWN", None))
+        with pytest.raises(ScopeError, match="cached labels"):
+            refresh(store)
+        assert not store.selection_fresh
+        observer = Store(store.db_path)
+        try:
+            assert "source_unavailable" in observer.source_state("github", "101")
+            assert observer.acquire_claim("101", "stale-worker") is None
+            assert not observer.has_active_claim("101")
+        finally:
+            observer.close()
+    finally:
+        store.close()
+
+
+def test_init_source_outage_defers_sync_and_skips_classification(tmp_path, monkeypatch, capsys):
+    from test_run_ready import _project
+
+    from stagemesh.task_sources import GitHubApiIssueSource
+
+    project = _project(tmp_path, [], config={
+        "github": {"owner": "fixture", "repo": "disposable"},
+        "task_sources": [{"type": "github", "name": "work"}],
+    })
+    monkeypatch.setattr(GitHubApiIssueSource, "discover", lambda _source: ([], "UNKNOWN", None))
+
+    def unexpected_classification(*_args, **_kwargs):
+        pytest.fail("unavailable GitHub source must defer initialization's separate classification call")
+
+    monkeypatch.setattr(cli_module, "classify_unlabeled_github_issues", unexpected_classification)
+    assert cli_module.main(["--project", str(project), "init", "--json", "--allow-incomplete"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["task_source_sync"] == {"status": "deferred", "error_type": "github_source_unavailable"}
+    assert payload["github_issue_classification"]["status"] == "source_sync_deferred"
+    assert "task_source_sync" in {item["name"] for item in payload["readiness"]["blockers"]}
+
+
+def test_window_source_refresh_contention_reports_a_retry_without_admission(tmp_path, monkeypatch, capsys):
+    from stagemesh import task_sources
+    from stagemesh.concurrency import IntegrationLock
+
+    store, project = make_store(tmp_path, ["local-task"])
+    database = store.db_path
+    outer_lock = IntegrationLock(database.with_name(database.name + ".source-sync.lock"))
+
+    def short_lock(path, *, timeout_seconds):
+        return IntegrationLock(path, timeout_seconds=0.01)
+
+    monkeypatch.setattr(task_sources, "IntegrationLock", short_lock)
+    try:
+        with outer_lock.hold("another-source-refresh"):
+            result = cli_module.main(["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--json"])
+        report = json.loads(capsys.readouterr().out)
+        assert result == 2 and not report["ok"] and report["would_run"] == []
+        assert report["preflight"][0]["name"] == "source_refresh_busy"
+        assert not store.has_active_claim("local-task")
+    finally:
+        store.close()
+
+
+def test_conflicting_source_publication_refuses_window_admission(tmp_path, capsys):
+    store, project, rig, hooks, options, config, kwargs = window(tmp_path, ["10", "local-work"])
+    try:
+        # Both sources claim the same task ID. A rolled-back publication cannot
+        # authorize delivery from the old cache or from a partial new snapshot.
+        with store.conn:
+            store.conn.execute("UPDATE tasks SET source='github' WHERE id='10'")
+        report = rw.run_window(store, project, config, options, hooks, base_ref="refs/heads/main", **kwargs)
+        assert not report.ok and not rig.runs
+        assert report.stop_reason.startswith("source_refresh_incomplete:")
+        assert "no new work admitted" in report.stop_reason
+        assert not store.has_active_claim("local-work")
+
+        result = cli_module.main(["--project", str(project), "run-window", "--integration", "local", "--no-pr", "--json"])
+        payload = json.loads(capsys.readouterr().out)
+        assert result == 2 and not payload["ok"] and payload["would_run"] == []
+        assert payload["preflight"][0]["name"] == "source_refresh_incomplete"
+        assert not store.has_active_claim("local-work")
+    finally:
+        store.close()
+
+
 def test_selection_picks_only_runnable_tasks_and_never_blocked_parked_or_claimed_ones(tmp_path: Path) -> None:
     store, _project = make_store(tmp_path, ["10", "2", "T-blocked", "T-parked", "T-claimed", "T-done"])
     store.advance_task("T-done", Stage.DONE)
@@ -439,6 +723,7 @@ def test_named_ineligible_github_issue_reports_source_reason(tmp_path: Path) -> 
 
 def test_window_explains_missing_github_label_and_the_next_action(tmp_path: Path) -> None:
     store, project, rig, hooks, options, config, kwargs = window(tmp_path, ["9", "10"])
+    (project / ".stagemesh" / "backlog.json").unlink()
     for task_id in ("9", "10"):
         with store.conn:
             store.conn.execute(
@@ -499,6 +784,7 @@ def test_source_refusal_guidance_covers_each_admission_condition(
 
 def test_closed_source_does_not_distract_from_an_actionable_issue(tmp_path: Path) -> None:
     store, project, rig, hooks, options, config, kwargs = window(tmp_path, ["9", "10"])
+    (project / ".stagemesh" / "backlog.json").unlink()
     states = {
         "9": {"state": "OPEN", "eligible": False, "eligibility_reason": "missing required label(s): stagemesh:ready"},
         "10": {"state": "CLOSED", "eligible": False},
@@ -532,6 +818,7 @@ def test_closed_source_does_not_distract_from_an_actionable_issue(tmp_path: Path
 
 def test_closed_spec_does_not_mask_source_contract_block(tmp_path: Path) -> None:
     store, project, rig, hooks, options, config, kwargs = window(tmp_path, ["137", "205"])
+    (project / ".stagemesh" / "backlog.json").unlink()
     states = {
         "137": {
             "state": "CLOSED",

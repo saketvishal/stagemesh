@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .audit import record_audit
-from .concurrency import IntegrationLock
+from .concurrency import IntegrationLock, IntegrationLockTimeout
 from .config import StageMeshConfig
 from .domain import TaskStatus
 from .github import GitHubClient, GitHubResult, parse_retry_after
@@ -29,6 +31,10 @@ from .retry import RetryRegistry
 
 class TaskSourceValidationError(ValueError):
     pass
+
+
+class SourceRefreshBusy(TaskSourceValidationError):
+    code = "source_refresh_busy"
 
 
 @dataclass(frozen=True)
@@ -124,8 +130,8 @@ class GoogleAxTaskSource(LocalBacklogSource):
     """Google AX export source using the local backlog task schema."""
 
 
-def task_sources_from_config(config: StageMeshConfig) -> list[object]:
-    sources: list[object] = []
+def task_sources_from_config(config: StageMeshConfig) -> list[LocalBacklogSource | ConfiguredGitHubTaskSource]:
+    sources: list[LocalBacklogSource | ConfiguredGitHubTaskSource] = []
     for source in config.task_sources:
         if source.kind == "github":
             if not config.github.owner or not config.github.repo:
@@ -276,6 +282,16 @@ class ConfiguredGitHubTaskSource:
                 )
             )
         return discovered
+
+
+def discover_github_for_admission(source: ConfiguredGitHubTaskSource) -> tuple[list[DiscoveredTask], str | None]:
+    try:
+        discovered = source.discover()
+    except (OSError, http.client.HTTPException, TaskSourceValidationError) as exc:
+        return [], f"GitHub task source {source.name} unavailable ({type(exc).__name__})"
+    if source.last_status != "OK":
+        return [], f"GitHub task source {source.name} unavailable ({source.last_status})"
+    return discovered, None
 
 
 def _github_issue_to_task(issue: dict[str, object]) -> DiscoveredTask:
@@ -478,15 +494,94 @@ def _description(item: dict[str, object]) -> str:
     return ""
 
 
-def sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool = False) -> list[str]:
-    """Publish source eligibility only after its dependency/retirement updates are complete."""
+@contextmanager
+def source_refresh_lock(store: Store) -> Iterator[None]:
+    """Order source observations as well as cache publications across runners."""
     if str(store.db_path) == ":memory:":  # a private SQLite connection cannot share a cross-process file lock
-        with store.conn.atomic():
-            return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
+        yield
+        return
     database = store.db_path.resolve()
     lock = IntegrationLock(database.with_name(database.name + ".source-sync.lock"), timeout_seconds=30)
-    with lock.hold("source-sync"), store.conn.atomic():
+    try:
+        with lock.hold("source-sync"):
+            yield
+    except IntegrationLockTimeout as exc:
+        raise SourceRefreshBusy("another run is refreshing tasks; retry after it finishes") from exc
+
+
+def publish_github_source_outage(store: Store, reason: str) -> None:
+    """Fence cached GitHub work while the caller holds the source refresh lock."""
+    with store.conn.atomic():
+        rows = store.conn.execute(
+            "SELECT source_id, status, retry_after FROM source_cache WHERE source='github' UNION ALL "
+            "SELECT tasks.source_id, NULL, NULL FROM tasks "
+            "LEFT JOIN source_cache ON source_cache.source=tasks.source AND source_cache.source_id=tasks.source_id "
+            "WHERE tasks.source='github' AND tasks.source_id IS NOT NULL AND source_cache.source_id IS NULL",
+        ).fetchall()
+        for row in rows:
+            source_id = row["source_id"]
+            state = store.source_state("github", source_id)
+            if state.get("source_unavailable") != reason:
+                store.cache_source("github", source_id, {**state, "source_unavailable": reason},
+                                   row["status"] or "UNKNOWN", row["retry_after"])
+
+
+def sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool = False) -> list[str]:
+    """Publish source eligibility only after its dependency/retirement updates are complete."""
+    with source_refresh_lock(store):
+        return publish_source_snapshot(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
+
+
+def publish_source_snapshot(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool) -> list[str]:
+    """Publish one complete observation while the caller holds the source refresh lock."""
+    with store.conn.atomic():
         return _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
+
+
+def _targeted_source_tasks(tasks: list[DiscoveredTask], task_id: str | None) -> list[DiscoveredTask]:
+    if task_id is None:
+        return tasks
+    parent_id = task_id.removesuffix("-PLANNER")
+    return [task for task in tasks if task.source_id in (task_id, parent_id)]
+
+
+def refresh_unscoped_sources(
+    store: Store,
+    project: Path,
+    sources: list[LocalBacklogSource | ConfiguredGitHubTaskSource],
+    *,
+    targeted_task_id: str | None = None,
+    preserve_existing_dependencies: bool = False,
+    integration_ref: str | None = None,
+) -> str | None:
+    backlog = project / ".stagemesh" / "backlog.json"
+    if backlog.is_file():
+        sync_source(store, _targeted_source_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
+                    preserve_existing_dependencies=preserve_existing_dependencies)
+    github_sources = []
+    for source in sources:
+        if isinstance(source, ConfiguredGitHubTaskSource):
+            github_sources.append(source)
+            continue
+        tasks = reconcile_project_spec_dependencies(source.discover(), project, integration_ref)
+        sync_source(store, _targeted_source_tasks(tasks, targeted_task_id),
+                    preserve_existing_dependencies=preserve_existing_dependencies)
+    if not github_sources:
+        return None
+    with source_refresh_lock(store):
+        batches = []
+        for source in github_sources:
+            tasks, unavailable = discover_github_for_admission(source)
+            if unavailable is not None:
+                # All configured selectors share the same GitHub issue cache.
+                publish_github_source_outage(store, unavailable)
+                return unavailable
+            tasks = reconcile_project_spec_dependencies(tasks, project, integration_ref)
+            batches.append(_targeted_source_tasks(tasks, targeted_task_id))
+        with store.conn.atomic():
+            for tasks in batches:
+                _sync_source(store, tasks, preserve_existing_dependencies=preserve_existing_dependencies)
+    return None
 
 
 def _sync_source(store: Store, tasks: list[DiscoveredTask], *, preserve_existing_dependencies: bool) -> list[str]:

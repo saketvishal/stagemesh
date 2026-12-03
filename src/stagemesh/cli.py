@@ -201,8 +201,9 @@ from .stage_dispatch import stage_dispatch_refusal
 from .task_sources import (
     GitHubOutboundSync,
     LocalBacklogSource,
+    SourceRefreshBusy,
     TaskSourceValidationError,
-    reconcile_project_spec_dependencies,
+    refresh_unscoped_sources,
     sync_source,
     task_sources_from_config,
 )
@@ -953,7 +954,8 @@ def command_init(args: argparse.Namespace) -> int:
             config = replace(config, github=replace(config.github, token=token))
             github_auth_source = "gh_cli"
     try:
-        _sync_all_sources(store, project, config, getattr(args, "task", None))
+        if _sync_all_sources(store, project, config, getattr(args, "task", None)) is not None:
+            source_sync = {"status": "deferred", "error_type": "github_source_unavailable"}
     except Exception as exc:  # noqa: BLE001 - initialization remains usable while an external task source is unavailable.
         source_sync = {"status": "deferred", "error_type": type(exc).__name__[:80]}
     schema_version = store.schema_version()
@@ -972,7 +974,8 @@ def command_init(args: argparse.Namespace) -> int:
         github_classification = classify_unlabeled_github_issues(store, project, config)
         if github_classification.changed:
             try:
-                _sync_all_sources(store, project, config, getattr(args, "task", None))
+                if _sync_all_sources(store, project, config, getattr(args, "task", None)) is not None:
+                    source_sync = {"status": "deferred", "error_type": "github_source_unavailable"}
             except Exception as exc:  # noqa: BLE001 - labels are durable remotely; a later sync can recover local state.
                 source_sync = {"status": "deferred", "error_type": type(exc).__name__[:80]}
         store.close()
@@ -1247,14 +1250,11 @@ def _sync_all_sources(
     *,
     preserve_existing_dependencies: bool = False,
     integration_ref: str | None = None,
-) -> None:
-    backlog = project / ".stagemesh" / "backlog.json"
-    sync_source(store, _filter_targeted_tasks(LocalBacklogSource(backlog).discover(), targeted_task_id),
-                preserve_existing_dependencies=preserve_existing_dependencies)
-    for source in task_sources_from_config(config):
-        discovered = reconcile_project_spec_dependencies(source.discover(), project, integration_ref)
-        sync_source(store, _filter_targeted_tasks(discovered, targeted_task_id),
-                    preserve_existing_dependencies=preserve_existing_dependencies)
+) -> str | None:
+    return refresh_unscoped_sources(
+        store, project, task_sources_from_config(config), targeted_task_id=targeted_task_id,
+        preserve_existing_dependencies=preserve_existing_dependencies, integration_ref=integration_ref,
+    )
 
 
 # Live provider acceptance in provider selection. Default queue runs only skip providers whose recorded live check failed; refusing
@@ -2223,14 +2223,29 @@ def command_run_window(args: argparse.Namespace) -> int:
             except _SetupError as exc:
                 return exc.code
             if scope is None:
-                _sync_all_sources(
-                    store,
-                    project,
-                    config,
-                    None,
-                    preserve_existing_dependencies=True,
-                    integration_ref=base_ref,
-                )
+                try:
+                    _sync_all_sources(
+                        store,
+                        project,
+                        config,
+                        None,
+                        preserve_existing_dependencies=True,
+                        integration_ref=base_ref,
+                    )
+                except (SourceRefreshBusy, sqlite3.Error) as exc:
+                    if isinstance(exc, SourceRefreshBusy):
+                        check = Check(exc.code, False, str(exc), fix="stagemesh run-window")
+                    else:
+                        check = Check(
+                            "source_refresh_incomplete", False,
+                            f"source refresh incomplete ({type(exc).__name__}); no new work admitted",
+                            fix="stagemesh run-window",
+                        )
+                    if args.json:
+                        print(json.dumps({"preflight": [check.to_dict()], "would_run": [], "left_alone": {}, "ok": False}))
+                    else:
+                        print(f"[FAIL] {check.name}: {check.detail}", file=sys.stderr)
+                    return 2
             else:
                 options.required_label = scope.label
                 options.scope_id = scope.id
@@ -3358,17 +3373,6 @@ def _current_branch_ref(project: Path) -> str | None:
     result = GitWorkspace(project).run("symbolic-ref", "-q", "HEAD", check=False)
     ref = result.stdout.strip()
     return ref if result.returncode == 0 and ref else None
-
-
-def _filter_targeted_tasks(tasks, targeted_task_id: str | None):
-    if targeted_task_id is None:
-        return tasks
-    parent_task_id = targeted_task_id.removesuffix("-PLANNER")
-    return [
-        task
-        for task in tasks
-        if task.source_id == targeted_task_id or task.source_id == parent_task_id
-    ]
 
 
 def command_status(args: argparse.Namespace) -> int:
