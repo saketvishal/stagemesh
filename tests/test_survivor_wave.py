@@ -31,8 +31,9 @@ from stagemesh.survivor_wave import (
 OLD, NEW = "a" * 40, "b" * 40
 
 
-def make_store(tmp_path: Path, ids: list[str]) -> tuple[Store, Path]:
-    project = _project(tmp_path, ids, config={"github": {"owner": "fixture", "repo": "repo"}})
+def make_store(tmp_path: Path, ids: list[str], *, publication: bool = False) -> tuple[Store, Path]:
+    config = {"github": {"owner": "fixture", "repo": "repo"}} if publication else None
+    project = _project(tmp_path, ids, config=config)
     store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
     store.migrate()
     cli_module._sync_all_sources(store, project, cli_module.load_config(project), None)
@@ -623,7 +624,7 @@ def test_the_pr_branch_contains_the_candidate_commit_and_nothing_is_merged(tmp_p
         prepare_staging_ref,
     )
 
-    _store, project = make_store(tmp_path, ["T-1"])
+    _store, project = make_store(tmp_path, ["T-1"], publication=True)
     origin = _with_origin(tmp_path, project)
     _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     main_ref = _main_ref(project)
@@ -831,7 +832,7 @@ def test_pr_publication_retry_reuses_exact_existing_pr_without_mutations(tmp_pat
     from stagemesh import survivor_wave
     from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
 
-    _store, project = make_store(tmp_path, ["T-1"])
+    _store, project = make_store(tmp_path, ["T-1"], publication=True)
     sha = _git(project, "rev-parse", "HEAD")
     base = _main_ref(project).removeprefix("refs/heads/")
     calls = []
@@ -859,7 +860,7 @@ def test_pr_publication_retry_refuses_conflicting_or_closed_pr(tmp_path: Path, m
     from stagemesh import survivor_wave
     from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
 
-    _store, project = make_store(tmp_path, ["T-1"])
+    _store, project = make_store(tmp_path, ["T-1"], publication=True)
     sha = _git(project, "rev-parse", "HEAD")
     base = _main_ref(project).removeprefix("refs/heads/")
     prior = _hosted_publication(sha, base)
@@ -886,7 +887,7 @@ def test_retry_after_ambiguous_create_does_not_push_or_create_twice(tmp_path: Pa
     from stagemesh import survivor_wave
     from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
 
-    _store, project = make_store(tmp_path, ["T-1"])
+    _store, project = make_store(tmp_path, ["T-1"], publication=True)
     origin = _with_origin(tmp_path, project)
     _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
@@ -1000,7 +1001,7 @@ def test_fallback_branch_retry_reuses_exact_ref_or_refuses_conflict(tmp_path: Pa
     from stagemesh import survivor_wave
     from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
 
-    _store, project = make_store(tmp_path, ["T-1"])
+    _store, project = make_store(tmp_path, ["T-1"], publication=True)
     origin = _with_origin(tmp_path, project)
     _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
@@ -1117,7 +1118,7 @@ def test_ambiguous_pr_create_reopens_before_reconciling_host_state(tmp_path, mon
 
     from stagemesh import survivor_wave
     from stagemesh.survivor_wave import TaskRecord, git_gh_pr_opener
-    store, project = make_store(tmp_path, ["T-1"])
+    store, project = make_store(tmp_path, ["T-1"], publication=True)
     origin = _with_origin(tmp_path, project)
     _git(project, "remote", "set-url", "origin", "https://github.com/fixture/repo.git")
     base_ref = _main_ref(project)
@@ -1182,7 +1183,7 @@ def test_pr_creation_recovery_distinguishes_proven_no_start_from_unknown(tmp_pat
     from stagemesh import delivery_state, survivor_wave
     from stagemesh.delivery_state import PR_CREATION_INTENT, PR_CREATION_NOT_STARTED
 
-    store, project = make_store(tmp_path, ["T-1"])
+    store, project = make_store(tmp_path, ["T-1"], publication=True)
     base = _main_ref(project).removeprefix("refs/heads/")
     sha = _git(project, "rev-parse", "HEAD")
     _git(project, "remote", "add", "origin", "https://github.com/fixture/repo.git")
@@ -1435,7 +1436,7 @@ def _publication_transport(argv, kwargs, real_run, origin):
 def test_pr_creation_destination_binds_real_git_configuration(tmp_path, mutation):
     import subprocess
     from stagemesh.survivor_wave import _publication_push_destination
-    store, project = make_store(tmp_path, ["T-1"])
+    store, project = make_store(tmp_path, ["T-1"], publication=True)
     try:
         _git(project, "remote", "add", "origin", "https://github.com/fixture/repo.git")
         if mutation == "fetch":

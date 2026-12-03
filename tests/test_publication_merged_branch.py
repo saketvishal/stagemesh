@@ -77,17 +77,19 @@ def test_merged_original_uses_exact_retry_without_rewriting_old_work(tmp_path, m
 
 @pytest.mark.parametrize("invalid", ["base", "head", "url", "ambiguous", "closed", "open"])
 def test_obsolete_pr_metadata_must_be_unambiguous_and_merged(tmp_path, monkeypatch, invalid):
-    _store, project = make_store(tmp_path, ["T-1"])
+    _store, project = make_store(tmp_path, ["T-1"], publication=True)
     sha = _git(project, "rev-parse", "HEAD")
     base = _main_ref(project).removeprefix("refs/heads/")
     pr = _hosted_publication("f" * 40, base, state="MERGED")
     pr.update({"base": {"baseRefName": "other"}, "head": {"headRefOid": "invalid"}, "url": {"url": None},
                "closed": {"state": "CLOSED"}, "open": {"state": "OPEN"}}.get(invalid, {}))
     real_run = subprocess.run
+    lookups = []
 
     def fake_run(argv, **kwargs):
         if list(argv[:3]) == ["gh", "pr", "list"]:
             assert argv[argv.index("--head") + 1] == "wave/task-T-1"
+            lookups.append(argv)
             return subprocess.CompletedProcess(argv, 0, json.dumps([pr, pr] if invalid == "ambiguous" else [pr]), "")
         assert argv[0] != "gh" and argv[1] not in {"branch", "push", "merge", "update-ref"}
         return real_run(argv, **kwargs)
@@ -95,3 +97,4 @@ def test_obsolete_pr_metadata_must_be_unambiguous_and_merged(tmp_path, monkeypat
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     with pytest.raises(RuntimeError):
         survivor_wave.git_gh_pr_opener(project, base=base)(TaskRecord("T-1", integrated_candidate=sha))
+    assert len(lookups) == 1
