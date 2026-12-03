@@ -75,6 +75,17 @@ def test_explicit_registry_carries_declared_capabilities_without_injecting_catal
     assert adapters["my-agent"].command == ("my-agent", "run")
 
 
+def test_operator_model_ids_are_bounded_project_input_not_runtime_pins(tmp_path: Path) -> None:
+    project = _config(tmp_path, {
+        "providers": {
+            "custom": {"command": "custom run", "operator_models": ["publisher/model-1", "model_2"]},
+        },
+    })
+    config = load_config(project)
+    assert config.provider_specs["custom"].operator_models == ("publisher/model-1", "model_2")
+    assert adapters_from_config(config)[0].command == ("custom", "run")
+
+
 @pytest.mark.parametrize(
     "data",
     [
@@ -86,6 +97,12 @@ def test_explicit_registry_carries_declared_capabilities_without_injecting_catal
         {"providers": {"x": {"command": "x", "priority": -1}}},
         {"providers": {"x": {"command": "x", "weight": True}}},
         {"providers": {"has space": "x"}},
+        {"providers": {"x": {"command": "x", "operator_models": "model-1"}}},
+        {"providers": {"x": {"command": "x", "operator_models": ["model-1", "MODEL-1"]}}},
+        {"providers": {"x": {"command": "x", "operator_models": ["model-1"] * 33}}},
+        {"providers": {"x": {"command": "x", "operator_models": ["x" * 129]}}},
+        {"providers": {"x": {"command": "x", "operator_models": ["model --api-key=secret"]}}},
+        {"providers": {"x": {"command": "x", "operator_models": [7]}}},
         {"routing": {"provider_selection_policy": "random"}},
         {"routing": {"provider_profile": "project-x"}},
         {"routing": {"pools": {"IMPLEMENT": ["nope"]}}},

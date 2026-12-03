@@ -370,6 +370,24 @@ def test_config_migrate_write_backs_up_preserves_implementation_commands_and_is_
     assert not path.with_name(path.name + ".bak.1").exists()
 
 
+def test_config_migrate_keeps_review_only_operator_models_with_their_alias(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = caventra_like_legacy_config()
+    original["providers"]["claude-review"]["operator_models"] = ["publisher/review-model"]
+    path = write_config(project, original)
+
+    assert cli_module.main(["--project", str(project), "config", "migrate", "--write", "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert any("claude-review: operator model IDs cannot be moved" in item for item in payload["limitations"])
+    assert written["providers"]["claude-review"]["operator_models"] == ["publisher/review-model"]
+    assert written["routing"]["stage_routes"]["REVIEW"] == "claude-review"
+    assert "grok-review" not in written["providers"]
+    assert load_config(project).provider_specs["claude-review"].operator_models == ("publisher/review-model",)
+
+
 def test_doctor_points_legacy_review_provider_config_to_the_migration_command(
     project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

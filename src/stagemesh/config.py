@@ -71,6 +71,7 @@ class ProviderSpec:
     implement_command: str | None = None
     review_command: str | None = None
     recovery_setup_actions: tuple[tuple[str, str], ...] = ()
+    operator_models: tuple[str, ...] = ()  # operator input, never an entitlement or runtime model pin
 
 
 @dataclass(frozen=True)
@@ -612,6 +613,7 @@ def load_config(project: Path, config_path: Path | None = None) -> StageMeshConf
                 capabilities=spec.capabilities,
                 weight=spec.weight,
                 max_concurrency=spec.max_concurrency,
+                operator_models=spec.operator_models,
             )
             for name, spec in provider_specs.items()
         }
@@ -788,7 +790,7 @@ def _parse_providers(data: dict[str, object]) -> tuple[dict[str, str], dict[str,
         if isinstance(value, dict):
             unknown = set(value) - {
                 "command", "capabilities", "priority", "weight", "max_concurrency", "implement_command", "review_command",
-                "commands", "recovery_setup_actions",
+                "commands", "recovery_setup_actions", "operator_models",
             }
             if unknown:
                 raise ConfigValidationError(f"provider {name} has unsupported keys: {', '.join(sorted(unknown))}")
@@ -805,6 +807,7 @@ def _parse_providers(data: dict[str, object]) -> tuple[dict[str, str], dict[str,
                 weight=_provider_int(name, "weight", value.get("weight"), minimum=1),
                 max_concurrency=_provider_int(name, "max_concurrency", value.get("max_concurrency"), minimum=1),
                 recovery_setup_actions=_recovery_setup_actions(name, value.get("recovery_setup_actions")),
+                operator_models=_operator_models(name, value.get("operator_models")),
             )
         else:
             command = _string(value)
@@ -812,6 +815,21 @@ def _parse_providers(data: dict[str, object]) -> tuple[dict[str, str], dict[str,
             raise ConfigValidationError(f"provider command for {name} must be a non-empty string")
         commands[name] = command
     return commands, specs
+
+
+def _operator_models(name: str, value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 32:
+        raise ConfigValidationError(f"provider {name} operator_models must be a list of at most 32 model IDs")
+    models: list[str] = []
+    for model in value:
+        if not isinstance(model, str) or len(model) > 128 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+\-]*", model):
+            raise ConfigValidationError(f"provider {name} operator_models contains an invalid model ID")
+        if model.casefold() in {existing.casefold() for existing in models}:
+            raise ConfigValidationError(f"provider {name} operator_models contains a duplicate model ID")
+        models.append(model)
+    return tuple(models)
 
 
 def _recovery_setup_actions(name: str, value: object) -> tuple[tuple[str, str], ...]:

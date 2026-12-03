@@ -107,6 +107,9 @@ def migrate_provider_stage_commands(data: dict[str, Any]) -> tuple[dict[str, Any
         if base not in providers:
             limitations.append(f"{name}: no base provider named {base}; left unchanged")
             continue
+        if isinstance(providers[name], dict) and "operator_models" in providers[name]:
+            limitations.append(f"{name}: operator model IDs cannot be moved into {base}; left unchanged")
+            continue
         review_command = _provider_default_command(providers[name])
         if not review_command:
             limitations.append(f"{name}: no default command to move into {base}.review_command; left unchanged")
@@ -207,7 +210,7 @@ def _rewrite_provider_references(data: dict[str, Any], mapping: dict[str, str], 
             changes.append(f"rewrote routing.single_agent_provider from {single} to {mapping[single]}")
         weights = routing.get("provider_weights")
         if isinstance(weights, dict):
-            for legacy, base in mapping.items():
+            for legacy in mapping:
                 if legacy in weights:
                     weights.pop(legacy)
                     changes.append(f"removed routing.provider_weights.{legacy}")
