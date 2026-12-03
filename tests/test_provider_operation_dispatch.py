@@ -257,6 +257,81 @@ def test_cut_after_real_provider_exit_keeps_unresolved_ownership_on_reopen(tmp_p
                 child.wait(timeout=5)
 
 
+def test_cut_during_provider_output_keeps_live_ownership_on_reopen(tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+
+    from stagemesh.autonomy.decisions import Action
+    from stagemesh.autonomy.supervisor import Supervisor
+    from stagemesh.coordinator import Coordinator
+    from stagemesh.persistence import Store
+
+    rig = Rig(tmp_path, {"first": "ok", "replacement": "ok"})
+    ready = tmp_path / "provider-output-ready"
+    (tmp_path / "provider.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "print('partial provider output', flush=True)\n"
+        f"Path({str(ready)!r}).touch()\n"
+        "sys.stdin.read()\n"
+        "print('provider finished', flush=True)\n",
+        encoding="utf-8",
+    )
+    bind_inputs(monkeypatch, rig)
+    launch = providers._launch_provider_process
+    children = []
+
+    def capture_launch(*args, **kwargs):
+        proc, settings = launch(*args, **kwargs)
+        children.append(proc)
+        return proc, settings
+
+    def cut_during_output(proc, *_args, **_kwargs):
+        deadline = time.monotonic() + 10
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.is_file() and proc.poll() is None
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "partial provider output"
+        raise KeyboardInterrupt("cut during provider output")
+
+    monkeypatch.setattr(providers, "_launch_provider_process", capture_launch)
+    database = rig.store.db_path
+    try:
+        with closing(rig.store), monkeypatch.context() as interrupted:
+            interrupted.setattr(providers, "communicate_bounded", cut_during_output)
+            with pytest.raises(KeyboardInterrupt, match="cut during provider output"):
+                rig.tick(2)
+        with closing(Store(database)) as reopened:
+            history = [json.loads(row["payload"]) for row in reopened.task_audit_events(provider_operations.EVENT, TASK)]
+            intent, process = history
+            assert [intent["event"], process["event"]] == ["intent", "process"]
+            (child,) = children
+            assert child.poll() is None and process["pid"] == child.pid
+            assert process["intent_digest"] == intent["digest"]
+            execution_id, claim_id = intent["execution_id"], intent["claim_id"]
+            with reopened.conn:
+                reopened.conn.execute("UPDATE claims SET lease_expires_at=0 WHERE id=?", (claim_id,))
+            supervisor = Supervisor(reopened, rig.project, integration_ref="integration")
+            recovery = supervisor.recover_execution(TASK, execution_id, age_seconds=100000)
+            assert recovery.action == Action.HOLD_FAIL_CLOSED
+            assert recovery.detail["reason"] == "operation_unknown"
+            assert reopened.acquire_claim(TASK, "replacement-worker") is None
+            Coordinator(reopened, rig.project, executor=rig.coordinator.executor).tick()
+            (owned,) = tuple(reopened.running_executions())
+            assert (owned["id"], owned["claim_id"]) == (execution_id, claim_id)
+            assert reopened.conn.execute("SELECT active FROM claims WHERE id=?", (claim_id,)).fetchone()[0] == 1
+            assert [json.loads(row["payload"]) for row in reopened.task_audit_events(provider_operations.EVENT, TASK)] == history
+            assert children == [child] and child.poll() is None
+            assert reopened.latest_candidate(TASK) is None
+        stdout, _stderr = child.communicate(input="", timeout=5)
+        assert child.returncode == 0 and stdout.strip() == "provider finished"
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
 @pytest.mark.parametrize('runtime', [False, True])
 @pytest.mark.parametrize('disguised', [False, True])
 def test_setup_interruption_at_launch_retains_execution_and_claim(tmp_path, monkeypatch, runtime, disguised):
