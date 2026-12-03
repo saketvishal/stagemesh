@@ -41,6 +41,7 @@ from stagemesh.efficiency import (
     import_operator_observation,
     provider_calls,
     record_provider_call,
+    task_efficiency,
     usage_totals,
 )
 from stagemesh.execution import SubprocessExecutor
@@ -628,9 +629,10 @@ def test_current_merge_metrics_verify_real_frozen_authority_read_only(tmp_path, 
 
     from stagemesh import exact_delivery
     from stagemesh.delivery_state import record_publication
-    from stagemesh.domain import Stage
+    from stagemesh.domain import ExecutionKind, ExecutionStatus, Stage
     from stagemesh.git import GitWorkspace
     from stagemesh.github import GitHubClient
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity
     from stagemesh.task_sources import GitHubOutboundSync
     from stagemesh.workload_preflight import (
         freeze_workload_selection,
@@ -654,6 +656,9 @@ def test_current_merge_metrics_verify_real_frozen_authority_read_only(tmp_path, 
     version, contract_hash, canonical = contract_binding_args(contract)
     store.set_task_baseline(task, fixture.base)
     store.add_candidate(task, candidate, "synthetic", durable_handoff=True)
+    implementation = store.start_execution(task_id=task, claim_id=None, kind=ExecutionKind.IMPLEMENTATION, actor="synthetic")
+    store.finish_execution(implementation, ExecutionStatus.SUCCEEDED, candidate)
+    record_implementation_identity(store, task, candidate, implementation, command_snapshot("synthetic", ["synthetic-tool"]))
     store.bind_contract(task, candidate, fixture.base, version, contract_hash, canonical)
     add_passing_evidence(store, task, candidate, baseline=fixture.base, contract=contract)
     binding = {"contract_version": version, "contract_hash": contract_hash, "baseline_sha": fixture.base, "candidate_sha": candidate}
@@ -677,6 +682,10 @@ def test_current_merge_metrics_verify_real_frozen_authority_read_only(tmp_path, 
         assert report["current_merge_verification"]["verified_task_count"] == 1
         assert report["current_merge_verification"]["unique_pr_count"] == 1
         assert report["tasks"][0]["current_merge_verification"]["state"] == "CURRENTLY_VERIFIED_MERGED"
+        assert report["tasks"][0]["current_merge_verification"]["recorded_implementation_transport"] == "synthetic"
+        assert report["current_merge_verification"]["by_recorded_implementation_transport"] == [
+            {"transport": "synthetic", "verified_task_count": 1},
+        ]
         assert efficiency_report(store, [task], since=at, until=at) == report
         assert list(store.conn.iterdump()) == before
         publication = store.conn.execute("SELECT id,payload FROM audit_events WHERE event_type='delivery.pr_published'").fetchone()
@@ -1459,6 +1468,7 @@ def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkey
         coverage = report["current_merge_verification"]
         assert coverage["verified_task_share"] == {"numerator": 10, "denominator": 12}
         assert coverage["verified_task_count"] == coverage["unique_pr_count"] == 10
+        assert coverage["by_recorded_implementation_transport"] == [{"transport": None, "verified_task_count": 10}]
         assert coverage["unverifiable_task_count"] == 2
         assert coverage["no_observation_task_count"] == 0
         assert report["totals"]["usage"]["calls_unknown"] == 1
@@ -1907,5 +1917,136 @@ def test_efficiency_measures_only_unique_completed_provider_wait_receipts(tmp_pa
         refreshed = efficiency_report(store, ["T1", "T2"], since=10, until=20)["totals"]["provider_wait_elapsed"]
         assert refreshed["sample_count"] == 3 and refreshed["p50_seconds"] == 3.5
 
+    finally:
+        store.close()
+
+
+def test_efficiency_measures_clipped_completed_blocked_time_from_durable_history(tmp_path, monkeypatch):
+    from stagemesh import persistence
+    from stagemesh.efficiency import format_efficiency
+
+    path = tmp_path / "blocked.db"
+    store = Store(path)
+    store.migrate()
+
+    def at(when, method, *args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(persistence.time, "time", lambda: when)
+            return method(*args, **kwargs)
+
+    crossing = at(1, store.upsert_task, "crossing")
+    for start, end in [(30, 90), (120, 180)]:
+        at(start, store.block_task, crossing)
+        assert at(end, store.unblock_task, crossing)
+    open_task = at(2, store.upsert_task, "still open")
+    at(140, store.block_task, open_task)
+    future = at(3, store.upsert_task, "future")
+    at(150, store.block_task, future)
+    zero = at(4, store.upsert_task, "zero duration")
+    at(65, store.block_task, zero)
+    assert at(65, store.unblock_task, zero)
+    missing = at(5, store.upsert_task, "legacy")
+    at(60, store.block_task, missing)
+    with store.conn:
+        store.conn.execute("DELETE FROM audit_events WHERE event_type='task.created' AND json_extract(payload, '$.task_id')=?", (missing,))
+    store.close()
+
+    store = Store(path)
+    try:
+        before = list(store.conn.iterdump())
+        ids = [crossing, open_task, future, zero, missing, crossing]
+        report = efficiency_report(store, ids, since=60, until=150)
+        totals = report["totals"]["recorded_blocked_time"]
+        assert totals == {
+            "observed_minutes": 1.0, "completed_interval_count": 3, "open_interval_count": 1,
+            "unavailable_task_count": 1, "window_basis": "completed_blocked_interval_overlap",
+        }
+        by_task = {row["task_id"]: row["recorded_blocked_time"] for row in report["tasks"]}
+        assert by_task[crossing]["observed_minutes"] == 1.0
+        assert by_task[zero]["observed_minutes"] == 0.0
+        assert by_task[open_task]["observed_minutes"] is None
+        assert by_task[missing]["unavailable_task_count"] == 1
+        assert future not in by_task
+        assert task_efficiency(store, missing)["recorded_blocked_time"]["unavailable_task_count"] == 1
+        assert task_efficiency(store, open_task, since=150)["recorded_blocked_time"]["open_interval_count"] == 1
+        assert task_efficiency(store, open_task, since=150, until=150)["recorded_blocked_time"]["open_interval_count"] == 0
+        assert task_efficiency(store, crossing, since=90, until=120)["recorded_blocked_time"]["completed_interval_count"] == 0
+        assert "recorded blocked time 1 min" in "\n".join(format_efficiency(report))
+        assert list(store.conn.iterdump()) == before
+    finally:
+        store.close()
+
+    other = Store(tmp_path / "other.db")
+    try:
+        other.migrate()
+        assert efficiency_report(other)["totals"]["recorded_blocked_time"]["observed_minutes"] is None
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("damage", ["timestamp", "reverse", "duplicate", "malformed_status", "durable_status"])
+def test_efficiency_does_not_measure_inconsistent_blocked_history(tmp_path, damage):
+    store = Store(tmp_path / "damaged.db")
+    store.migrate()
+    task = store.upsert_task("damaged")
+    store.block_task(task)
+    assert store.unblock_task(task)
+    try:
+        with store.conn:
+            if damage == "durable_status":
+                store.conn.execute("UPDATE tasks SET status='BLOCKED' WHERE id=?", (task,))
+            else:
+                exit_row = store.conn.execute(
+                    "SELECT id, payload FROM audit_events WHERE event_type='task.status_changed' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+                if damage in {"timestamp", "reverse"}:
+                    value = "invalid" if damage == "timestamp" else 1
+                    store.conn.execute("UPDATE audit_events SET created_at=? WHERE id=?", (value, exit_row["id"]))
+                else:
+                    payload = json.loads(exit_row["payload"])
+                    if damage == "duplicate":
+                        raw = '{"current_status":"BLOCKED",' + exit_row["payload"][1:]
+                    else:
+                        payload["current_status"] = ["OPEN"]
+                        raw = json.dumps(payload)
+                    store.conn.execute("UPDATE audit_events SET payload=? WHERE id=?", (raw, exit_row["id"]))
+        blocked = task_efficiency(store, task)["recorded_blocked_time"]
+        assert blocked["observed_minutes"] is None
+        assert blocked["completed_interval_count"] == 0
+        assert blocked["unavailable_task_count"] == 1
+    finally:
+        store.close()
+
+
+def test_recorded_implementation_transport_needs_matching_frozen_lineage(tmp_path):
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.efficiency import _merge_transport_counts, _recorded_implementation_transport
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity
+
+    store = Store(tmp_path / "transport.db")
+    store.migrate()
+
+    def identity(task, sha, transport, actor, command):
+        execution = store.start_execution(task_id=task, claim_id=None, kind=ExecutionKind.IMPLEMENTATION, actor=actor)
+        store.finish_execution(execution, ExecutionStatus.SUCCEEDED, sha)
+        record_implementation_identity(store, task, sha, execution, command_snapshot(transport, [command]))
+
+    try:
+        task = store.upsert_task("task")
+        current, previous, unsafe = (digit * 40 for digit in "abc")
+        for sha, transport in [(current, "unknown"), (previous, "unknown"), (unsafe, "https://private.example")]:
+            store.add_candidate(task, sha, transport, durable_handoff=True)
+        identity(task, previous, "unknown", "unknown", "previous-command")
+        identity(task, current, "unknown", "different-actor", "wrong-actor-command")
+        assert _recorded_implementation_transport(store, task, current) is None
+        identity(task, current, "unknown", "unknown", "current-command")
+        names = [_recorded_implementation_transport(store, task, current)]
+        identity(task, unsafe, "https://private.example", "https://private.example", "private-command")
+        names.append(_recorded_implementation_transport(store, task, unsafe))
+        identity(task, current, "unknown", "unknown", "conflicting-command")
+        names.append(_recorded_implementation_transport(store, task, current))
+        assert _merge_transport_counts([{"recorded_implementation_transport": name} for name in names]) == [
+            {"transport": "unknown", "verified_task_count": 1}, {"transport": None, "verified_task_count": 2},
+        ]
     finally:
         store.close()

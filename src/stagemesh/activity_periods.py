@@ -19,6 +19,7 @@ from .redaction import redact_url_credentials
 MAX_PERIOD_TASKS = 200
 MAX_PERIOD_DAYS = 3660
 BucketKind = Literal["day", "week"]
+_TASK_STATUSES = frozenset(status.value for status in TaskStatus)
 
 
 class ActivityPeriodError(ValueError):
@@ -82,6 +83,14 @@ class _Lifecycle:
     intervals: tuple[tuple[datetime, datetime | None], ...]
     openings: tuple[datetime, ...]
     completions: tuple[datetime, ...]
+    blocked_intervals: tuple[tuple[datetime, datetime | None], ...]
+
+
+def task_blocked_intervals(
+    store: Any, task_id: str, durable_status: str,
+) -> tuple[tuple[datetime, datetime | None], ...] | None:
+    lifecycle = _lifecycle(store, task_id, durable_status)
+    return None if lifecycle is None else lifecycle.blocked_intervals
 
 
 def validate_period_query(query: ActivityPeriodQuery) -> ZoneInfo:
@@ -185,7 +194,7 @@ def _lifecycle(store: Any, task_id: str, durable_status: str) -> _Lifecycle | No
         "SELECT event_type, payload, created_at FROM audit_events "
         "WHERE event_type IN ('task.created','task.status_changed') "
         "AND json_valid(payload) AND json_extract(payload, '$.task_id')=? "
-        "ORDER BY created_at, rowid",
+        "ORDER BY rowid",
         (task_id,),
     ).fetchall()
     if not rows or rows[0]["event_type"] != "task.created":
@@ -195,6 +204,11 @@ def _lifecycle(store: Any, task_id: str, durable_status: str) -> _Lifecycle | No
         return None
     current = TaskStatus.OPEN.value
     interval_start = _instant(rows[0]["created_at"])
+    if interval_start is None:
+        return None
+    last_at = interval_start
+    blocked_start = None
+    blocked_intervals: list[tuple[datetime, datetime | None]] = []
     intervals: list[tuple[datetime, datetime | None]] = []
     openings = [interval_start]
     completions: list[datetime] = []
@@ -205,9 +219,17 @@ def _lifecycle(store: Any, task_id: str, durable_status: str) -> _Lifecycle | No
         if data is None or data.get("task_id") != task_id:
             return None
         previous, new = data.get("previous_status"), data.get("current_status")
-        if previous != current or new not in {status.value for status in TaskStatus}:
+        if previous != current or not isinstance(new, str) or new not in _TASK_STATUSES or new == previous:
             return None
         at = _instant(row["created_at"])
+        if at is None or at < last_at:
+            return None
+        last_at = at
+        if blocked_start is not None:
+            blocked_intervals.append((blocked_start, at))
+            blocked_start = None
+        elif new == TaskStatus.BLOCKED.value:
+            blocked_start = at
         if previous != TaskStatus.DONE.value and new == TaskStatus.DONE.value:
             if interval_start is None or at < interval_start:
                 return None
@@ -224,7 +246,9 @@ def _lifecycle(store: Any, task_id: str, durable_status: str) -> _Lifecycle | No
         return None
     if interval_start is not None:
         intervals.append((interval_start, None))
-    return _Lifecycle(tuple(intervals), tuple(openings), tuple(completions))
+    if blocked_start is not None:
+        blocked_intervals.append((blocked_start, None))
+    return _Lifecycle(tuple(intervals), tuple(openings), tuple(completions), tuple(blocked_intervals))
 
 
 def _series(
@@ -262,15 +286,24 @@ def _series(
 
 
 def _payload(raw: object) -> dict[str, object] | None:
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate lifecycle field")
+        return fields
+
     try:
-        value = json.loads(raw) if isinstance(raw, str) else None
-    except (TypeError, ValueError):
+        value = json.loads(raw, object_pairs_hook=unique_fields) if isinstance(raw, str) else None
+    except (TypeError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
 
-def _instant(value: object) -> datetime:
-    return datetime.fromtimestamp(float(value), UTC)
+def _instant(value: object) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(float(value), UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def _display(value: object) -> str | None:
