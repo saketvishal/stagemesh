@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 import sys
 import time
 from contextlib import closing, contextmanager
@@ -489,11 +491,27 @@ def test_automatic_cli_recovery_keeps_newer_and_other_stage_failures(tmp_path, m
         assert active_cooldowns(store, 60) == []
 
 
-@pytest.mark.parametrize("control", ["recover", "existing", "pause", "stop", "finite"])
+def _assert_provider_wait_receipts(store, control, elapsed):
+    start = store.conn.execute("SELECT id,payload FROM audit_events WHERE event_type='queue.provider_wait'").fetchall()
+    finish = store.conn.execute(
+        "SELECT payload FROM audit_events WHERE event_type='queue.provider_wait_finished'",
+    ).fetchall()
+    assert len(start) == int(control != "finite")
+    if control in {"recover", "existing"}:
+        completed, = finish
+        assert json.loads(completed["payload"]) == {
+            "task_id": "A", "stage": IMPLEMENT, "wait_event_id": start[0]["id"],
+            "duration_seconds": pytest.approx(elapsed),
+        }
+    else:
+        assert finish == []
+
+
+@pytest.mark.parametrize("control", ["recover", "existing", "pause", "stop", "finite", "receipt_error"])
 def test_queue_recovers_or_honors_control_during_outage(tmp_path, monkeypatch, control):
     rig = Rig(tmp_path, ["A"])
     scripted = ScriptedExecutor(rig.files)
-    pool = pool_for(2 if control == "existing" else 0.2 if control == "recover" else 60)
+    pool = pool_for(2 if control == "existing" else 0.2 if control in {"recover", "receipt_error"} else 60)
     calls = []
 
     def execute(adapter, store, task_id, claim_id, project):
@@ -510,15 +528,28 @@ def test_queue_recovers_or_honors_control_during_outage(tmp_path, monkeypatch, c
     now = [time.time()]
     monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic))
     provider_waits = []
+    elapsed_clock = [0.0]
 
     def provider_waiter(seconds):
         provider_waits.append(seconds)
         now[0] += seconds
+        elapsed_clock[0] += 2 * seconds
         return False
 
     runner = rig.runner(PooledExecutor(pool), runner_class=QueueRunner,
                         wait_for_providers=control != "finite", clock=lambda: now[0],
-                        provider_waiter=provider_waiter)
+                        provider_waiter=provider_waiter, provider_wait_clock=lambda: elapsed_clock[0])
+    if control == "receipt_error":
+        from stagemesh import parallel
+
+        record = parallel.record_audit
+
+        def record_with_failure(store, event, payload):
+            if event == "queue.provider_wait_finished":
+                raise sqlite3.OperationalError("fixture completion receipt write failure")
+            return record(store, event, payload)
+
+        monkeypatch.setattr(parallel, "record_audit", record_with_failure)
     if control == "existing":
         pool.record_failure(rig.store, IMPLEMENT, "A", "scripted", "transient_provider_failure")
     original_note = runner.note
@@ -535,7 +566,8 @@ def test_queue_recovers_or_honors_control_during_outage(tmp_path, monkeypatch, c
     summary = runner.run()
     assert len(summary.tasks) == 1
     assert not rig.store.conn.execute("SELECT 1 FROM claims WHERE active=1").fetchall()
-    if control in {"recover", "existing"}:
+    _assert_provider_wait_receipts(rig.store, control, 2 * sum(provider_waits))
+    if control in {"recover", "existing", "receipt_error"}:
         assert 0 < sum(provider_waits) <= 2.5
         assert calls == (["A"] if control == "existing" else ["A", "A"])
         assert summary.succeeded, summary.to_dict()

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from test_completion_integrity import TASK, FakeReviewAdapter
 from test_completion_integrity import Rig as CompletionRig
+from test_distinct_review_roles import role_rig as role_rig
 from test_run_window import FRESH, IN_SYNC, OK_PROVIDERS, Clock
 from test_survivor_wave import Rig as WaveRig
 from test_survivor_wave import make_store
@@ -1712,3 +1713,199 @@ def test_efficiency_reports_typed_retry_request_cohorts(tmp_path):
         assert efficiency_report(other)["totals"]["recorded_retry_requests"]["request_count"] == 0
     finally:
         other.close()
+
+
+@pytest.mark.parametrize(("severity", "passed", "findings"), [(None, 1, 0), ("nit", 1, 0), ("high", 0, 1)])
+def test_efficiency_counts_first_complete_review_pair_per_pinned_scope(role_rig, severity, passed, findings, tmp_path):
+    from test_review_terminalization import TASK
+
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.efficiency import format_efficiency
+
+    project, store, candidate, _policy, pool, reviewer, _bound = role_rig
+    # Earlier single-review evidence has no normal/adverse counterpart.
+    store.add_evidence(TASK, candidate, EvidenceKind.REVIEW, EvidenceStatus.PASSED, {
+        "review_execution_invoked": True, "independent_reviewer": True,
+        "review_verdict": "PASS",
+    })
+    assert reviewer.review(store, TASK, candidate, project) == EvidenceStatus.PASSED
+    partial = efficiency_report(store, [TASK])["totals"]["recorded_review_pairs"]
+    assert partial["completed_pair_count"] == 0
+    if severity is not None:
+        pool.adapters["grok"].response = json.dumps({
+            "decision": "FAIL_WITH_FINDINGS", "findings": [{"severity": severity, "message": "private fixture finding"}],
+        })
+    expected = EvidenceStatus.PASSED if passed else EvidenceStatus.FAILED
+    assert reviewer.review(store, TASK, candidate, project) == expected
+    evidence = store.conn.execute(
+        "SELECT id,status,payload FROM evidence WHERE kind='REVIEW' ORDER BY rowid",
+    ).fetchall()
+    normal, adverse = evidence[-2:]
+    with store.conn:
+        store.conn.execute("UPDATE evidence SET created_at=10 WHERE id=?", (normal["id"],))
+        store.conn.execute("UPDATE evidence SET created_at=20 WHERE id=?", (adverse["id"],))
+    copy = store.add_evidence(TASK, candidate, EvidenceKind.REVIEW, expected, json.loads(adverse["payload"]))
+    with store.conn:
+        store.conn.execute("UPDATE evidence SET created_at=30 WHERE id=?", (copy,))
+
+    reopened = Store(store.db_path)
+    try:
+        before = list(reopened.conn.iterdump())
+        report = efficiency_report(reopened, [TASK, TASK], since=20, until=20)
+        result = report["totals"]["recorded_review_pairs"]
+        assert result["completed_pair_count"] == 1
+        assert result["passed_pair_count"] == passed
+        assert result["findings_pair_count"] == findings
+        assert result["window_basis"] == "first_complete_pair_recorded_at"
+        assert report["tasks"][0]["recorded_review_pairs"] == result
+        assert efficiency_report(reopened, [TASK], since=21, until=30)["totals"]["recorded_review_pairs"]["completed_pair_count"] == 0
+        assert "private fixture finding" not in json.dumps(result)
+        assert "1 recorded complete review pair(s)" in "\n".join(format_efficiency(report))
+        assert list(reopened.conn.iterdump()) == before
+
+        reused_ids = []
+        policy_copy = "e" * 64
+        for at, row in ((25, normal), (26, adverse)):
+            updated = json.loads(row["payload"])
+            updated["adverse_policy_digest"] = policy_copy
+            for role in updated["review_roles"].values():
+                role["policy_digest"] = policy_copy
+            reused = reopened.add_evidence(TASK, candidate, EvidenceKind.REVIEW, EvidenceStatus(row["status"]), updated)
+            reused_ids.append(reused)
+            with reopened.conn:
+                reopened.conn.execute("UPDATE evidence SET created_at=? WHERE id=?", (at, reused))
+        original_policy_only = efficiency_report(reopened, [TASK], since=20, until=30)["totals"]["recorded_review_pairs"]
+        assert original_policy_only["completed_pair_count"] == 1
+        with reopened.conn:
+            reopened.conn.executemany("DELETE FROM evidence WHERE id=?", [(item,) for item in reused_ids])
+
+        unrelated_sha = "e" * 40
+        unrelated = reopened.start_execution(
+            task_id=TASK, claim_id=None, kind=ExecutionKind.IMPLEMENTATION, candidate_sha=unrelated_sha, actor="codex",
+        )
+        reopened.finish_execution(unrelated, ExecutionStatus.SUCCEEDED)
+        all_ids = (normal["id"], adverse["id"], copy)
+        with reopened.conn:
+            reopened.conn.execute("UPDATE evidence SET created_at=? WHERE id=?", (float("inf"), adverse["id"]))
+        unassignable = efficiency_report(reopened, [TASK], since=20)["totals"]["recorded_review_pairs"]
+        assert unassignable["completed_pair_count"] == 0
+        with reopened.conn:
+            reopened.conn.execute("UPDATE evidence SET created_at=20 WHERE id=?", (adverse["id"],))
+            reopened.conn.execute(
+                "UPDATE evidence SET payload=json_set(payload,'$.implementer_execution_id',?,"
+                "'$.implementer_origin_candidate',?) WHERE id IN (?,?,?)",
+                (unrelated, unrelated_sha, *all_ids),
+            )
+        spoofed = efficiency_report(reopened, [TASK], since=20)["totals"]["recorded_review_pairs"]
+        assert spoofed["completed_pair_count"] == 0
+        with reopened.conn:
+            for row in (normal, adverse):
+                updated = json.loads(row["payload"])
+                updated["baseline_sha"] = "f" * 40
+                targets = (row["id"], copy) if row["id"] == adverse["id"] else (row["id"], row["id"])
+                reopened.conn.execute("UPDATE evidence SET payload=? WHERE id IN (?,?)", (json.dumps(updated), *targets))
+        wrong_baseline = efficiency_report(reopened, [TASK], since=20)["totals"]["recorded_review_pairs"]
+        assert wrong_baseline["completed_pair_count"] == 0
+        with reopened.conn:
+            for row in (normal, adverse):
+                reopened.conn.execute("UPDATE evidence SET payload=? WHERE id=?", (row["payload"], row["id"]))
+            reopened.conn.execute("DELETE FROM evidence WHERE id=?", (normal["id"],))
+        damaged = efficiency_report(reopened, [TASK], since=20)["totals"]["recorded_review_pairs"]
+        assert damaged["completed_pair_count"] == 0
+    finally:
+        reopened.close()
+
+    other = Store(tmp_path / "other-review-store.db")
+    try:
+        other.migrate()
+        assert efficiency_report(other)["totals"]["recorded_review_pairs"]["completed_pair_count"] == 0
+    finally:
+        other.close()
+
+
+def test_efficiency_measures_only_unique_completed_provider_wait_receipts(tmp_path, monkeypatch):
+    from stagemesh import efficiency
+    from stagemesh.efficiency import format_efficiency
+
+    path = tmp_path / "wait-receipts.db"
+    store = Store(path)
+    store.migrate()
+    for task in ("T1", "T2"):
+        store.upsert_task(task, source_id=task)
+
+    def wait(task, stage, start_at, finishes, deadline=True):
+        payload = {"task_id": task, "stage": stage}
+        if deadline:
+            payload["retry_at"] = start_at + 600
+        start = store.add_audit_event("queue.provider_wait", payload)
+        rows = [(start_at, start)]
+        for at, elapsed, finish_stage in finishes:
+            end = store.add_audit_event("queue.provider_wait_finished", {
+                "task_id": task, "stage": finish_stage, "wait_event_id": start, "duration_seconds": elapsed,
+            })
+            rows.append((at, end))
+        with store.conn:
+            store.conn.executemany("UPDATE audit_events SET created_at=? WHERE id=?", rows)
+        return start
+
+    wait("T1", "IMPLEMENT", 10, [(11, 0, "IMPLEMENT")])
+    wait("T1", "REVIEW", 10, [(20, 3.5, "REVIEW")])
+    late_wait = wait("T1", "IMPLEMENT", 12, [])
+    wait("T1", "REVIEW", 12, [(14, 30, "REVIEW"), (15, 40, "REVIEW")])
+    wait("T2", "IMPLEMENT", 12, [(15, 2, "REVIEW")])
+    wait("T2", "IMPLEMENT", 12, [(14, -1, "IMPLEMENT")])
+    wait("T2", "REVIEW", 12, [(21, 4, "REVIEW")])
+    wait("T2", "REVIEW", 9, [(11, 100, "REVIEW")])
+    wait("T2", "private", 12, [(13, 6, "private")])
+    wait("T2", "IMPLEMENT", 12, [(13, 6, "IMPLEMENT")], deadline=False)
+    store.close()
+
+    store = Store(path)
+    try:
+        before = list(store.conn.iterdump())
+        report = efficiency_report(store, ["T1", "T2", "T1"], since=10, until=20)
+        waits = report["totals"]["provider_wait_elapsed"]
+        assert waits["selected_count"] == 7
+        assert waits["sample_count"] == 2 and waits["missing_count"] == 5
+        assert waits["sum_seconds"] == 3.5 and waits["p50_seconds"] == 1.75
+        for info in (waits, *waits["by_stage"]):
+            assert info["window_basis"] == "provider_wait_started_at"
+            assert info["source"] == "recorded_monotonic_provider_wait"
+            assert "unknown duration" in info["note"]
+        assert {row["stage"]: row["sum_seconds"] for row in waits["by_stage"]} == {"IMPLEMENT": 0, "REVIEW": 3.5}
+        by_task = {row["task_id"]: row["provider_wait_elapsed"] for row in report["tasks"]}
+        assert by_task["T1"]["sample_count"] == 2
+        assert by_task["T2"]["sum_seconds"] is None and by_task["T2"]["missing_count"] == 3
+        assert "private" not in json.dumps(waits)
+        assert "observed provider retry wait" in "\n".join(format_efficiency(report))
+        assert list(store.conn.iterdump()) == before
+
+        read_waits = efficiency._task_provider_waits
+        queried = []
+
+        def add_finish_after_first_read(store, task, since, until):
+            measured = read_waits(store, task, since, until)
+            queried.append(task)
+            if task == "T1" and queried.count(task) == 1:
+                writer = Store(path)
+                try:
+                    end = writer.add_audit_event("queue.provider_wait_finished", {
+                        "task_id": task, "stage": "IMPLEMENT", "wait_event_id": late_wait, "duration_seconds": 8,
+                    })
+                    with writer.conn:
+                        writer.conn.execute("UPDATE audit_events SET created_at=19 WHERE id=?", (end,))
+                finally:
+                    writer.close()
+            return measured
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_task_provider_waits", add_finish_after_first_read)
+            first = efficiency_report(store, ["T1", "T2"], since=10, until=20)
+        assert queried == ["T1", "T2"]
+        assert first["totals"]["provider_wait_elapsed"]["sample_count"] == 2
+        assert sum(row["provider_wait_elapsed"]["sample_count"] for row in first["tasks"]) == 2
+        refreshed = efficiency_report(store, ["T1", "T2"], since=10, until=20)["totals"]["provider_wait_elapsed"]
+        assert refreshed["sample_count"] == 3 and refreshed["p50_seconds"] == 3.5
+
+    finally:
+        store.close()
