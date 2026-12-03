@@ -1766,10 +1766,10 @@ def test_configured_answered_request_completes_bounded_planning_lifecycle(tmp_pa
 
 
 @pytest.fixture
-def preledger_migration(tmp_path):
+def preledger_migration(tmp_path, request):
     from stagemesh.domain import ExecutionKind, ExecutionStatus
     from stagemesh.planning_execution import _record_receipt
-    from stagemesh.provider_operations import OperationInputs
+    from stagemesh.provider_operations import OperationInputs, _digest
     from stagemesh.review_identity import command_snapshot
     store = Store(tmp_path / "legacy.db")
     store.migrate()
@@ -1781,7 +1781,13 @@ def preledger_migration(tmp_path):
     original = {"version": 1, "planning_spec_hash": plan_hash, "planner_provider": "planner",
                 "challenger_provider": "challenger", "verdict": "needs-human-decision",
                 "findings": [], "required_decisions": ["Which schema?"]}
-    inputs = OperationInputs("T-1", "fixture/planning", "a" * 40, "b" * 64, None,
+    workload = None
+    if getattr(request, "param", False):
+        selection = {"task_id": "T-1", "snapshot_digest": "b" * 64, "base_revision": "a" * 40,
+                     "change_id": "schema", "manifest_blob": "c" * 40}
+        store.add_audit_event("workload_preflight.selection", selection)
+        workload = _digest(selection)
+    inputs = OperationInputs("T-1", "fixture/planning", "a" * 40, "b" * 64, workload,
                              "CHALLENGER", "a" * 40, plan_hash,
                              freeze_planning_challenge(original).digest, None)
     for event, provider, digest in [(PLANNER_RECEIPT, "planner", plan_hash),
@@ -1797,6 +1803,66 @@ def preledger_migration(tmp_path):
         yield store, inputs, plan, original
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("preledger_migration", [True], indirect=True)
+@pytest.mark.parametrize("duplicate_at", ["before_import", "after_import", "after_reopen"])
+def test_preledger_migration_reuses_exact_workload_after_identical_repeat(preledger_migration, duplicate_at):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+
+    store, inputs, plan, original = preledger_migration
+    event = "workload_preflight.selection"
+    original_selection = next(iter(store.task_audit_events(event, "T-1")))
+    payload = json.loads(original_selection["payload"])
+    if duplicate_at == "before_import":
+        store.add_audit_event(event, payload)
+    proof = operations.prepare_legacy_migration(store, inputs, plan, original)
+    assert proof["selections"] == [{"event_id": original_selection["id"], "payload": payload}]
+    if duplicate_at == "after_import":
+        store.add_audit_event(event, payload)
+    reopened = Store(store.db_path)
+    try:
+        if duplicate_at == "after_reopen":
+            duplicate = reopened.add_audit_event(event, payload)
+            # Clock adjustment cannot turn a repeated observation into a new retained proof.
+            with reopened.conn:
+                reopened.conn.execute("UPDATE audit_events SET created_at=? WHERE id=?",
+                                      (original_selection["created_at"] - 1, duplicate))
+        assert operations.prepare_legacy_migration(reopened, inputs, plan, original) == proof
+        attempt = reserve_attempt(reopened, inputs, claim_id=None, command=command_snapshot("challenger", ["challenger"]))
+        operations.publish_planning_success(reopened, attempt, {**original, "version": 2, "decision_requests": []})
+        assert operations.completed_planning_result(reopened, inputs).execution_id == attempt.execution_id
+        assert len(list(reopened.task_audit_events(operations.LEGACY_EVENT, "T-1"))) == 1
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("preledger_migration", [True], indirect=True)
+@pytest.mark.parametrize("mutation", ["late_only", "late_clock_rollback", "conflict", "removed_proof"])
+def test_preledger_workload_replay_refuses_unproven_selection(preledger_migration, mutation):
+    from stagemesh import provider_planning_operations as operations
+    from stagemesh.provider_operations import OperationRefusal
+
+    store, inputs, plan, original = preledger_migration
+    event = "workload_preflight.selection"
+    selection = next(iter(store.task_audit_events(event, "T-1")))
+    payload = json.loads(selection["payload"])
+    if mutation == "removed_proof":
+        operations.prepare_legacy_migration(store, inputs, plan, original)
+    retry = store.add_audit_event(event, {**payload, "manifest_blob": "d" * 40} if mutation == "conflict" else payload)
+    with store.conn:
+        if mutation in {"late_only", "late_clock_rollback", "removed_proof"}:
+            store.conn.execute("DELETE FROM audit_events WHERE id=?", (selection["id"],))
+        if mutation in {"late_clock_rollback", "removed_proof"}:
+            store.conn.execute("UPDATE audit_events SET created_at=? WHERE id=?", (selection["created_at"], retry))
+        if mutation == "late_clock_rollback":
+            store.add_audit_event(event, payload)
+    with pytest.raises(OperationRefusal, match="planning_legacy_proof_invalid") as refused:
+        operations.prepare_legacy_migration(store, inputs, plan, original)
+    assert isinstance(refused.value.__cause__, OperationRefusal)
+    assert refused.value.__cause__.code == "planning_legacy_workload_unproven"
 
 
 def test_preledger_protocol_migration_preserves_original_evidence(preledger_migration):

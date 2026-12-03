@@ -1121,7 +1121,7 @@ def test_dispatch_qualification_checks_complete_recorded_lineage(tmp_path, monke
 
     with closing(recorded_repair_lineage(tmp_path)) as store:
         intent = reserve(store, inputs('REVIEW_NORMAL', candidate_sha='e' * 40), provider=provider)
-        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'synthetic': True})
+        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'synthetic': True, 'executable': str(tmp_path / 'review-process-double.exe')})
         adapter = SimpleNamespace(command=[provider, '--synthetic'])
         if provider != 'independent':
             with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
@@ -1150,10 +1150,12 @@ def test_legacy_identity_survives_sequential_normal_adverse_qualifications(tmp_p
         store.upsert_task('work', source='github', source_id='1')
         candidate = 'd' * 40
         execution = store.start_execution(task_id='1', claim_id=None, kind=ExecutionKind.IMPLEMENTATION, candidate_sha=candidate, actor='legacy')
+        store.conn.execute('UPDATE executions SET executable=? WHERE id=?', (str(tmp_path / 'legacy-process-double.exe'), execution))
+        store.conn.commit()
         store.finish_execution(execution, ExecutionStatus.SUCCEEDED, candidate)
         store.add_candidate('1', candidate, 'legacy', True)
         record_implementation_identity(store, '1', candidate, execution, command_snapshot('legacy', ['legacy']))
-        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'synthetic': True})
+        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'synthetic': True, 'executable': str(tmp_path / 'review-process-double.exe')})
         for role, provider in [('REVIEW_NORMAL', 'normal'), ('REVIEW_ADVERSE', 'adverse')]:
             intent = reserve(store, inputs(role, candidate_sha=candidate), provider=provider)
             adapter = SimpleNamespace(command=[provider, '--synthetic'])
@@ -1234,3 +1236,242 @@ def test_executable_byte_snapshot_fails_closed(tmp_path, monkeypatch, defect):
 
         monkeypatch.setattr(providers.os, 'fstat', changed)
     assert acceptance.provider_command_fingerprint(adapter, 'code') is None
+
+
+@pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
+def test_dispatch_rechecks_executable_independence_after_reservation(tmp_path, monkeypatch, origin):
+    from test_distinct_review_roles import recorded_repair_lineage
+    from test_provider_operations import inputs, reserve
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+    from stagemesh.review_identity import (
+        command_snapshot,
+        require_independent_implementation_lineage,
+    )
+
+    with contextlib.closing(recorded_repair_lineage(tmp_path)) as store:
+        adapter = RuntimeCommandAdapter('different', ('different', '--synthetic'))
+        require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot(adapter.name, adapter.command),
+            executable=str(tmp_path / 'independent.exe'), require_executable=True)
+        intent = reserve(store, inputs('REVIEW_NORMAL', candidate_sha='e' * 40), provider=adapter.name)
+        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'executable': str(tmp_path / (origin + '.exe'))})
+        before = list(store.conn.iterdump())
+        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+            acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
+        assert list(store.conn.iterdump()) == before
+
+
+def test_failed_started_candidate_contributor_can_use_bound_qualification_executable(tmp_path, monkeypatch):
+    from test_provider_operations import inputs, reserve
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal, finish_attempt
+    from stagemesh.review_identity import (
+        command_snapshot,
+        record_implementation_identity,
+        require_independent_implementation_lineage,
+    )
+
+    with contextlib.closing(Store(tmp_path / 'qualified-origin.db')) as store:
+        store.migrate()
+        store.upsert_task('work', source='github', source_id='1')
+        monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda store, provider, capability, **kwargs: {
+            'version': 1, 'provider': provider, 'capability': capability, 'status': 'PASS',
+            'executable': str(tmp_path / (provider + '.exe')),
+        })
+        for provider, status in [('first', ExecutionStatus.FAILED), ('second', ExecutionStatus.SUCCEEDED)]:
+            intent = reserve(store, inputs(), provider=provider)
+            adapter = RuntimeCommandAdapter(provider, (provider, '--synthetic'))
+            acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='code')
+            if status == ExecutionStatus.SUCCEEDED:
+                store.add_candidate('1', 'd' * 40, provider, True)
+            finish_attempt(store, intent, status, result='synthetic terminal proof', candidate_sha='d' * 40 if status == ExecutionStatus.SUCCEEDED else None)
+            if status == ExecutionStatus.SUCCEEDED:
+                record_implementation_identity(store, '1', 'd' * 40, intent.execution_id, command_snapshot(provider, adapter.command))
+        reviewer = command_snapshot('reviewer', ['reviewer'])
+        proof = require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
+            executable=str(tmp_path / 'reviewer.exe'), require_executable=True)
+        assert len(proof['executable_origins']) == 2
+        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+            require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
+                executable=str(tmp_path / 'first.exe'), require_executable=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows launches batch files through cmd.exe")
+@pytest.mark.parametrize("batch_suffix", [".bat", ".cmd"])
+def test_governed_review_refuses_distinct_windows_batch_files_with_same_process_host(tmp_path, monkeypatch, batch_suffix):
+    from test_provider_operations import inputs
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh import provider_operations as operations
+    from stagemesh import provider_review_operations as review_operations
+    from stagemesh.process_identity import popen_identity
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity
+
+    implementation = tmp_path / "implementation.cmd"
+    reviewer = tmp_path / ("reviewer" + batch_suffix)
+    for script in (implementation, reviewer):
+        script.write_text("@echo off\nset /p fixture_line=\n", encoding="utf-8")
+    builder = RuntimeCommandAdapter("fixture-builder", (str(implementation),))
+    checker = RuntimeCommandAdapter("fixture-reviewer", (str(reviewer),))
+    candidate = "d" * 40
+
+    def observe_batch(script):
+        with subprocess.Popen(
+            [str(script)], cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        ) as child:
+            identity = popen_identity(child)
+            child.communicate("fixture line\n", timeout=10)
+            assert child.returncode == 0 and identity.is_known
+            return identity
+
+    with contextlib.closing(Store(tmp_path / "batch-review.db")) as store:
+        store.migrate()
+        store.upsert_task("fixture work", source="github", source_id="1")
+        _dispatch_receipt(store, builder)
+        builder_command = command_snapshot(builder.name, builder.command)
+        operation = operations.reserve_attempt(store, inputs(), claim_id=None, command=builder_command)
+        proof = acceptance.record_dispatch_qualification(store, operation, adapter=builder, capability="code", launch_cwd=tmp_path)
+        implementation_process = observe_batch(Path(proof["launch_executable"]))
+        review_process = observe_batch(reviewer)
+        assert Path(implementation_process.executable).name.casefold() == "cmd.exe"
+        assert Path(implementation_process.executable).samefile(review_process.executable)
+        operations.bind_process(
+            store, operation, pid=implementation_process.pid, process_create_time=implementation_process.create_time,
+            boot_id=implementation_process.boot_id, executable=implementation_process.executable,
+        )
+        store.add_candidate("1", candidate, builder.name, True)
+        operations.finish_attempt(store, operation, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
+        record_implementation_identity(store, "1", candidate, operation.execution_id, builder_command)
+
+        _dispatch_receipt(store, checker)
+        review_command = command_snapshot(checker.name, checker.command)
+        review_inputs = inputs("REVIEW_NORMAL", candidate_sha=candidate)
+        def current_review_inputs(*args):
+            return review_inputs
+        monkeypatch.setattr(review_operations, "current_review_inputs", current_review_inputs)
+        token = review_operations.enter_review(store, tmp_path, "1", candidate, "normal")
+        try:
+            with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
+                review_operations.reserve_review(store, tmp_path, "1", candidate, review_command,
+                    adapter=checker, launch_cwd=tmp_path)
+            assert all(row["execution_id"] == operation.execution_id for row in operations._history(store) if row["event"] == "intent")
+        finally:
+            review_operations.leave_review(token)
+
+        # Recheck an intent that already exists, such as one persisted by the former policy.
+        review = operations.reserve_attempt(store, review_inputs, claim_id=None, command=review_command)
+        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
+            acceptance.record_dispatch_qualification(store, review, adapter=checker, capability="review", launch_cwd=tmp_path)
+        assert store.conn.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'"
+        ).fetchone()[0] == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux kernel shebang handling and procfs")
+@pytest.mark.parametrize(
+    ("builder_is_script", "bind_builder_process"), [(True, True), (False, True), (True, False)],
+    ids=["script-to-script", "direct-to-script", "qualified-script-after-file-change"],
+)
+def test_governed_review_refuses_known_direct_linux_script_host(
+    tmp_path, monkeypatch, builder_is_script, bind_builder_process,
+):
+    from test_provider_operations import inputs
+
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh import provider_operations as operations
+    from stagemesh import provider_review_operations as review_operations
+    from stagemesh.process_identity import popen_identity
+    from stagemesh.review_identity import command_snapshot, record_implementation_identity
+
+    interpreter = Path(sys.executable).resolve(strict=True)
+    builder_script = tmp_path / "fixture-builder"
+    reviewer_script = tmp_path / "fixture-reviewer"
+    for script in (builder_script, reviewer_script):
+        script.write_text(f"#!{interpreter}\ninput()\n", encoding="utf-8")
+        script.chmod(0o700)
+    builder_argv = (str(builder_script),) if builder_is_script else (str(interpreter), "-c", "input()")
+    builder = RuntimeCommandAdapter("fixture-builder", builder_argv)
+    reviewer = RuntimeCommandAdapter("fixture-reviewer", (str(reviewer_script),))
+    candidate = "d" * 40
+
+    def observe(argv):
+        with subprocess.Popen(argv, cwd=tmp_path, stdin=subprocess.PIPE, text=True) as process:
+            identity = popen_identity(process)
+            process.communicate("fixture line\n", timeout=10)
+            assert process.returncode == 0 and identity.is_known
+            assert interpreter.samefile(identity.executable)
+            return identity
+
+    database = tmp_path / "linux-script-review.db"
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        store.upsert_task("fixture work", source="github", source_id="1")
+        _dispatch_receipt(store, builder)
+        builder_command = command_snapshot(builder.name, builder.command)
+        implementation = operations.reserve_attempt(store, inputs(), claim_id=None, command=builder_command)
+        proof = acceptance.record_dispatch_qualification(store, implementation, adapter=builder, capability="code", launch_cwd=tmp_path)
+        process = observe([proof["launch_executable"], *builder_argv[1:]])
+        observe(reviewer.command)
+        if builder_is_script:
+            assert interpreter.samefile(proof["linux_script_interpreter"])
+        if bind_builder_process:
+            operations.bind_process(store, implementation, pid=process.pid, process_create_time=process.create_time,
+                boot_id=process.boot_id, executable=process.executable)
+        store.add_candidate("1", candidate, builder.name, True)
+        operations.finish_attempt(store, implementation, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
+        record_implementation_identity(store, "1", candidate, implementation.execution_id, builder_command)
+    if not bind_builder_process:
+        # This synthetic ledger variant uses only the qualification receipt for launch identity.
+        builder_script.write_text("fixture source changed after dispatch\n", encoding="utf-8")
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        _dispatch_receipt(store, reviewer)
+        reviewer_command = command_snapshot(reviewer.name, reviewer.command)
+        review_inputs = inputs("REVIEW_NORMAL", candidate_sha=candidate)
+
+        def current_review_inputs(*args):
+            return review_inputs
+
+        monkeypatch.setattr(review_operations, "current_review_inputs", current_review_inputs)
+        token = review_operations.enter_review(store, tmp_path, "1", candidate, "normal")
+        try:
+            with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
+                review_operations.reserve_review(store, tmp_path, "1", candidate, reviewer_command,
+                    adapter=reviewer, launch_cwd=tmp_path)
+            assert [row["execution_id"] for row in operations._history(store) if row["event"] == "intent"] == [implementation.execution_id]
+        finally:
+            review_operations.leave_review(token)
+
+        # Previously persisted review reservations must pass the same pre-launch fence.
+        review = operations.reserve_attempt(store, review_inputs, claim_id=None, command=reviewer_command)
+        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
+            acceptance.record_dispatch_qualification(store, review, adapter=reviewer, capability="review", launch_cwd=tmp_path)
+        assert store.conn.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'"
+        ).fetchone()[0] == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux interpreter path resolution")
+def test_linux_direct_script_readiness_binds_interpreter_symlink_target(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    interpreter = tmp_path / "fixture-interpreter"
+    interpreter.symlink_to(Path(sys.executable).resolve(strict=True))
+    launcher = tmp_path / "fixture-script"
+    launcher.write_text(f"#! \t{interpreter} -u\ninput()\n", encoding="utf-8")
+    launcher.chmod(0o700)
+    adapter = RuntimeCommandAdapter("fixture-script", (str(launcher),))
+
+    with contextlib.closing(Store(tmp_path / "linux-host-readiness.db")) as store:
+        store.migrate()
+        _dispatch_receipt(store, adapter)
+        proof = acceptance.require_dispatch_readiness(store, adapter.name, "review", adapter=adapter)
+        assert Path(proof["linux_script_interpreter"]).samefile(sys.executable)
+        interpreter.unlink()
+        interpreter.symlink_to("/bin/sh")
+        with pytest.raises(OperationRefusal, match="provider_qualification_command_changed"):
+            acceptance.require_dispatch_readiness(store, adapter.name, "review", adapter=adapter)

@@ -289,6 +289,12 @@ def test_direct_publisher_rechecks_before_each_publication_mutation(case, monkey
     import subprocess
 
     from stagemesh import survivor_wave
+    from stagemesh.delivery_state import PR_CREATION_INTENT
+    path = case.root / ".stagemesh" / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    config["github"] = {"owner": "fixture", "repo": "project"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
     evaluate(case)
     monkeypatch.setattr('stagemesh.config.detect_github_repository', lambda *_: None)
     calls = []
@@ -301,12 +307,17 @@ def test_direct_publisher_rechecks_before_each_publication_mutation(case, monkey
         if argv[:3] == ('gh', 'pr', 'create'):
             forbidden()
         output = '[]' if stage == 'list' else ''
+        if stage == 'remote':
+            if argv[-1] != 'origin':
+                return subprocess.CompletedProcess(argv, 2, '', 'No such remote')
+            output = 'https://github.com/fixture/project.git'
         if stage == 'list' and invalidate_at == 'cached':
             output = json.dumps([{'state': 'OPEN', 'headRefOid': SHA, 'baseRefName': 'main', 'url': 'https://github.com/fixture/project/pull/1'}])
-        return subprocess.CompletedProcess(argv, 1 if stage == 'rev-parse' else 0, output, '')
+        return subprocess.CompletedProcess(argv, 1 if stage in {'rev-parse', 'config'} else 0, output, '')
     monkeypatch.setattr(survivor_wave.subprocess, 'run', run)
     with pytest.raises(ValueError, match='objective_'):
         survivor_wave.git_gh_pr_opener(case.root)(survivor_wave.TaskRecord(case.task_id, integrated_candidate=SHA))
+    assert not list(case.store.task_audit_events(PR_CREATION_INTENT, case.task_id))
     if invalidate_at in {'list', 'cached', 'branch'}:
         assert not any(call[:2] == ('git', 'push') for call in calls)
 

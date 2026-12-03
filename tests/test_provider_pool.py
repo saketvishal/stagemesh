@@ -109,6 +109,26 @@ SCRIPT = (
 )
 
 
+def _provider_executables(root: Path, names: list[str]) -> dict[str, str]:
+    """Run real synthetic provider subprocesses with separate executable file identities."""
+    source = Path(sys._base_executable).resolve()
+    binaries = root / "bin"
+    binaries.mkdir(parents=True)
+    (root / "pyvenv.cfg").write_text(f"home = {source.parent}\ninclude-system-site-packages = false\n", encoding="utf-8")
+    if sys.platform == "win32":
+        for dll in source.parent.glob("*.dll"):
+            if dll.name.startswith(("python", "vcruntime")):
+                shutil.copy2(dll, binaries / dll.name)
+    else:
+        libraries = Path(sys.base_exec_prefix) / "lib"
+        if libraries.is_dir():
+            (root / "lib").symlink_to(libraries, target_is_directory=True)
+    return {
+        name: str(shutil.copy2(source, binaries / f"provider-{index}{source.suffix}"))
+        for index, name in enumerate(names)
+    }
+
+
 class Rig:
     def __init__(
         self,
@@ -118,6 +138,8 @@ class Rig:
         contract: dict | None = None,
         review_modes: dict[str, str] | None = None,
         implement_modes: dict[str, str] | None = None,
+        *,
+        distinct_executables: bool = False,
         **pool_kwargs,
     ):
         """modes: provider name -> behavior ('ok', 'auth-fail', 'review-rate-limit') or None for a missing CLI."""
@@ -153,13 +175,15 @@ class Rig:
         )
         script = tmp_path / "provider.py"
         script.write_text(SCRIPT, encoding="utf-8")
+        executables = _provider_executables(tmp_path / "cli", list(modes)) if distinct_executables else {}
+
         def stage_command(stage_modes: dict[str, str] | None, name: str) -> tuple[str, ...] | None:
-            return (sys.executable, str(script), stage_modes[name], name) if stage_modes and name in stage_modes else None
+            return (executables.get(name, sys.executable), str(script), stage_modes[name], name) if stage_modes and name in stage_modes else None
 
         adapters = [
             RuntimeCommandAdapter(
                 name,
-                (sys.executable, str(script), mode, name) if mode else ("stagemesh-no-such-cli-xyz",),
+                (executables.get(name, sys.executable), str(script), mode, name) if mode else ("stagemesh-no-such-cli-xyz",),
                 implement_command=stage_command(implement_modes, name),
                 review_command=stage_command(review_modes, name),
             )

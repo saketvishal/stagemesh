@@ -1097,6 +1097,43 @@ def is_task_pr_branch(head_ref: str, task_id: str, candidate_sha: str) -> bool:
     return head_ref in {base, f"{base}-{candidate_sha[:7]}"}
 
 
+def _publication_push_destination(repository: str, execute) -> str:
+    """Bind both remote directions to the same hosting authority before reserving a write."""
+    from .github import parse_github_remote
+    rewrites = execute("git", "config", "--get-regexp", r"^url\..*\.(insteadof|pushinsteadof)$", check=False)
+    if rewrites.returncode != 1:
+        raise RuntimeError("pr_creation_remote_invalid: Git URL rewriting must be absent")
+    fetch = execute("git", "remote", "get-url", "--all", "origin").stdout.splitlines()
+    push = execute("git", "remote", "get-url", "--push", "--all", "origin").stdout.splitlines()
+    if len(fetch) != 1 or len(push) != 1:
+        raise RuntimeError("pr_creation_remote_invalid: exactly one fetch and push URL required")
+    for url in (fetch[0], push[0]):
+        remote = parse_github_remote(url)
+        if remote is None or f"{remote.owner}/{remote.repo}".casefold() != repository:
+            raise RuntimeError("pr_creation_remote_invalid: destination differs from configured repository")
+    alias = execute("git", "remote", "get-url", "--push", "--all", push[0], check=False)
+    if alias.returncode != 2:  # An apparent URL can itself be a configured remote name.
+        raise RuntimeError("pr_creation_remote_invalid: literal destination must not name a Git remote")
+    return push[0]
+
+
+def _pr_matches_destination(pr: dict, branch: str, repository: str | None) -> bool:
+    from .exact_delivery import publication_number
+
+    url = pr.get("url")
+    if not isinstance(url, str) or not url:
+        return False
+    if repository is None:
+        return True  # Existing read-only lookup with no configured repository or owned intent.
+    if pr.get("headRefName") != branch or pr.get("isCrossRepository") is not False:
+        return False
+    try:
+        publication_number({"pr_url": url, "repository": repository})
+    except ValueError:
+        return False
+    return True
+
+
 def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], float] = time.time) -> Callable[[TaskRecord], str]:
     """Push the task's integrated head to a branch and open a PR for it. Never force-pushes and never merges.
 
@@ -1110,11 +1147,18 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
         nonlocal deadline
         deadline = value
 
-    def execute(*argv: str, check: bool = True) -> subprocess.CompletedProcess:
+    def execute(*argv: str, check: bool = True, not_started: Callable[[str], None] | None = None) -> subprocess.CompletedProcess:
         remaining = 30.0 if deadline is None else min(30.0, deadline - clock())
         if remaining <= 0:
+            if not_started is not None:
+                not_started("deadline_before_spawn")
             raise RuntimeError("window deadline reached before PR publication command")
-        proc = subprocess.run(argv, cwd=project, capture_output=True, text=True, check=False, timeout=remaining)
+        try:
+            proc = subprocess.run(argv, cwd=project, capture_output=True, text=True, check=False, timeout=remaining)
+        except FileNotFoundError:
+            if not_started is not None:
+                not_started("executable_not_found")
+            raise
         if check and proc.returncode != 0:
             raise RuntimeError(f"{' '.join(argv[:3])} failed: {(proc.stderr or proc.stdout).strip()[-300:]}")
         return proc
@@ -1135,11 +1179,78 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
         elif (project / ".stagemesh" / "objective-delivery").exists():
             raise ValueError("objective_evidence_invalid")
 
+    def repository() -> str | None:
+        if not (project / ".stagemesh" / "stagemesh.sqlite3").is_file():
+            return None  # A ledger-less caller can only reuse existing hosted metadata.
+        from .config import load_config
+        config = load_config(project)
+        return f"{config.github.owner}/{config.github.repo}".casefold() if config.github.owner and config.github.repo else None
+
+    def creation_guard(record: TaskRecord, branch: str | None, expected_repository: str | None, *, reserve: bool = False) -> str | None:
+        from . import exact_delivery
+        from .delivery_state import reserve_pr_creation, reserved_pr_branch
+        database = project / ".stagemesh" / "stagemesh.sqlite3"
+        if not database.is_file():
+            if reserve:
+                raise RuntimeError("pr_creation_store_missing")
+            return None  # Read-only reuse of an existing PR needs no new write intent.
+        delivery_store = Store(database)
+        try:
+            current_repository = repository()
+            if current_repository != expected_repository:
+                raise RuntimeError("pr_creation_authority_changed")
+            if current_repository is None:
+                raise RuntimeError("pr_creation_repository_missing")
+            policy = exact_delivery.prepare_publication(
+                delivery_store, record.task_id, str(record.integrated_candidate), base, project,
+            )
+            identity = {"task_id": record.task_id, "repository": current_repository,
+                        "base": base, "candidate_sha": record.integrated_candidate,
+                        "policy_digest": exact_delivery.digest(policy) if policy is not None else None}
+            if branch is not None:
+                identity["head_ref"] = branch
+            if reserve:
+                return reserve_pr_creation(delivery_store, identity)
+            return reserved_pr_branch(delivery_store, identity)
+        finally:
+            delivery_store.close()
+
+    def lookup(branch: str, repo_args: tuple[str, ...]) -> list[dict]:
+        from .exact_delivery import _unique_object
+
+        values = json.loads(run("gh", "pr", "list", *repo_args, "--state", "all", "--head", branch,
+                                "--json", "url,state,headRefOid,baseRefName,headRefName,isCrossRepository"),
+                            object_pairs_hook=_unique_object)
+        if not isinstance(values, list) or any(not isinstance(pr, dict) for pr in values):
+            raise RuntimeError("PR lookup returned invalid metadata; publication was not repeated")
+        return values
+
+    def exact_existing(prior: list[dict], branch: str, sha: str, repository: str | None) -> str:
+        if len(prior) != 1 or prior[0].get("state") not in {"OPEN", "MERGED"}:
+            raise RuntimeError("existing task PR is missing, closed or ambiguous; publication was not repeated")
+        pr = prior[0]
+        if pr.get("headRefOid") != sha or pr.get("baseRefName") != base:
+            raise RuntimeError("existing task PR head or base differs from the verified candidate")
+        if not _pr_matches_destination(pr, branch, repository):
+            raise RuntimeError("existing task PR does not match the verified repository and branch")
+        return pr["url"]
+
     def open_pr(record: TaskRecord) -> str:
         sha = record.integrated_candidate
         if not sha:
             raise RuntimeError("no integrated candidate to open a PR for")
         verify_objective(record)
+        if deadline is not None and deadline <= clock():
+            raise RuntimeError("window deadline reached before PR publication command")
+        target_repository = repository()
+        repo_args = ("--repo", f"github.com/{target_repository}") if target_repository is not None else ()
+        reserved_branch = creation_guard(record, None, target_repository)
+        if reserved_branch is not None:
+            prior = lookup(reserved_branch, repo_args)
+            verify_objective(record)
+            if creation_guard(record, reserved_branch, target_repository) is None or not prior:
+                raise RuntimeError("pr_creation_outcome_unknown: retained intent has no exact hosted PR observation")
+            return exact_existing(prior, reserved_branch, sha, target_repository)
         branch = f"wave/task-{record.task_id}"
         existing = execute("git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
         if existing.returncode == 0 and existing.stdout.strip() != sha:
@@ -1147,14 +1258,12 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
             existing = execute("git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
             if existing.returncode == 0 and existing.stdout.strip() != sha:
                 raise RuntimeError("existing fallback branch differs from the verified candidate; publication was not repeated")
-        prior = json.loads(run("gh", "pr", "list", "--state", "all", "--head", branch,
-                               "--json", "url,state,headRefOid,baseRefName"))
+        prior = lookup(branch, repo_args)
         # A merged PR can outlive its deleted local branch. Preserve it and publish
         # a later verified candidate separately, just as for a retained old ref.
-        if (branch == f"wave/task-{record.task_id}" and isinstance(prior, list) and len(prior) == 1
-                and isinstance(prior[0], dict) and prior[0].get("state") == "MERGED"
-                and prior[0].get("baseRefName") == base and isinstance(prior[0].get("url"), str)
-                and prior[0]["url"] and isinstance(prior[0].get("headRefOid"), str)
+        if (branch == f"wave/task-{record.task_id}" and len(prior) == 1 and prior[0].get("state") == "MERGED"
+                and prior[0].get("baseRefName") == base and _pr_matches_destination(prior[0], branch, target_repository)
+                and isinstance(prior[0].get("headRefOid"), str)
                 and len(prior[0]["headRefOid"]) == 40
                 and all(c in "0123456789abcdef" for c in prior[0]["headRefOid"])
                 and prior[0]["headRefOid"] != sha):
@@ -1162,27 +1271,29 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
             existing = execute("git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
             if existing.returncode == 0 and existing.stdout.strip() != sha:
                 raise RuntimeError("existing fallback branch differs from the verified candidate; publication was not repeated")
-            prior = json.loads(run("gh", "pr", "list", "--state", "all", "--head", branch,
-                                   "--json", "url,state,headRefOid,baseRefName"))
-        if not isinstance(prior, list) or any(not isinstance(pr, dict) for pr in prior):
-            raise RuntimeError("PR lookup returned invalid metadata; publication was not repeated")
+            prior = lookup(branch, repo_args)
+        verify_objective(record)
+        consumed = creation_guard(record, branch, target_repository)
         if prior:
-            opened = [pr for pr in prior if pr.get("state") == "OPEN"]
-            reusable = opened if opened else [pr for pr in prior if pr.get("state") == "MERGED"]
-            if len(reusable) != 1:
-                raise RuntimeError("existing task PR is closed or ambiguous; publication was not repeated")
-            pr = reusable[0]
-            if pr.get("headRefOid") != sha or pr.get("baseRefName") != base:
-                raise RuntimeError("existing task PR head or base differs from the verified candidate")
-            if not isinstance(pr.get("url"), str) or not pr["url"]:
-                raise RuntimeError("existing task PR has no valid URL")
+            url = exact_existing(prior, branch, sha, target_repository)
             verify_objective(record)
-            return pr["url"]
+            return url
+        if consumed:
+            raise RuntimeError("pr_creation_outcome_unknown: retained intent has no exact hosted PR observation")
+        if target_repository is None:
+            raise RuntimeError("pr_creation_repository_missing")
+        destination = _publication_push_destination(target_repository, execute)
         if existing.returncode != 0:
             verify_objective(record)
             run("git", "branch", branch, sha)
         verify_objective(record)
-        run("git", "push", "-u", "origin", branch)
+        if creation_guard(record, branch, target_repository):
+            raise RuntimeError("pr_creation_outcome_unknown: retained intent has no exact hosted PR observation")
+        if _publication_push_destination(target_repository, execute) != destination:
+            raise RuntimeError("pr_creation_remote_invalid: destination changed before push")
+        # Concurrent pushes use the same immutable SHA without force. A restarted
+        # caller with an unresolved PR creation intent stops before reaching here.
+        run("git", "push", destination, f"{sha}:refs/heads/{branch}")
         commits = run("git", "rev-list", "--reverse", f"origin/{base}..{sha}").splitlines()
         body = "\n".join(
             [
@@ -1196,7 +1307,36 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
             ]
         )
         verify_objective(record)
-        return run("gh", "pr", "create", "--base", base, "--head", branch, "--title", f"{record.title} (task {record.task_id})", "--body", body)
+        if _publication_push_destination(target_repository, execute) != destination:
+            raise RuntimeError("pr_creation_remote_invalid: destination changed before PR creation")
+        prior = lookup(branch, repo_args)
+        verify_objective(record)
+        if prior:
+            creation_guard(record, branch, target_repository)
+            return exact_existing(prior, branch, sha, target_repository)
+        intent_id = creation_guard(record, branch, target_repository, reserve=True)
+        if intent_id is None:
+            raise RuntimeError("pr_creation_intent_missing")
+
+        def record_no_start(reason: str) -> None:
+            from .delivery_state import record_pr_creation_not_started
+
+            delivery_store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+            try:
+                record_pr_creation_not_started(delivery_store, record.task_id, intent_id, reason)
+            finally:
+                delivery_store.close()
+
+        created_url = execute("gh", "pr", "create", *repo_args, "--base", base, "--head", branch,
+                              "--title", f"{record.title} (task {record.task_id})", "--body", body,
+                              not_started=record_no_start).stdout.strip()
+        url = exact_existing(lookup(branch, repo_args), branch, sha, target_repository)
+        if url != created_url:
+            raise RuntimeError("created PR does not match exact hosted metadata")
+        verify_objective(record)
+        if not creation_guard(record, branch, target_repository):
+            raise RuntimeError("pr_creation_intent_missing")
+        return url
 
     open_pr.set_deadline = set_deadline
     open_pr.base = base
