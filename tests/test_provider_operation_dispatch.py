@@ -73,6 +73,60 @@ def test_readiness_invalidation_after_reservation_is_proved_not_started(tmp_path
         rig.store.close()
 
 
+@pytest.mark.parametrize("runtime", [False, True])
+def test_executable_change_during_workspace_binding_is_proved_not_started(tmp_path, monkeypatch, runtime):
+    import os
+    from contextlib import closing
+
+    from stagemesh.execution import SubprocessExecutor
+    from stagemesh.persistence import Store
+    from stagemesh.workspace_guard import WorkspaceLease
+
+    rig = Rig(tmp_path, {"first": "ok"})
+    bind_inputs(monkeypatch, rig, readiness=False)
+    adapter = rig.pool.adapters["first"]
+    executable = tmp_path / "synthetic-provider.exe"
+    executable.write_bytes(b"original fixture")
+    executable.chmod(0o755)
+    before = executable.stat()
+    command = (str(executable), *adapter.command[1:])
+    executor = (
+        providers.RuntimeCommandAdapter(adapter.name, command, adapter.capabilities)
+        if runtime else SubprocessExecutor(command, name=adapter.name)
+    )
+    receipt = _dispatch_receipt(rig.store, executor)
+    assert receipt["command_fingerprints"]["code"]
+    bind = WorkspaceLease.bind_before_launch
+    popen = providers.subprocess.Popen
+
+    def replace_after_bind(lease, execution_id):
+        bound = bind(lease, execution_id)
+        assert execution_id is not None
+        executable.write_bytes(b"modified fixture")
+        os.utime(executable, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return bound
+
+    def forbid_provider_launch(argv, *args, **kwargs):
+        if argv[0] == str(executable):
+            pytest.fail("changed executable reached the provider launch boundary")
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(WorkspaceLease, "bind_before_launch", replace_after_bind)
+    monkeypatch.setattr(providers.subprocess, "Popen", forbid_provider_launch)
+    try:
+        result = executor.run(rig.store, TASK, None, rig.project)
+        assert result.failure_reason == "provider_qualification_command_changed"
+        with closing(Store(rig.store.db_path)) as reopened:
+            intent, terminal = provider_operations._history(reopened)
+            assert terminal["intent_digest"] == intent["digest"]
+            assert terminal["status"] == "NOT_STARTED"
+            assert reopened.execution_process_identity(intent["execution_id"]).pid is None
+            assert not list(reopened.task_audit_events("provider.dispatch_qualification", TASK))
+            assert provider_operations.recovery_problem(reopened, task_id=TASK) is None
+    finally:
+        rig.store.close()
+
+
 @pytest.mark.parametrize('runtime', [False, True])
 def test_workspace_binding_refusal_after_reservation_is_proved_not_started(tmp_path, monkeypatch, runtime):
     from contextlib import closing
@@ -107,6 +161,7 @@ def test_workspace_binding_refusal_after_reservation_is_proved_not_started(tmp_p
             assert terminal['intent_digest'] == intent['digest']
             assert (terminal['status'], terminal['result']) == ('NOT_STARTED', EXTERNAL_WORKSPACE_MUTATION)
             assert reopened.execution_process_identity(intent['execution_id']).pid is None
+            assert not list(reopened.task_audit_events('provider.dispatch_qualification', TASK))
             assert provider_operations.recovery_problem(reopened, task_id=TASK) is None
     finally:
         rig.store.close()

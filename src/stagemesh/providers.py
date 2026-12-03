@@ -491,8 +491,14 @@ class RuntimeCommandAdapter:
                     ttl = load_config(project).live_acceptance_ttl_seconds
                     require_dispatch_readiness(store, self.name, "code", adapter=self, ttl_seconds=ttl, launch_cwd=run_path)
                     operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
+                bound_execution_id = lease.bind_before_launch(operation.execution_id if operation is not None else None)
+                if operation is not None:
                     proof = record_dispatch_qualification(store, operation, adapter=self, capability="code", ttl_seconds=ttl, launch_cwd=run_path)
                     launch_command = [proof["launch_executable"], *command[1:]]
+            except WorkspaceMutation:
+                if operation is not None:
+                    provider_operations.cancel_unstarted(store, operation, result=EXTERNAL_WORKSPACE_MUTATION)
+                raise
             except provider_operations.OperationRefusal as exc:
                 if operation is not None:
                     store.add_audit_event("provider.dispatch_qualification_refused", {
@@ -501,12 +507,6 @@ class RuntimeCommandAdapter:
                     provider_operations.cancel_unstarted(store, operation, result="provider_unavailable")
                 return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=exc.code,
                     capacity_failure=exc.code.startswith("provider_qualification_"))
-            try:
-                bound_execution_id = lease.bind_before_launch(operation.execution_id if operation is not None else None)
-            except WorkspaceMutation:
-                if operation is not None:
-                    provider_operations.cancel_unstarted(store, operation, result=EXTERNAL_WORKSPACE_MUTATION)
-                raise
             try:
                 attempt_proc, temporary_settings = _launch_provider_process(
                     launch_command,
