@@ -15,7 +15,7 @@ TASK_ID = "journey-1"
 
 
 def run(command: list[str], cwd: Path, *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, cwd=cwd, text=True, capture_output=True, check=False, timeout=timeout)
+    return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False, timeout=timeout)
 
 
 def git(cwd: Path, *args: str) -> str:
