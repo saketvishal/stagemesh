@@ -15,9 +15,14 @@ from .audit import record_audit
 from .auto_plan import cached_state, task_labels
 from .domain import Stage
 from .task_sources import (
+    ConfiguredGitHubTaskSource,
     LocalBacklogSource,
+    SourceRefreshBusy,
+    discover_github_for_admission,
+    publish_github_source_outage,
+    publish_source_snapshot,
     reconcile_project_spec_dependencies,
-    sync_source,
+    source_refresh_lock,
     task_sources_from_config,
 )
 
@@ -260,20 +265,29 @@ def attach(store, project: Path, config, scope, *, integration_ref: str | None =
         store.selection_fresh = False
         discovered = []
         try:
-            sources = [LocalBacklogSource(project / ".stagemesh/backlog.json"), *task_sources_from_config(config)]
-            for source in sources:
-                tasks = source.discover()
-                if getattr(source, "last_status", "OK") != "OK":
-                    raise ScopeError(f"source sync failed: {source.name} ({source.last_status}); cached labels cannot authorize work")
-                if hasattr(source, "source") and scope.label:
-                    store.selection_catalog = label_catalog(source.source)
-                discovered.extend(tasks)
-            # Publish only after every configured source was read successfully.
-            discovered = reconcile_project_spec_dependencies(discovered, project, integration_ref)
-            sync_source(store, discovered, preserve_existing_dependencies=True)
+            with source_refresh_lock(store):
+                sources = [LocalBacklogSource(project / ".stagemesh/backlog.json"), *task_sources_from_config(config)]
+                for source in sources:
+                    if isinstance(source, ConfiguredGitHubTaskSource):
+                        tasks, unavailable = discover_github_for_admission(source)
+                        if unavailable is not None:
+                            publish_github_source_outage(store, unavailable)
+                            raise ScopeError(f"{unavailable}; cached labels cannot authorize work")
+                    else:
+                        tasks = source.discover()
+                        if getattr(source, "last_status", "OK") != "OK":
+                            raise ScopeError(f"source sync failed: {source.name} ({source.last_status}); cached labels cannot authorize work")
+                    if hasattr(source, "source") and scope.label:
+                        store.selection_catalog = label_catalog(source.source)
+                    discovered.extend(tasks)
+                # Publish only after every configured source was read successfully.
+                discovered = reconcile_project_spec_dependencies(discovered, project, integration_ref)
+                publish_source_snapshot(store, discovered, preserve_existing_dependencies=True)
             store.selection_seen = {(task.source, task.source_id) for task in discovered}
             store.selection_discovered = discovered
             store.selection_fresh = True
+        except SourceRefreshBusy as exc:
+            raise ScopeError(f"{exc.code}: {exc}") from exc
         except Exception as exc:
             raise ScopeError(f"scoped source refresh refused: {exc}") from exc
 
@@ -295,7 +309,8 @@ def parent_problem(store, scope, source_objective, *, drain=False):
     parent = store.source_state("github", source_objective)
     labels = {str(x).casefold() for x in parent.get("labels", [])}
     if (not store.selection_fresh or ("github", source_objective) not in store.selection_seen
-            or parent.get("state") != "OPEN" or "admission_pending" in parent or parent.get("validation_errors")):
+            or parent.get("state") != "OPEN" or "admission_pending" in parent
+            or "source_unavailable" in parent or parent.get("validation_errors")):
         return "objective parent source is closed, stale, invalid or unavailable"
     if labels & {"stagemesh:deferred", "stagemesh:blocked", "status:blocked", "status:remediating"}:
         return "objective parent is blocked or deferred"

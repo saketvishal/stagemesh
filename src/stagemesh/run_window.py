@@ -366,6 +366,11 @@ def _actionable_source_reason(state: dict[str, Any], reason: str) -> str:
     """Turn an internal source refusal into a plain reason plus a safe next action."""
     if reason == "source synchronization incomplete":
         return "GitHub issue eligibility was not fully synchronized; next: rerun stagemesh init, then rerun stagemesh run-window"
+    if reason == "source unavailable":
+        detail = state.get("source_unavailable")
+        if not isinstance(detail, str) or not detail:
+            detail = "GitHub task source unavailable"
+        return f"{detail}; next: rerun stagemesh run-window after the source is available"
     if reason == "source closed" or str(state.get("state", "")).upper() == "CLOSED":
         return "GitHub issue is closed"
     if reason == "source contract declares BLOCKED":
@@ -1035,6 +1040,13 @@ def _task_source_still_actionable(store: Store | None, task_id: str) -> bool:
     return str(state.get("state", "")).upper() != "CLOSED"
 
 
+_HUMAN_DECISION_PREFIX = f"{BlockKind.HUMAN_DECISION.value}:"
+_HUMAN_DECISION_ACTION = "stagemesh doctor  # tasks {} need a design decision"
+_EXTERNAL_EVIDENCE_ACTION = "stagemesh doctor  # tasks {} are waiting for external evidence; implementation will not be rerun"
+_UNEXPLAINED_BLOCK_ACTION = "stagemesh doctor  # selected-scope task(s) {} are blocked without a recoverable recorded cause"
+_SOURCE_BLOCK_ACTION = "selected task(s) {} are held by their GitHub issue contracts; see the declared reasons above"
+
+
 def next_command(report: WindowReport, store: Store | None = None) -> str:
     if report.options.auto_merge_ff and report.stop_reason:
         return "stagemesh doctor  # fast-forward delivery stopped; published work is retained"
@@ -1083,7 +1095,7 @@ def next_command(report: WindowReport, store: Store | None = None) -> str:
         )
     ]
     if decisions:
-        return "stagemesh doctor  # tasks " + ", ".join(t.task_id for t in decisions) + " need a design decision"
+        return _HUMAN_DECISION_ACTION.format(", ".join(t.task_id for t in decisions))
     planning_decisions = [
         t.task_id
         for t in actionable
@@ -1154,22 +1166,14 @@ def next_command(report: WindowReport, store: Store | None = None) -> str:
             "implementation will not be rerun"
         )
     if external_evidence_blocks:
-        return (
-            "stagemesh doctor  # tasks "
-            + ", ".join(external_evidence_blocks)
-            + " are waiting for external evidence; implementation will not be rerun"
-        )
+        return _EXTERNAL_EVIDENCE_ACTION.format(", ".join(external_evidence_blocks))
     unexplained_blocks = [
         task_id
         for task_id, left_alone in report.not_selected.items()
         if left_alone.startswith("blocked with no recorded cause")
     ]
     if unexplained_blocks:
-        return (
-            "stagemesh doctor  # selected-scope task(s) "
-            + ", ".join(sorted(unexplained_blocks, key=_task_sort_key))
-            + " are blocked without a recoverable recorded cause"
-        )
+        return _UNEXPLAINED_BLOCK_ACTION.format(", ".join(sorted(unexplained_blocks, key=_task_sort_key)))
     actions = {
         reason.split("; next: ", 1)[1]
         for reason in report.not_selected.values()
@@ -1184,10 +1188,13 @@ def next_command(report: WindowReport, store: Store | None = None) -> str:
         if reason.startswith("source contract declares BLOCKED")
     ]
     if source_blocks:
-        return (
-            "selected task(s) " + ", ".join(sorted(source_blocks, key=_task_sort_key))
-            + " are held by their GitHub issue contracts; see the declared reasons above"
-        )
+        return _SOURCE_BLOCK_ACTION.format(", ".join(sorted(source_blocks, key=_task_sort_key)))
+    held_decisions = [
+        task_id for task_id, reason in report.not_selected.items()
+        if reason.startswith(_HUMAN_DECISION_PREFIX) and _task_source_still_actionable(store, task_id)
+    ]
+    if held_decisions:
+        return _HUMAN_DECISION_ACTION.format(", ".join(sorted(held_decisions, key=_task_sort_key)))
     return "nothing to do: no eligible work left"
 
 
@@ -1558,6 +1565,26 @@ def run_window(
         except Exception as exc:  # noqa: BLE001 - a follow-up problem is reported, never allowed to hide the window's result
             report.follow_ups = [{"state": "error", "reason": f"{type(exc).__name__}: {exc}"}]
 
+    def refresh_admission_sources() -> bool:
+        from .selection_scope import ScopeError, refresh
+        from .task_sources import SourceRefreshBusy, refresh_unscoped_sources, task_sources_from_config
+
+        try:
+            if getattr(store, "selection_scope", None):
+                refresh(store)
+            else:
+                refresh_unscoped_sources(
+                    store, project, task_sources_from_config(config),
+                    preserve_existing_dependencies=True, integration_ref=base_ref,
+                )
+        except ScopeError as exc:
+            report.stop_reason = str(exc)
+        except SourceRefreshBusy as exc:
+            report.stop_reason = f"{exc.code}: {exc}"
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            report.stop_reason = f"source_refresh_incomplete: source refresh incomplete ({type(exc).__name__}); no new work admitted"
+        return report.stop_reason is None
+
     try:
         if active_landing_recovery:
             accept_recovery(merge_pr.resume_recovery(deadline, hooks, options))
@@ -1574,12 +1601,6 @@ def run_window(
             report.merged_prs[-1]["resumed"] = True
             attempted.add(pending_record.task_id)
         while report.stop_reason is None:
-            from .selection_scope import ScopeError, refresh
-            try:
-                refresh(store)
-            except ScopeError as exc:
-                report.stop_reason = str(exc)
-                break
             if control.blocks_admission():
                 report.stop_reason = "queue admission " + control.state_label()
                 break
@@ -1591,6 +1612,9 @@ def run_window(
                 report.stop_reason = f"provider-call budget reached for this window ({window_budget.detail}; limit {window_budget.limit}); work is preserved"
                 break
             room = options.max_tasks - len(attempted) + len(resume)
+            source_version = store.conn.execute("PRAGMA data_version").fetchone()[0]
+            if room > 0 and not refresh_admission_sources():
+                break
             # Fill the bounded wave with compatible work, not merely the first
             # N queue entries that the wave would then have to serialize.
             def planned_baseline(task_id: str) -> str | None:
@@ -1610,22 +1634,6 @@ def run_window(
             if len(attempted) >= options.max_tasks and not continuing:
                 report.task_limit_reached = True
                 break
-            if room - len(continuing) > 0 and not getattr(store, "selection_scope", None):
-                try:
-                    from .task_sources import (
-                        LocalBacklogSource,
-                        reconcile_project_spec_dependencies,
-                        sync_source,
-                        task_sources_from_config,
-                    )
-                    backlog = project / ".stagemesh" / "backlog.json"
-                    if backlog.is_file():
-                        sync_source(store, LocalBacklogSource(backlog).discover(), preserve_existing_dependencies=True)
-                    for source in task_sources_from_config(config):
-                        discovered = reconcile_project_spec_dependencies(source.discover(), project, base_ref)
-                        sync_source(store, discovered, preserve_existing_dependencies=True)
-                except Exception:  # noqa: BLE001, S110 - best-effort refresh; selection below retains prior trusted state
-                    pass
             fresh, skipped = (
                 select_tasks(
                     store,
@@ -1668,16 +1676,18 @@ def run_window(
                     report.reentered.append(entry)
                 report.not_selected.pop(task_id, None)
             before = {task_id: progress_state(store, task_id) for task_id in batch}
-
             def admit_ready(*, fresh=fresh, batch=batch, before=before, planning_block=planning_block) -> list[str]:
-                try:
-                    refresh(store)
-                except ScopeError as exc:
-                    report.stop_reason = str(exc)
-                    return []
+                nonlocal source_version
                 remaining = options.max_tasks - len(attempted) - len(fresh)
                 if remaining <= 0:
                     return []
+                # Workers write through other connections. Reuse the refresh on
+                # an immediate repeat of this callback with no intervening commit.
+                version = store.conn.execute("PRAGMA data_version").fetchone()[0]
+                if getattr(store, "selection_scope", None) or version != source_version:
+                    if not refresh_admission_sources():
+                        return []
+                    source_version = version
                 added, reasons = select_tasks(
                     store, attempted=attempted | set(resume) | set(fresh), limit=remaining,
                     only=options.tasks, fingerprint=fingerprint, project=project, required_label=options.required_label,
@@ -2004,23 +2014,68 @@ def _format_scope_summary(scope: dict[str, Any]) -> str:
     return summary
 
 
-def _format_task_ids(task_ids: list[str], *, limit: int = 8) -> str:
+_COMPACT_EXCLUSION_ID_LIMIT = 8
+
+
+def _format_task_ids(task_ids: list[str], *, limit: int = _COMPACT_EXCLUSION_ID_LIMIT) -> str:
     shown = task_ids[:limit]
     rendered = ", ".join(shown)
     remaining = len(task_ids) - len(shown)
     return rendered + (f", ... (+{remaining} more)" if remaining else "")
 
 
-def format_left_alone(not_selected: dict[str, str]) -> str:
-    """Compact same-reason task exclusions for human output."""
+def format_left_alone(not_selected: dict[str, str], *, verbose: bool = True) -> str:
+    """Show all grouped exclusions or a short summary of actionable exclusions."""
     ordered = sorted(not_selected.items(), key=lambda kv: _task_sort_key(kv[0]))
-    return "left alone: " + "; ".join(
-        f"{_format_task_ids(entry['tasks'])} ({entry['reason']})"
-        for entry in consolidate_blockers(ordered, exact=True)
-    )
+    if verbose:
+        return "left alone: " + "; ".join(
+            f"{', '.join(entry['tasks'])} ({entry['reason']})"
+            for entry in consolidate_blockers(ordered, exact=True)
+        )
+    actionable = [
+        (task_id, reason) for task_id, reason in ordered
+        if "; next: " in reason or reason.startswith((
+            _HUMAN_DECISION_PREFIX, "BLOCKED_EXTERNAL_DEPENDENCY:", "source contract declares BLOCKED",
+            "blocked with no recorded cause",
+        ))
+    ]
+    groups = consolidate_blockers(actionable, exact=True)
+    groups.sort(key=lambda group: (
+        not group["reason"].startswith(_HUMAN_DECISION_PREFIX), "; next: " not in group["reason"],
+    ))
+    displayed = groups[:2]
+    lines = [f"left alone: {len(not_selected)} task(s)"]
+    lines.extend(f"  {_format_task_ids(group['tasks'])}: {group['reason']}" for group in displayed)
+    if len(not_selected) > sum(min(group["count"], _COMPACT_EXCLUSION_ID_LIMIT) for group in displayed):
+        lines.append("  full exclusions: use --verbose or --json")
+    return "\n".join(lines)
 
 
-def format_window_report(report: WindowReport) -> str:
+def format_window_checks(
+    checks: list[Check], *, verbose: bool, next_command: str = "",
+) -> list[str]:
+    lines = []
+    for check in checks:
+        stale_override = check.ok and check.name == "runtime" and bool(check.fix)
+        if not verbose and check.ok and not stale_override:
+            continue
+        status = "warn" if stale_override else "ok" if check.ok else "FAIL" if check.fatal else "warn"
+        lines.append(f"[{status}] {check.name}: {check.detail}")
+        if not verbose and check.fix and check.fix != next_command:
+            lines.append(f"  fix: {check.fix}")
+    return lines
+
+
+def _format_compact_next_command(command: str) -> str:
+    for action in (_HUMAN_DECISION_ACTION, _EXTERNAL_EVIDENCE_ACTION, _UNEXPLAINED_BLOCK_ACTION, _SOURCE_BLOCK_ACTION):
+        prefix, suffix = action.split("{}")
+        if command.startswith(prefix) and command.endswith(suffix):
+            task_ids = command.removeprefix(prefix).removesuffix(suffix).split(", ")
+            return action.format(_format_task_ids(task_ids))
+    return command
+
+
+def format_window_report(report: WindowReport, *, verbose: bool = True) -> str:
     verdict = "REFUSED TO START" if report.refused else "OK" if report.ok else "STOPPED"
     minutes = max(0.0, report.finished_at - report.started_at) / 60
     lines = [f"run window {report.window_id}: {verdict} ({minutes:.1f} min of {report.options.duration_seconds / 60:.0f}, mode {report.options.integration_mode}, ci-mode {report.options.ci_mode})"]
@@ -2036,13 +2091,21 @@ def format_window_report(report: WindowReport) -> str:
         lines.append("  ended: attempted work is blocked; see the task reason and next action")
     elif any(reason.startswith("BLOCKED_EXTERNAL_DEPENDENCY:") for reason in report.not_selected.values()):
         lines.append("  ended: selected work is blocked on external evidence; see the task reason and next action")
+    elif any(reason.startswith(_HUMAN_DECISION_PREFIX) for reason in report.not_selected.values()):
+        lines.append("  ended: selected work needs an operator decision")
     else:
         lines.append("  ended: no eligible work left")
-    lines.append("preflight:")
-    lines += [f"  [{'ok' if c.ok else 'FAIL' if c.fatal else 'warn'}] {c.name}: {c.detail}" for c in report.preflight]
+    checks = format_window_checks(report.preflight, verbose=verbose, next_command=report.next_command)
+    if checks or verbose:
+        lines.append("preflight:")
+        lines.extend(f"  {check}" for check in checks)
     if report.recovered:
-        lines.append("recovered dead executions: " + ", ".join(f"{r['execution_id']} (task {r['task_id']}: {r['action']})" for r in report.recovered))
-    if report.waves:
+        recovered = (
+            ", ".join(f"{r['execution_id']} (task {r['task_id']}: {r['action']})" for r in report.recovered)
+            if verbose else str(len(report.recovered))
+        )
+        lines.append("recovered dead executions: " + recovered)
+    if verbose and report.waves:
         coding_peak = max(wave.capacity.get("peak_coding", 0) for wave in report.waves)
         verification_peak = max(wave.capacity.get("peak_verification", 0) for wave in report.waves)
         lines.append(f"capacity: coding target {report.options.concurrency}, peak {coding_peak}; "
@@ -2051,13 +2114,15 @@ def format_window_report(report: WindowReport) -> str:
     lines.append(f"what ran: {len(report.tasks)} task(s)" + (" - " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) if counts else ""))
     for task in report.tasks:
         landing = {"pr_opened": " -> PR opened", "locally_integrated": " -> integrated locally", "staged_not_published": " -> staged, no PR", "pr_failed": " -> PR NOT opened", "fast_forward_merged": " -> fast-forward merged"}.get(task.landing or "", "")
-        lines.append(f"  {task.task_id}: {task.outcome}{landing} - {task.title}")
-        lines.append(
-            f"      bounded work: {task.runs} wave run(s), {task.child_steps} child step(s)"
-            + (f", step limit {task.step_limit}" if task.step_limit is not None else "")
-            + (f", state {task.step_budget_state}" if task.step_budget_state else "")
-        )
-        capability_report = report.capability_usage.get(task.task_id) or {}
+        stopped = f" ({task.stop_reason})" if not verbose and task.stop_reason and task.outcome != "done" else ""
+        lines.append(f"  {task.task_id}: {task.outcome}{stopped}{landing} - {task.title}")
+        if verbose:
+            lines.append(
+                f"      bounded work: {task.runs} wave run(s), {task.child_steps} child step(s)"
+                + (f", step limit {task.step_limit}" if task.step_limit is not None else "")
+                + (f", state {task.step_budget_state}" if task.step_budget_state else "")
+            )
+        capability_report = (report.capability_usage.get(task.task_id) or {}) if verbose else {}
         if capability_report.get("status") == "available":
             capability_rows = capability_report.get("capabilities") or []
             requested = capability_report.get("requested") or []
@@ -2084,7 +2149,7 @@ def format_window_report(report: WindowReport) -> str:
             lines.append(f"      {task.pr_url}")
         if task.pr_error:
             lines.append(f"      PR error: {task.pr_error}")
-    for entry in report.reentered:
+    for entry in report.reentered if verbose else ():
         attempt = entry.get("attempt")
         total = entry.get("of")
         budget = f" (attempt {attempt} of {total})" if attempt is not None and total is not None else ""
@@ -2095,7 +2160,7 @@ def format_window_report(report: WindowReport) -> str:
     for entry in report.continued:
         lines.append(f"  resumed {entry['task_id']} after the step cap (run {entry['attempt'] + 1}): stage {entry['stage']}, candidate {str(entry['candidate_sha'])[:7]}")
     if report.not_selected:
-        lines.append(format_left_alone(report.not_selected))
+        lines.append(format_left_alone(report.not_selected, verbose=verbose))
     for entry in report.follow_ups:
         if entry.get("state") in ("registered", "existing"):
             where = "scheduled" if entry.get("scheduled") else "NOT scheduled (" + str(entry.get("reason", "")) + ")"
@@ -2106,7 +2171,7 @@ def format_window_report(report: WindowReport) -> str:
         lines.append("fast-forward merged: " + ", ".join("#" + str(item["pr"]) for item in report.merged_prs))
     if report.batch_results:
         lines.append(f"batched CI: {report.duplicate_runs_avoided} duplicate run(s) avoided; {report.ci_wait_seconds:.1f}s spent waiting for CI")
-        for batch in report.batch_results:
+        for batch in report.batch_results if verbose else ():
             lines.append(
                 f"  batch {batch.get('batch_id', '-')}: {len(batch.get('task_ids', []))} task(s) "
                 f"({', '.join(batch.get('task_ids', []))}) combined candidate {str(batch.get('combined_sha', ''))[:7]} -> {batch.get('status', 'complete')}"
@@ -2114,33 +2179,36 @@ def format_window_report(report: WindowReport) -> str:
     if report.open_wave_prs:
         lines.append("open wave PRs, merge in this order (stacked: each branch carries the ones before it; normal merge commit):")
         lines += [f"  {i}. #{pr['number']} {pr.get('headRefName', '')}{' (this window)' if pr.get('opened_this_window') else ''}: {pr.get('title', '')} {pr.get('url', '')}" for i, pr in enumerate(report.open_wave_prs, 1)]
-    else:
+    elif verbose:
         lines.append("open wave PRs: none")
-    first, last = (report.waves[0], report.waves[-1]) if report.waves else (None, None)
-    if first is not None and last is not None:
+    if verbose and report.waves:
+        first, last = report.waves[0], report.waves[-1]
         lines.append(f"orphan-recovery events: {first.orphan_events_before} -> {last.orphan_events_after}")
         if last.repo_after is not None:
             after = report.final_repo_state or last.repo_after
             lines.append(f"repo: local {after.main_ref} {(after.main_sha or '-')[:7]} vs origin {(after.origin_sha or '-')[:7]}: {after.relation}; main moved: {'YES' if report.to_dict()['main_moved'] else 'no'}")
     ready = report.readiness or {}
-    if ready.get("activity"):
-        act = ready["activity"]
-        lines.append(f"left behind: {act['running_executions']} running execution(s), {act['active_claims']} active claim(s)")
-    if ready.get("providers"):
+    activity = ready.get("activity")
+    if activity and (verbose or activity["running_executions"] or activity["active_claims"]):
+        lines.append(f"left behind: {activity['running_executions']} running execution(s), {activity['active_claims']} active claim(s)")
+    if verbose and ready.get("providers"):
         lines.append("provider health:")
         for item in ready["providers"]:
             lines.append("  " + format_provider_health(item))
-    if ready.get("ledger"):
+    if verbose and ready.get("ledger"):
         led = ready["ledger"]
         lines.append(
             f"ledger: {led['done']} done; {led['retired_closed']} retired; {led['retired_ineligible']} parked; "
             f"{led['open']} open, {led['blocked']} blocked, {led['running']} running"
         )
-    if ready.get("needs_decision"):
+    if verbose and ready.get("needs_decision"):
         lines.append("needs a design decision: " + "; ".join(f"{d['task_id']} {d['title']}" for d in ready["needs_decision"]))
     if report.report_error:
         lines.append(f"REPORT ERROR: {report.report_error}")
-    lines.append(f"next: {report.next_command}")
+    elif not verbose and report.options.report_path is not None:
+        lines.append(f"report: {report.options.report_path}")
+    command = report.next_command if verbose else _format_compact_next_command(report.next_command)
+    lines.append(f"next: {command}")
     return "\n".join(lines)
 
 
@@ -2175,6 +2243,7 @@ __all__ = [
     "Check",
     "WindowOptions",
     "WindowReport",
+    "format_window_checks",
     "format_window_report",
     "git_repo_state",
     "next_command",

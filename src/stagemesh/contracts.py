@@ -96,6 +96,7 @@ class ChangeContract:
     forbid_new_imports: bool = False
     agent_policy_exceptions: tuple[str, ...] = ()
     agent_policy_owner: str | None = None
+    scope_manifest_ref: str | None = None
 
     @property
     def gates(self) -> tuple[GateCommand, ...]:
@@ -406,7 +407,44 @@ def parse_contract(payload: dict[str, Any]) -> ChangeContract:
         forbid_new_imports=_optional_bool(payload.get("forbid_new_imports"), "forbid_new_imports", default=False),
         agent_policy_exceptions=_texts(payload.get("agent_policy_exceptions", ()), "agent_policy_exceptions"),
         agent_policy_owner=_optional_text(payload.get("agent_policy_owner"), "agent_policy_owner"),
+        scope_manifest_ref=_optional_text(payload.get("scope_manifest_ref"), "scope_manifest_ref"),
     )
+
+
+def contract_scope_manifest(project: Path, baseline: str, reference: str):
+    """Resolve an operator's exact Git reference through the shared manifest verifier."""
+    from .scope_manifest import ScopeManifestError, read_scope_manifest
+
+    revision, separator, path = reference.partition(":")
+    if not separator:
+        raise ContractError("manifest reference must be an exact COMMIT:PATH")
+    try:
+        manifest = read_scope_manifest(project, revision, baseline, path)
+    except ScopeManifestError as exc:
+        raise ContractError(str(exc)) from exc
+    if manifest.kind != "direct" or path.casefold() in {target.casefold() for target, _ in manifest.files}:
+        raise ContractError("a contract rebind requires a direct manifest that does not grant its own path")
+    return manifest
+
+
+def _manifest_scope_finding(
+    project: Path, baseline: str | None, candidate: str, contract: ChangeContract,
+) -> dict[str, str] | None:
+    from .scoped_validation import candidate_operation_problem
+
+    if contract.scope_manifest_ref is None:
+        return None
+    try:
+        manifest = contract_scope_manifest(project, baseline or "", contract.scope_manifest_ref)
+        expected = dict(manifest.files)
+        if set(expected) != set(_writable_patterns(contract)):
+            raise ContractError("manifest paths differ from the bound write scope")
+    except ContractError as exc:
+        return {"severity": "error", "code": "scope_manifest_invalid", "message": str(exc)}
+    problem = candidate_operation_problem(project, baseline, candidate, expected)
+    if problem is not None:
+        return {"severity": "error", "code": "scope_operation_not_approved", "message": problem}
+    return None
 
 
 def evaluate_contract(
@@ -441,6 +479,8 @@ def evaluate_contract(
             gates=(),
         )
     task_contract = contract
+    if manifest_finding := _manifest_scope_finding(project, baseline_sha, candidate_sha, task_contract):
+        return ContractEvaluation(status="FAILED", changed_files=changed, findings=(manifest_finding,), gates=())
     try:
         from .quality_policy import (
             QualityPolicyError,
@@ -979,7 +1019,7 @@ def _gate_environment(run_dir: Path, gate: GateCommand) -> dict[str, str] | None
 
 def scope_policy_payload(contract: ChangeContract) -> dict[str, Any]:
     """Canonical provider-neutral write policy embedded in a bound task contract."""
-    return {
+    payload = {
         "mode": contract.scope_mode,
         "allowed_write_files": list(contract.allowed_files),
         "allowed_read_files": list(contract.allowed_read_files),
@@ -992,6 +1032,9 @@ def scope_policy_payload(contract: ChangeContract) -> dict[str, Any]:
         "write_enabled": contract.scope_write_enabled,
         "forbid_new_imports": contract.forbid_new_imports,
     }
+    if contract.scope_manifest_ref is not None:
+        payload["manifest_ref"] = contract.scope_manifest_ref
+    return payload
 
 
 def scope_policy_hash(contract: ChangeContract) -> str:
@@ -1412,6 +1455,8 @@ def _contract_payload(contract: ChangeContract) -> dict[str, Any]:
     if contract.agent_policy_exceptions:
         payload["agent_policy_exceptions"] = list(contract.agent_policy_exceptions)
         payload["agent_policy_owner"] = contract.agent_policy_owner
+    if contract.scope_manifest_ref is not None:
+        payload["scope_manifest_ref"] = contract.scope_manifest_ref
     return payload
 
 

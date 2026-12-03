@@ -23,8 +23,8 @@ import stagemesh.cli as cli_module
 from stagemesh.audit import record_audit
 from stagemesh.autonomy.provenance import claim_workspace, load_ownership
 from stagemesh.baseline import analyze_baseline
-from stagemesh.contract_binding import bind_task_contract, contract_for_candidate
-from stagemesh.contracts import CONTRACT_VERSION, ContractError, changed_files
+from stagemesh.contract_binding import ContractRejected, bind_task_contract, contract_for_candidate
+from stagemesh.contracts import CONTRACT_VERSION, ContractError, changed_files, evaluate_contract
 from stagemesh.coordinator import Coordinator, TargetSelection
 from stagemesh.diagnosis import STALE_BASELINE, TOOL_FAILURE_EVENT, VALIDATION_GATE, diagnose
 from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionKind, Stage, TaskStatus
@@ -104,6 +104,296 @@ def frozen_task_with_candidate(tmp_path: Path, contract: dict | None = None):
 
 
 # --- 1. rebind-contract ------------------------------------------------------------------------------------------------------------
+
+
+def test_manifest_rebind_and_named_check_append_are_audited_and_run_on_the_candidate(tmp_path: Path, monkeypatch) -> None:
+    project, store = _setup(tmp_path, DOCS_CONTRACT)
+    try:
+        git = GitWorkspace(project)
+        manifest_path = "docs/reviewed-scope.json"
+        (project / manifest_path).write_text(
+            '{"files":[{"path":"docs/a.md","operation":"modify"},{"path":"docs/new.md","operation":"create"}]}',
+            encoding="utf-8",
+        )
+        baseline = store.set_task_baseline(TASK, git.commit_all("reviewed manifest"))
+        ordinary = bind_task_contract(store, project, TASK, baseline)
+        capabilities = dict(store.task_capability_policy(TASK))
+        source = project / ".stagemesh" / "contracts" / f"{TASK}.json"
+        file_before = source.read_bytes()
+        manifest = f"{baseline}:{manifest_path}"
+        command = ("rebind-contract", "--task", TASK, "--from-manifest", manifest, "--json")
+        code, out, err = cli(project, *command, "--plan")
+        assert code == 0 and json.loads(out)["manifest"] == manifest, (out, err)
+        assert store.task_contract(TASK)["digest"] == ordinary.digest and not events(store, "task.contract_rebound")
+        assert cli(project, *command)[0] == 0
+        scoped = bind_task_contract(store, project, TASK, baseline)
+        assert scoped.contract.allowed_files == ("docs/a.md", "docs/new.md")
+        assert scoped.contract.gates == ordinary.contract.gates
+
+        marker = tmp_path / "candidate-check-ran"
+        extra = {"name": "candidate-doc-check", "command": [
+            PY, "-c", "from pathlib import Path; assert Path('docs/new.md').read_text() == 'candidate'; "
+            f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')",
+        ]}
+        check_file = tmp_path / "required.json"
+        check_file.write_text(json.dumps([extra]), encoding="utf-8")
+        command = ("rebind-contract", "--task", TASK, "--add-required-tests", str(check_file),
+                   "--reason", "Use the reviewed candidate check", "--json")
+        code, out, err = cli(project, *command, "--plan")
+        assert code == 0 and len(json.loads(json.loads(out)["new_canonical_json"])["required_tests"]) == 2, (out, err)
+        assert store.task_contract(TASK)["digest"] == scoped.digest
+        assert cli(project, *command)[0] == 0
+        amended = bind_task_contract(store, project, TASK, baseline)
+        assert [gate.name for gate in amended.contract.gates] == ["docs-static", extra["name"]]
+        assert amended.contract.scope_manifest_ref == manifest
+        assert cli(project, *command)[0] == 0
+        assert source.read_bytes() == file_before
+        assert dict(store.task_capability_policy(TASK)) == capabilities
+        assert [event["operator_action"] for event in events(store, "task.contract_rebound")] == ["REBIND_MANIFEST", "ADD_REQUIRED_TESTS"]
+
+        (project / "docs" / "new.md").write_text("candidate", encoding="utf-8")
+        candidate = git.commit_all("authorized creation")
+        store.add_candidate(TASK, candidate, "fixture", durable_handoff=True)
+        exact = contract_for_candidate(store, TASK, candidate, project)
+        assert exact.digest == amended.digest
+        store.advance_task(TASK, Stage.VALIDATE)
+        assert Validator().validate(store, TASK, candidate, project) is EvidenceStatus.PASSED
+        validation = store.conn.execute("SELECT payload FROM evidence WHERE task_id=? AND kind='VALIDATION'", (TASK,)).fetchone()
+        assert extra["name"] in validation["payload"]
+        assert marker.read_text(encoding="utf-8") == "ran"
+        marker.unlink()
+        (project / "docs" / "a.md").unlink()
+        incorrect = git.commit_all("unapproved deletion")
+        bad = evaluate_contract(project, incorrect, exact.contract, baseline_sha=baseline)
+        assert any(finding["code"] == "scope_operation_not_approved" for finding in bad.findings)
+        assert not bad.gates and not marker.exists()
+        store.add_candidate(TASK, incorrect, "fixture", durable_handoff=True)
+
+        def unexpected_evaluation(*_args, **_kwargs):
+            pytest.fail("a manifest-rejected candidate reached configured or generic validation")
+
+        monkeypatch.setattr("stagemesh.validation.contract_with_current_profile_gates", unexpected_evaluation)
+        monkeypatch.setattr("stagemesh.validation.run_configured_evaluations", unexpected_evaluation)
+        assert Validator().validate(store, TASK, incorrect, project) is EvidenceStatus.FAILED
+        assert store.contract_binding(TASK, incorrect) is None and not marker.exists()
+        assert cli(project, *command)[0] == 2
+    finally:
+        store.close()
+
+
+def test_operator_amendment_preserves_authority_and_rolls_back_on_audit_failure(tmp_path: Path, monkeypatch) -> None:
+    from stagemesh.auto_plan import GENERATED_BY, LEGACY_PYTEST_GATE, refresh_stale_generated_contract
+    from stagemesh.exact_delivery import POLICY_EVENT
+
+    legacy = {**DOCS_CONTRACT, "generated_by": GENERATED_BY, "required_tests": [LEGACY_PYTEST_GATE]}
+    project, store = _setup(tmp_path, legacy)
+    try:
+        baseline = store.set_task_baseline(TASK, head(project))
+        frozen = bind_task_contract(store, project, TASK, baseline)
+        checks = tmp_path / "checks.json"
+        new_check = {"name": "new-focused", "command": [PY, "-c", "pass"]}
+        checks.write_text(json.dumps([new_check]), encoding="utf-8")
+        args = {"add_required_tests": checks, "reason": "Owner-approved check"}
+        store.add_audit_event(POLICY_EVENT, {"task_id": TASK})
+        with pytest.raises(RecoveryRefusal, match="exactly match the current explicit contract"):
+            rebind_contract(store, project, TASK, **args)
+        assert store.task_contract(TASK)["digest"] == frozen.digest
+        write_contract(project, {**legacy, "required_tests": [LEGACY_PYTEST_GATE, new_check]})
+        with monkeypatch.context() as failed:
+            def reject_audit(*_args, **_kwargs):
+                raise RuntimeError("synthetic audit interruption")
+
+            failed.setattr("stagemesh.recovery.record_audit", reject_audit)
+            with pytest.raises(RuntimeError, match="synthetic audit interruption"):
+                rebind_contract(store, project, TASK, **args)
+        assert store.task_contract(TASK)["digest"] == frozen.digest
+        assert not events(store, "task.contract_rebound")
+        amended = rebind_contract(store, project, TASK, **args)
+        assert store.task_contract(TASK)["digest"] == amended["new_digest"]
+        write_contract(project, legacy)
+        monkeypatch.setattr("stagemesh.auto_plan.detect_gates", lambda project: [{"name": "stagemesh-lifecycle-smoke"}])
+        assert refresh_stale_generated_contract(store, project, TASK) is None
+        assert store.task_contract(TASK)["digest"] == amended["new_digest"]
+    finally:
+        store.close()
+
+
+def test_generated_refresh_cannot_overwrite_a_concurrent_named_check_append(tmp_path: Path, monkeypatch) -> None:
+    from stagemesh import auto_plan
+    from stagemesh.persistence import Store
+
+    legacy = {**DOCS_CONTRACT, "generated_by": auto_plan.GENERATED_BY, "required_tests": [auto_plan.LEGACY_PYTEST_GATE]}
+    project, store = _setup(tmp_path, legacy)
+    try:
+        baseline = store.set_task_baseline(TASK, head(project))
+        bind_task_contract(store, project, TASK, baseline)
+        check_file = tmp_path / "approved.json"
+        check_file.write_text(json.dumps([{"name": "operator-check", "command": [PY, "-c", "pass"]}]), encoding="utf-8")
+        source = project / ".stagemesh" / "contracts" / f"{TASK}.json"
+        source_before = source.read_bytes()
+        monkeypatch.setattr(auto_plan, "detect_gates", lambda _project: [
+            {"name": "stagemesh-lifecycle-smoke", "command": [PY, "-c", "pass"]},
+        ])
+        build = auto_plan.build_contract
+        amendments = []
+
+        def append_during_refresh(*args):
+            other = Store(store.db_path)
+            try:
+                amendments.append(rebind_contract(other, project, TASK, add_required_tests=check_file, reason="Approved test"))
+            finally:
+                other.close()
+            return build(*args)
+
+        monkeypatch.setattr(auto_plan, "build_contract", append_during_refresh)
+        assert auto_plan.refresh_stale_generated_contract(store, project, TASK) is None
+        assert len(amendments) == 1 and store.task_contract(TASK)["digest"] == amendments[0]["new_digest"]
+        assert len(events(store, "task.contract_rebound")) == 1
+        assert not events(store, "contract.auto_refreshed")
+        assert source.read_bytes() == source_before
+    finally:
+        store.close()
+
+
+def test_automatic_missing_gate_repair_preserves_audited_named_checks(tmp_path: Path, monkeypatch) -> None:
+    from stagemesh.recovery import auto_rebind_blocked_missing_validation_gates
+
+    project, store = _setup(tmp_path, DOCS_CONTRACT)
+    try:
+        baseline = store.set_task_baseline(TASK, head(project))
+        bind_task_contract(store, project, TASK, baseline)
+        checks = tmp_path / "approved.json"
+        checks.write_text(json.dumps([{"name": "operator-append", "command": [PY, "-c", "pass"]}]), encoding="utf-8")
+        report = rebind_contract(store, project, TASK, add_required_tests=checks, reason="Approved focused test")
+        (project / "docs" / "a.md").write_text("candidate\n", encoding="utf-8")
+        candidate = GitWorkspace(project).commit_all("test candidate")
+        store.add_candidate(TASK, candidate, "fixture", durable_handoff=True)
+        bound = contract_for_candidate(store, TASK, candidate, project)
+        store.advance_task(TASK, Stage.VALIDATE)
+        store.add_evidence(TASK, candidate, EvidenceKind.VALIDATION, EvidenceStatus.FAILED, {
+            **bound.evidence_payload(),
+            "findings": [{"code": "planned_check_missing_command", "message": "a previous planned check was missing"}],
+        })
+        store.block_task(TASK)
+        assert auto_rebind_blocked_missing_validation_gates(store, project, task_id=TASK) == []
+        assert store.task_contract(TASK)["digest"] == report["new_digest"]
+        assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
+        assert events(store, "task.auto_rebind_refused")[-1]["code"] == "operator_checks_changed"
+
+        write_contract(project, {**DOCS_CONTRACT, "required_tests": [
+            *DOCS_CONTRACT["required_tests"],
+            {"name": "operator-append", "command": [PY, "-c", "pass"]},
+            {"name": "newly-available-check", "command": [PY, "-c", "pass"]},
+        ]})
+        recovered, = auto_rebind_blocked_missing_validation_gates(store, project, task_id=TASK)
+        assert recovered["validation"]["status"] == "PASSED"
+        assert events(store, "task.contract_rebound")[-1]["preserved_operator_checks"] is True
+        assert [gate.name for gate in contract_for_candidate(store, TASK, candidate, project).contract.required_tests] == [
+            "docs-static", "operator-append", "newly-available-check",
+        ]
+
+        write_contract(project, DOCS_CONTRACT)
+        with monkeypatch.context() as provider:
+            provider.setenv("STAGEMESH_PROVIDER_PROCESS", "1")
+            with pytest.raises(RecoveryRefusal, match="requires an operator"):
+                rebind_contract(store, project, TASK, force=True, reason="Provider attempted to replace a check binding")
+        intentional = rebind_contract(store, project, TASK, force=True, reason="Owner explicitly replaced the prior named checks")
+        assert intentional["digest_changed"]
+        assert [gate.name for gate in contract_for_candidate(store, TASK, candidate, project).contract.required_tests] == ["docs-static"]
+    finally:
+        store.close()
+
+
+def test_manifest_authority_cannot_be_introduced_from_an_unaudited_contract_file(tmp_path: Path) -> None:
+    project, store = _setup(tmp_path, DOCS_CONTRACT)
+    try:
+        baseline = store.set_task_baseline(TASK, head(project))
+        write_contract(project, {**DOCS_CONTRACT, "scope_manifest_ref": f"{baseline}:docs/scope.json"})
+        with pytest.raises(ContractRejected, match="bind manifest authority"):
+            bind_task_contract(store, project, TASK, baseline)
+        with pytest.raises(RecoveryRefusal, match="audited operator amendment"):
+            rebind_contract(store, project, TASK)
+        assert store.task_contract(TASK) is None
+    finally:
+        store.close()
+
+
+def test_operator_manifest_cannot_expand_atomic_scope_or_follow_a_mutable_revision(tmp_path: Path) -> None:
+    contract = {**DOCS_CONTRACT, "scope_mode": "STRICT", "scope_owner": "owner", "scope_revision": 1,
+                "allowed_files": ["docs/a.md"], "max_changed_files": 1}
+    project, store = _setup(tmp_path, contract)
+    try:
+        source = project / "docs" / "scope.json"
+        source.write_text('{"files":[{"path":"docs/other.md","operation":"create"}]}', encoding="utf-8")
+        baseline = store.set_task_baseline(TASK, GitWorkspace(project).commit_all("reviewed scope"))
+        old = bind_task_contract(store, project, TASK, baseline)
+        with pytest.raises(RecoveryRefusal, match="expand an existing atomic scope"):
+            rebind_contract(store, project, TASK, from_manifest=f"{baseline}:docs/scope.json")
+        with pytest.raises(RecoveryRefusal, match="full lowercase Git object ids"):
+            rebind_contract(store, project, TASK, from_manifest="HEAD:docs/scope.json")
+        assert store.task_contract(TASK)["digest"] == old.digest
+        assert not events(store, "task.contract_rebound")
+    finally:
+        store.close()
+
+
+def test_operator_manifest_requires_workflow_permission_and_serializes_with_dispatch(tmp_path: Path) -> None:
+    from stagemesh.stage_dispatch import stage_dispatch_lock
+
+    project, store = _setup(tmp_path, {**DOCS_CONTRACT, "forbidden_files": [".github/**", ".stagemesh/**"]})
+    try:
+        workflow = project / ".github" / "workflows" / "checks.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: check\n", encoding="utf-8")
+        (project / "docs" / "scope.json").write_text(
+            '{"files":[{"path":".github/workflows/checks.yml","operation":"modify"}]}', encoding="utf-8",
+        )
+        previous = store.set_task_baseline(TASK, head(project))
+        initial = bind_task_contract(store, project, TASK, previous)
+        requested = GitWorkspace(project).commit_all("reviewed workflow scope")
+        reference = f"{requested}:docs/scope.json"
+        with pytest.raises(RecoveryRefusal, match="explicit permission"):
+            rebind_contract(store, project, TASK, from_manifest=reference)
+        with stage_dispatch_lock(store.db_path, TASK).hold("synthetic stage owner"):
+            with pytest.raises(RecoveryRefusal, match="active dispatch"):
+                rebind_contract(store, project, TASK, from_manifest=reference, allow_workflow_modification=True)
+        assert store.task_baseline(TASK) == previous
+        assert store.task_contract(TASK)["digest"] == initial.digest
+        assert not events(store, "task.contract_rebound")
+        report = rebind_contract(store, project, TASK, from_manifest=reference, allow_workflow_modification=True)
+        assert report["new_baseline"] == requested == store.task_baseline(TASK)
+        bound = bind_task_contract(store, project, TASK, requested)
+        assert bound.contract.allowed_files == (".github/workflows/checks.yml",)
+        assert bound.contract.forbidden_files == (".stagemesh/**",)
+        assert bound.contract.gates == initial.contract.gates
+    finally:
+        store.close()
+
+
+def test_operator_can_bind_initial_manifest_and_must_rebind_before_moving_changed_scope(tmp_path: Path) -> None:
+    project, store = _setup(tmp_path, DOCS_CONTRACT)
+    try:
+        git = GitWorkspace(project)
+        path = "docs/scope.json"
+        source = project / path
+        source.write_text('{"files":[{"path":"docs/a.md","operation":"modify"}]}', encoding="utf-8")
+        original = store.set_task_baseline(TASK, git.commit_all("reviewed initial scope"))
+        assert store.task_contract(TASK) is None
+        report = rebind_contract(store, project, TASK, from_manifest=f"{original}:{path}")
+        assert report["old_digest"] is None and store.task_capability_policy(TASK) is not None
+        old = bind_task_contract(store, project, TASK, original)
+
+        source.write_text('{"files":[{"path":"docs/a.md","operation":"delete"}]}', encoding="utf-8")
+        updated = git.commit_all("reviewed revised scope")
+        with pytest.raises(RecoveryRefusal, match="rebind the reviewed scope before advancing"):
+            advance_baseline(store, project, TASK, updated, yes=True)
+        assert store.task_baseline(TASK) == original
+        assert store.task_contract(TASK)["digest"] == old.digest
+        report = rebind_contract(store, project, TASK, from_manifest=f"{updated}:{path}")
+        assert report["new_baseline"] == updated
+        assert bind_task_contract(store, project, TASK, updated).contract.scope_manifest_ref == f"{updated}:{path}"
+    finally:
+        store.close()
 
 
 def test_rebind_repairs_a_hand_edited_contract_version_and_keeps_the_supported_version(tmp_path: Path) -> None:

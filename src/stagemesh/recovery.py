@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .audit import record_audit
-from .auto_plan import outside_label_selector
+from .auto_plan import AutoPlanError, _github_scope, _operator_checks_bound, outside_label_selector, source_file_scope_problem
 from .autonomy.destructive_git import execute_preserved_cleanup
 from .baseline import BaselineAnalysis, analyze_baseline, resolve_integration_ref
 from .capabilities import (
@@ -23,15 +26,21 @@ from .capabilities import (
     task_capability_summary,
 )
 from .config import AdverseReviewPolicy, ConfigValidationError, load_config
-from .contract_binding import contract_for_candidate
+from .concurrency import IntegrationLockTimeout
+from .contract_binding import _require_audited_manifest, contract_for_candidate
 from .contracts import (
     CONTRACT_VERSION,
+    ChangeContract,
     ContractError,
     _invariant_gate,
+    _matches,
+    bind_contract,
     bound_contract_from_record,
     canonical_contract_json,
     changed_files,
     contract_admission_problem,
+    contract_scope_manifest,
+    invariant_gates,
     parse_contract,
     scope_policy_hash,
     scope_policy_payload,
@@ -62,12 +71,14 @@ from .spec_planning import (
     NEXT_RESOLVE_DECISIONS,
     NEXT_REVISE_SPEC,
     NEXT_WRITE_SPEC,
+    PROVIDER_PROCESS_ENV,
     evaluate_planning_gate,
     load_planning_artifacts,
     load_planning_challenge,
     planning_artifact_paths,
     planning_challenge_path,
 )
+from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
 from .timing import format_task_summary, task_timing
 from .validation import Validator
 from .validation_services import (
@@ -201,14 +212,232 @@ def _revalidate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
 # --- rebind-contract -------------------------------------------------------------------------------------------------------------
 
 
+def _operator_rebind_options(
+    store: Store, project: Path, task_id: str, *, reference: str | None, checks: Path | None,
+    allow_workflow: bool, reason: str | None, plan: bool,
+) -> dict[str, Any]:
+    if os.environ.get(PROVIDER_PROCESS_ENV) or not re.fullmatch(r"[\w-]+", task_id):
+        raise RecoveryRefusal("operator_required", "manifest rebind and required-check append require an operator and a plain task ID")
+    if reference is None and not (reason or "").strip():
+        raise RecoveryRefusal("reason_required", "adding required checks requires the approval rationale in --reason")
+    try:
+        database = connected_dispatch_database(store.conn)
+        lock = stage_dispatch_lock(database, task_id).hold("contract rebind") if database is not None and not plan else nullcontext()
+        transaction = store.conn.atomic() if not plan else nullcontext()
+        with lock, transaction:
+            return _audited_rebind(store, project, task_id, reference, checks, allow_workflow, reason, plan)
+    except RecoveryRefusal:
+        raise
+    except IntegrationLockTimeout as exc:
+        raise RecoveryRefusal("active_dispatch", "the task has an active dispatch; retry the contract rebind once it is idle") from exc
+    except (AutoPlanError, GitError, OSError, RecursionError, ValueError) as exc:
+        raise RecoveryRefusal("operator_rebind_refused", str(exc)) from exc
+
+
+def _clean_rebind_source(store: Store, project: Path, task_id: str, *, initial_manifest: bool):
+    from .provider_operations import recovery_problem
+    from .workspaces import task_workspace
+
+    task = _require_repairable(store, task_id)
+    if problem := recovery_problem(store, task_id=task_id, project=project):
+        raise RecoveryRefusal(problem, "an unresolved operation retains ownership of the task")
+    old = store.task_contract(task_id)
+    baseline = store.task_baseline(task_id)
+    if baseline is None or (old is not None and old["baseline_sha"] != baseline):
+        raise RecoveryRefusal("missing_baseline", "operator amendments require an exact recorded task baseline")
+    if old is None and (not initial_manifest or task_contract_path(project, task_id) is None):
+        raise RecoveryRefusal("missing_contract", "this operator amendment requires a frozen or explicit task contract")
+    if (task["stage"] not in (Stage.PLAN, Stage.IMPLEMENT)
+            or store.latest_candidate(task_id) is not None
+            or store.conn.execute("SELECT 1 FROM executions WHERE task_id=? AND kind='IMPLEMENTATION' LIMIT 1", (task_id,)).fetchone() is not None):
+        raise RecoveryRefusal("implementation_exists", "implementation work already exists for this task")
+    workspace = task_workspace(project, task_id)
+    if workspace.exists():
+        git = GitWorkspace(workspace)
+        if git.head() != baseline or git.run("status", "--porcelain", "--untracked-files=all").stdout:
+            raise RecoveryRefusal("workspace_has_changes", "preserve the task workspace before rebinding its contract")
+    if old is None:
+        bound = bind_contract(project, task_id, baseline_sha=baseline)
+        if not bound.contract.explicit:
+            raise ContractError("an initial manifest binding requires an explicit task contract")
+    else:
+        bound = bound_contract_from_record(dict(old))
+        _require_audited_manifest(store, project, task_id, bound, baseline)
+    return task, bound, baseline, workspace, old is not None
+
+
+def _contract_with_added_tests(project: Path, contract: ChangeContract, source: Path) -> ChangeContract:
+    from .scope_manifest import _distinct_fields
+
+    path = source if source.is_absolute() else project / source
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_CANONICAL_CONTRACT_CHARS + 1)
+    if len(raw) > MAX_CANONICAL_CONTRACT_CHARS:
+        raise ContractError("required test data exceeds the contract size limit")
+    document = json.loads(raw.decode("utf-8"), object_pairs_hook=_distinct_fields)
+    if not isinstance(document, list) or not document:
+        raise ContractError("required test data must be a nonempty JSON list of named checks")
+    for item in document:
+        if (not isinstance(item, dict) or set(item) - {"name", "command", "timeout_seconds", "cwd", "env"}
+                or not isinstance(item.get("name"), str) or not item["name"].strip() or not item.get("command")
+                or ("timeout_seconds" in item and type(item["timeout_seconds"]) is not int)):
+            raise ContractError("each added required test needs a name and nonempty command")
+    extra = parse_contract({"objective": "Append required tests", "required_tests": document}).required_tests
+    by_name = {gate.name.casefold(): gate for gate in (*contract.gates, *invariant_gates(contract))}
+    appended = []
+    for gate in extra:
+        name = gate.name.casefold()
+        if name in by_name:
+            if by_name[name] != gate:
+                raise ContractError(f"required test {gate.name!r} is already bound to a different check")
+            continue
+        by_name[name] = gate
+        appended.append(gate)
+    return replace(contract, required_tests=contract.required_tests + tuple(appended))
+
+
+def _contract_with_manifest(
+    store: Store, project: Path, task: Any, contract: ChangeContract, reference: str, baseline: str,
+    workspace: Path, allow_workflow: bool,
+) -> tuple[ChangeContract, str]:
+    if task["status"] != TaskStatus.OPEN:
+        raise ContractError("a manifest rebind requires an open task; a recorded hold must be resolved through its existing authority")
+    git = GitWorkspace(project)
+    config = load_config(project)
+    revision = reference.partition(":")[0]
+    if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision) and revision != baseline:
+        if git.run("--no-replace-objects", "merge-base", "--is-ancestor", baseline, revision, check=False).returncode == 0:
+            target = resolve_integration_ref(project, config.integration_ref) or "HEAD"
+            if workspace.exists() or git.run("--no-replace-objects", "merge-base", "--is-ancestor", revision, target, check=False).returncode:
+                raise ContractError("the newer manifest revision requires no existing workspace and must be reachable from integration")
+            baseline = revision
+    manifest = contract_scope_manifest(project, baseline, reference)
+    declared = dict(manifest.files)
+    paths = tuple(declared)
+    if any(_matches(path, contract.exclusions) for path in paths):
+        raise ContractError("the manifest requests an excluded file")
+    if contract.scope_mode and any(path not in contract.allowed_files for path in paths):
+        raise ContractError("the manifest would expand an existing atomic scope; use the owner-reviewed scope revision process")
+    if contract.allowed_generated_files or contract.approved_scope_expansions:
+        raise ContractError("reconcile separate write authority before importing a manifest")
+    workflows = tuple(path for path in paths if _matches(path, (".github/**",)))
+    if workflows and (not allow_workflow or any(
+        not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path) or declared[path] != "modify"
+        for path in workflows
+    )):
+        raise ContractError("existing GitHub workflow modifications require explicit permission; workflow creation and deletion are not allowed")
+    if task["source"] == "github" and set(_github_scope(store, task) or ()) != set(paths):
+        raise ContractError("the manifest must match the GitHub issue's explicit file list")
+    forbidden = tuple(path for path in contract.forbidden_files if not workflows or path != ".github/**")
+    if any(_matches(path, forbidden) for path in paths):
+        raise ContractError("the manifest requests a file that remains forbidden by the frozen contract")
+    owner = config.approval_authority.approver_id if config.approval_authority else _operator()
+    updated = replace(contract, allowed_files=paths, allowed_generated_files=(), approved_scope_expansions=(),
+                      forbidden_files=forbidden, scope_mode="STRICT", scope_owner=contract.scope_owner or owner,
+                      scope_manifest_ref=reference, max_changed_files=min(contract.max_changed_files or len(paths), len(paths)))
+    if scope_policy_payload(updated) != scope_policy_payload(contract):
+        updated = replace(updated, scope_revision=(contract.scope_revision or 0) + 1)
+    return updated, baseline
+
+
+def _require_amendment_authority(
+    store: Store, project: Path, task: str, contract: ChangeContract, baseline: str, old_baseline: str,
+) -> None:
+    from .provider_operations import delivery_operation_required
+    from .workload_preflight import (
+        frozen_workload_selection_problem, preflight_workload, task_admission_problem,
+        workload_identity, workload_selection_recorded,
+    )
+
+    if problem := source_file_scope_problem(store, task, contract):
+        raise ContractError(problem)
+    report = preflight_workload(project, store)
+    if workload_selection_recorded(store, task):
+        if problem := frozen_workload_selection_problem(project, store, task, report=report):
+            raise ContractError(problem)
+    if report.get("configured"):
+        if problem := task_admission_problem(project, store, task, contract, report=report):
+            raise ContractError(problem)
+        identity = workload_identity(report, task)
+        if identity is None or identity["base_revision"] != baseline:
+            raise ContractError("the amendment must retain the configured workload baseline")
+        if contract.scope_manifest_ref is not None:
+            manifest = contract_scope_manifest(project, baseline, contract.scope_manifest_ref)
+            if manifest.blob_sha != identity["manifest_blob"]:
+                raise ContractError("manifest does not match the workload-approved blob")
+    config = load_config(project)
+    if (report.get("configured") or config.require_approved_spec
+            or delivery_operation_required(store, project, task, governance_profile=config.governance_profile)):
+        explicit = task_contract_path(project, task)
+        if baseline != old_baseline or explicit is None:
+            raise ContractError("a governed amendment must retain the baseline and match an explicit current contract")
+        current = parse_contract(json.loads(explicit.read_text(encoding="utf-8")))
+        if current != contract:
+            raise ContractError("a governed amendment must exactly match the current explicit contract; resolve its authority before rebinding")
+
+
+def _audited_rebind(
+    store: Store, project: Path, task_id: str, reference: str | None, checks: Path | None,
+    allow_workflow: bool, reason: str | None, plan: bool,
+) -> dict[str, Any]:
+    task, old, baseline, workspace, frozen = _clean_rebind_source(store, project, task_id, initial_manifest=reference is not None)
+    old_baseline = baseline
+    if reference is not None:
+        contract, baseline = _contract_with_manifest(store, project, task, old.contract, reference, baseline, workspace, allow_workflow)
+    else:
+        assert checks is not None
+        contract = _contract_with_added_tests(project, old.contract, checks)
+    if problem := contract_admission_problem(contract):
+        raise ContractError(problem)
+    canonical = canonical_contract_json(contract)
+    if len(canonical) > MAX_CANONICAL_CONTRACT_CHARS:
+        raise ContractError("the amended contract exceeds the canonical size limit")
+    _require_amendment_authority(store, project, task_id, contract, baseline, old_baseline)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    capability = store.task_capability_policy(task_id) if frozen else capability_policy_snapshot(project, contract.capability_refs)
+    old_digest = old.digest if frozen else None
+    payload: dict[str, Any] = {
+        "task_id": task_id, "old_digest": old_digest, "new_digest": digest, "old_version": old.version if frozen else None,
+        "new_version": CONTRACT_VERSION, "old_baseline": old_baseline, "new_baseline": baseline,
+        "old_canonical_json": old.canonical_json, "new_canonical_json": canonical, "classification": [],
+        "invalidated_evidence": [], "requires_force": False, "validation": None, "unblocked": False,
+        "stage_reset": False, "stage": task["stage"], "status": task["status"], "plan": plan,
+        "capability_policy_digest": capability["digest"] if capability is not None else None,
+        "operator_action": "REBIND_MANIFEST" if reference is not None else "ADD_REQUIRED_TESTS",
+        "reason": (reason or "").strip() or "operator bound the exact reviewed manifest", "operator": _operator(),
+        "digest_changed": digest != old_digest, "version_repaired": False,
+    }
+    if contract.scope_manifest_ref is not None:
+        manifest = contract_scope_manifest(project, baseline, contract.scope_manifest_ref)
+        payload.update(manifest=contract.scope_manifest_ref, manifest_blob=manifest.blob_sha,
+                       manifest_reference_digest=hashlib.sha256(contract.scope_manifest_ref.encode("utf-8")).hexdigest())
+    if not plan and (digest != old_digest or baseline != old_baseline):
+        if baseline != old_baseline:
+            store.rebaseline_task(task_id, baseline)
+        initial_capability = {"capability_digest": str(capability["digest"]), "capability_json": str(capability["canonical_json"])} if not frozen and capability is not None else {}
+        store.rebind_task_contract(task_id, CONTRACT_VERSION, digest, canonical, **initial_capability)
+        record_audit(store, REBIND_EVENT, payload)
+    return {key: value for key, value in payload.items() if key != "old_canonical_json"}
+
+
 def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool = False, reason: str | None = None,
                     force: bool = False, review_invariants: tuple[int, ...] = (), command_invariants: tuple[int, ...] = (),
-                    plan: bool = False) -> dict[str, Any]:
+                    plan: bool = False, from_manifest: str | None = None, add_required_tests: Path | None = None,
+                    allow_workflow_modification: bool = False, preserve_operator_checks: bool = False) -> dict[str, Any]:
     """Re-read .stagemesh/contracts/<id>.json, canonicalize it and replace the task's frozen contract with it.
 
     The stored version is always this build's CONTRACT_VERSION: it is not read from the old row, so a hand-edited row
     (`unsupported bound contract version: 2`) is repaired by the rebind rather than propagated.
     """
+    if allow_workflow_modification and from_manifest is None:
+        raise RecoveryRefusal("manifest_required", "--allow-workflow-modification requires --from-manifest")
+    if from_manifest is not None or add_required_tests is not None:
+        if validate or force or review_invariants or command_invariants or (from_manifest is not None and add_required_tests is not None):
+            raise RecoveryRefusal("conflicting_rebind_options", "run each operator amendment separately before validation or invariant classification")
+        return _operator_rebind_options(
+            store, project, task_id, reference=from_manifest, checks=add_required_tests,
+            allow_workflow=allow_workflow_modification, reason=reason, plan=plan,
+        )
     task = _require_repairable(store, task_id)
     old = store.task_contract(task_id)
     path = task_contract_path(project, task_id)
@@ -234,6 +463,8 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
         previous_contract = parse_contract(json.loads(str(old["canonical_json"]))) if old is not None else None
     except (ContractError, ValueError):
         previous_contract = None  # legacy repair still proceeds; an unreadable old policy cannot authorize a widening
+    if contract.scope_manifest_ref is not None or (previous_contract is not None and previous_contract.scope_manifest_ref is not None):
+        raise RecoveryRefusal("manifest_rebind_required", "change a manifest-bound contract through an audited operator amendment")
     scope_revised = bool(
         previous_contract is not None
         and previous_contract.scope_mode is not None
@@ -272,6 +503,13 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
             invariants[index - 1] = updated
             classification.append({"index": index, "kind": kind, "original": original, "replacement": updated})
         contract = replace(contract, invariants=tuple(invariants))
+    provider_process = bool(os.environ.get(PROVIDER_PROCESS_ENV))
+    protected_checks = (preserve_operator_checks or provider_process) and old is not None and _operator_checks_bound(store, task_id, old["digest"])
+    if protected_checks and provider_process:
+        raise RecoveryRefusal("operator_required", "changing an operator-approved check binding requires an operator")
+    carried_checks = preserve_operator_checks and protected_checks
+    if carried_checks and (previous_contract is None or any(check not in contract.required_tests for check in previous_contract.required_tests)):
+        raise RecoveryRefusal("operator_checks_changed", "automatic recovery requires the exact existing operator-approved checks")
     problem = contract_admission_problem(contract)
     if problem:
         raise RecoveryRefusal("invalid_contract", problem)
@@ -357,6 +595,7 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
         "reason": (reason or "").strip() or f"operator rebound the contract from {path.name}",
         "operator": _operator(),
         "operator_action": "REBIND_CONTRACT",
+        **({"preserved_operator_checks": True} if carried_checks else {}),
         **changes,
     }
     record_audit(store, REBIND_EVENT, payload)
@@ -505,6 +744,17 @@ def advance_baseline(
         raise RecoveryRefusal("already_at_target", f"task {task_id}: baseline is already {new_base[:12]}")
     if not facts.exists(old_base) or not facts.is_ancestor(old_base, new_base):
         raise RecoveryRefusal("baseline_not_ancestor", f"task {task_id}: baseline {old_base[:12]} is not an ancestor of {ref} ({new_base[:12]}); refusing to move it sideways or backwards")
+    frozen = store.task_contract(task_id)
+    if frozen is not None:
+        try:
+            bound = bound_contract_from_record(dict(frozen))
+        except ContractError:
+            bound = None  # The established legacy baseline repair path remains available.
+        if bound is not None and bound.contract.scope_manifest_ref is not None:
+            try:
+                _require_audited_manifest(store, project, task_id, bound, new_base)
+            except ContractError as exc:
+                raise RecoveryRefusal("manifest_baseline_changed", "rebind the reviewed scope before advancing the task baseline") from exc
 
     worktree = task_workspace(project, task_id)
     has_worktree = (worktree / ".git").exists()
@@ -679,6 +929,26 @@ def auto_rebaseline_blocked_stale_baselines(
     return recovered
 
 
+def _recover_missing_validation_gate(store: Store, project: Path, task_id: str) -> dict[str, Any]:
+    try:
+        database = connected_dispatch_database(store.conn)
+    except OSError as exc:
+        raise RecoveryRefusal("stage_dispatch_unavailable", "automatic repair could not identify its stage lock") from exc
+    try:
+        lock = stage_dispatch_lock(database, task_id).hold("automatic validation gate repair") if database is not None else nullcontext()
+        with lock:
+            with store.conn.atomic():
+                report = rebind_contract(
+                    store, project, task_id, reason="automatic missing validation gate recovery", preserve_operator_checks=True,
+                )
+            report["validation"] = _revalidate(store, project, task_id)
+            current = store.get_task(task_id)
+            report["stage"], report["status"] = current["stage"], current["status"]
+            return report
+    except IntegrationLockTimeout as exc:
+        raise RecoveryRefusal("active_dispatch", "the task has an active dispatch; automatic repair deferred") from exc
+
+
 def auto_rebind_blocked_missing_validation_gates(
     store: Store,
     project: Path,
@@ -726,13 +996,7 @@ def auto_rebind_blocked_missing_validation_gates(
         if not contract.explicit or not contract.gates:
             continue
         try:
-            report = rebind_contract(
-                store,
-                project,
-                current_id,
-                validate=True,
-                reason="automatic missing validation gate recovery",
-            )
+            report = _recover_missing_validation_gate(store, project, current_id)
         except RecoveryRefusal as exc:
             record_audit(
                 store,
