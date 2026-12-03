@@ -479,12 +479,18 @@ class ProviderPool:
         """
         deadlines: dict[str, float] = {}
         blocked: set[str] = set()
+        for name in self.pool(stage):
+            adapter = self.adapters.get(name)
+            if adapter is not None and (adapter.denied or is_provider_paused(store, name)):
+                blocked.add(name)
         recovered_at: dict[str, float] = {}
         wide = provider_wide_outcomes()
         now = time.time()
         shared_quota = _shared_quota_applies(store, task_id, self.project)
         if self.limiter is not None:
             for name in self.pool(stage):
+                if name in blocked:
+                    continue
                 adapter = self.adapters.get(name)
                 if adapter is None or STAGE_CAPABILITY[stage] not in adapter.capabilities or _stage_capacity(adapter, STAGE_CAPABILITY[stage]) != CapacityKind.AVAILABLE:
                     continue

@@ -14,6 +14,7 @@ from stagemesh.domain import ExecutionKind, ExecutionStatus
 from stagemesh.execution import ExecutionResult
 from stagemesh.persistence import Store
 from stagemesh.provider_cooldown import active_cooldowns, clear_cooldown
+from stagemesh.provider_pause import set_provider_paused
 from stagemesh.provider_pool import IMPLEMENT, REVIEW, PooledExecutor, ProviderLog, ProviderPool
 from stagemesh.providers import RuntimeCommandAdapter
 from stagemesh.queue_run import QueueRunner
@@ -189,6 +190,39 @@ def test_only_temporary_capacity_has_retry_deadline(tmp_path, reason, temporary)
     deadline = pool.next_retry_at(rig.store, IMPLEMENT, "A")
     assert (deadline is not None) == temporary
     assert pool.next_retry_at(rig.store, REVIEW, "A", "scripted") is None
+
+
+@pytest.mark.parametrize("block", ["paused", "denied"])
+@pytest.mark.parametrize("with_limiter", [False, True])
+def test_hard_block_never_schedules_a_persisted_quota_retry(tmp_path, block, with_limiter):
+    from stagemesh.concurrency import ProviderLimiter
+
+    with closing(Store(tmp_path / "cooldowns.db")) as store:
+        store.migrate()
+        deadline = time.time() + 600
+        store.add_audit_event("provider.failure", {
+            "task_id": "A", "stage": IMPLEMENT, "provider": "scripted",
+            "reason": "quota_rate_limit", "retry_at": deadline,
+        })
+        adapter = RuntimeCommandAdapter(
+            "scripted", (sys.executable,), denied="not permitted" if block == "denied" else None,
+        )
+        limiter = ProviderLimiter() if with_limiter else None
+        if limiter is not None:
+            limiter.cool_down("scripted", 60, "quota_rate_limit")
+        pool = ProviderPool([adapter], {IMPLEMENT: ("scripted",)}, limiter=limiter)
+        if block == "paused":
+            set_provider_paused(store, "scripted", ["scripted"], paused=True)
+        verdict = pool.evaluate(store, IMPLEMENT, "A")[0]
+        assert not verdict.eligible
+        assert verdict.reason.startswith("paused_by_operator" if block == "paused" else "not_authorized")
+        assert pool.next_retry_at(store, IMPLEMENT, "A") is None
+
+        if block == "paused":
+            set_provider_paused(store, "scripted", ["scripted"], paused=False)
+        else:
+            pool.adapters["scripted"] = RuntimeCommandAdapter("scripted", (sys.executable,))
+        assert pool.next_retry_at(store, IMPLEMENT, "A") == deadline
 
 
 def test_cooldown_ends_at_exact_deadline(tmp_path, monkeypatch):
