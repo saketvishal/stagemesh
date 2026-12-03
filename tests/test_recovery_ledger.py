@@ -701,9 +701,10 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
 
 @pytest.mark.parametrize(
     ("executed_planning", "executed_implementation", "executed_review"),
-    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, True, True)],
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, True, True),
+     (True, True, True)],
     ids=["seeded-planning", "executed-planning", "executed-implementation", "executed-planning-and-implementation",
-         "executed-implementation-and-review"],
+         "executed-implementation-and-review", "executed-full-lifecycle"],
 )
 def test_composed_objective_delivery_reopens_without_duplicate_effects(
     tmp_path, monkeypatch, executed_planning, executed_implementation, executed_review,
@@ -799,6 +800,8 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
             encoding="utf-8",
         )
         names = ["fixture-normal", "fixture-adverse"]
+        if executed_planning:
+            config["authorization"]["unattended_providers"].extend(names)
         executables = _provider_executables(tmp_path / "review-runtime", names)
         for name, instruction in zip(names, ("Normal review:", "Blocking severities:"), strict=True):
             command = (executables[name], str(script), instruction)

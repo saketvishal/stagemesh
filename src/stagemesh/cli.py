@@ -2625,7 +2625,9 @@ def command_efficiency(args: argparse.Namespace) -> int:
             except ObservationError as exc:
                 return _observation_import_result(str(exc), args.json, failed=True)
             return _observation_import_result(result, args.json)
-        report = efficiency_report(store, args.task, observation_providers=providers)
+        report = efficiency_report(
+            store, args.task, observation_providers=providers, allocate_subscriptions=args.allocate_subscriptions,
+        )
     finally:
         store.close()
     if args.json:
@@ -6966,7 +6968,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     efficiency.add_argument("--task", action="append", help="Limit to this task (repeatable)")
     efficiency.add_argument("--json", action="store_true")
-    efficiency.add_argument("--import-observation", metavar="PATH", help="Record one operator usage observation")
+    efficiency_action = efficiency.add_mutually_exclusive_group()
+    efficiency_action.add_argument("--import-observation", metavar="PATH", help="Record one operator usage observation")
+    efficiency_action.add_argument("--allocate-subscriptions", action="store_true", help="Estimate subscription cost per verified merged task")
     efficiency.set_defaults(func=command_efficiency)
     queue = sub.add_parser("queue", help="Inspect and reconcile the StageMesh task queue without starting work")
     queue_sub = queue.add_subparsers(dest="queue_command", required=True)

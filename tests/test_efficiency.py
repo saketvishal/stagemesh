@@ -11,6 +11,7 @@ import json
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -1289,3 +1290,251 @@ def test_unknown_provider_purposes_never_become_implementation_or_escape_reports
         assert list(store.conn.iterdump()) == before
     finally:
         store.close()
+
+
+def _golden_merge_project(project: Path, count: int):
+    from autonomy_support import add_passing_evidence, contract_binding_args
+    from test_exact_delivery import ExactTransport
+    from test_run_ready import _register_workload_task
+    from test_workload_preflight import EXPECTED, _capability, _source_state
+
+    from stagemesh import exact_delivery
+    from stagemesh.delivery_state import record_publication
+    from stagemesh.domain import Stage
+    from stagemesh.git import GitWorkspace
+    from stagemesh.github import GitHubClient
+    from stagemesh.task_sources import GitHubOutboundSync
+    from stagemesh.workload_preflight import (
+        DEFAULT_SNAPSHOT,
+        freeze_workload_selection,
+        preflight_workload,
+        source_authority_digest,
+        source_body_digest,
+        workload_identity,
+    )
+
+    class NumberedTransport(ExactTransport):
+        def __init__(self, candidate, number):
+            super().__init__(candidate)
+            self.number = number
+
+        def request(self, method, path, body=None):
+            expected_path = f"/repos/o/r/pulls/{self.number}"
+            if path != expected_path:
+                return super().request(method, path, body)
+            status, headers, payload = super().request(method, "/repos/o/r/pulls/236", body)
+            return status, headers, {**payload, "number": self.number}
+
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    manifests = project / "manifests"
+    manifests.mkdir()
+    files = [[{"path": f"case_{index}.test.js", "operation": "create"}] for index in range(count)]
+    for index, scope in enumerate(files):
+        (manifests / f"{index}.json").write_text(json.dumps({
+            "scope": "direct", "files": scope, "children": [],
+        }), encoding="utf-8")
+    git.run("add", "--", "manifests")
+    git.run("commit", "-m", "Golden reporting fixture base")
+    base = git.run("rev-parse", "HEAD").stdout.strip()
+    state = project / ".stagemesh"
+    contracts = state / "contracts"
+    contracts.mkdir(parents=True)
+    (state / "config.json").write_text(json.dumps({
+        "providers": {"fixture": "unused", "other": "unused"},
+        "github": {"owner": "o", "repo": "r"}, "merging": {"required_checks": ["check"], "check_app_id": 42},
+    }), encoding="utf-8")
+    store = Store(cli_module.db_path(project))
+    store.migrate()
+    changes = []
+    for index, scope in enumerate(files):
+        task, implement, spec = f"task-{index}", str(1000 + index), str(2000 + index)
+        _register_workload_task(store, task, implement)
+        impl_source = _source_state(
+            f"Governing specification issue: #{spec}\nApproved specification commit: {base}", authority="READY",
+        )
+        spec_source = _source_state(
+            f"Specification for implementation: #{implement}\nApproved exact revision: {base}", authority="ACCEPTED",
+        )
+        sources = {}
+        for role, number, source in (("implementation_source", implement, impl_source), ("specification_source", spec, spec_source)):
+            store.cache_source("github", number, source, "fresh")
+            sources[role] = {
+                "id": number, "revision": source["revision"], "body_digest": source_body_digest(str(source["objective"])),
+                "digest": source_authority_digest(source),
+            }
+        contract = {
+            "objective": task, "explicit": True, "allowed_files": [scope[0]["path"]],
+            "required_tests": [{"name": "aggregate", "command": ["python", "-c", "pass"]}],
+        }
+        (contracts / f"{task}.json").write_text(json.dumps(contract), encoding="utf-8")
+        changes.append({
+            "id": f"change-{index}", "kind": "direct", "task_id": task, **sources,
+            "spec_pin": base, "manifest_revision": base, "manifest_path": f"manifests/{index}.json",
+            "authority": "READY", "hold_reason": None, "dependencies": [], "scenarios": 1,
+            "task_type": "typescript-node", "capability": _capability("typescript-node", scope, base),
+        })
+    (project / DEFAULT_SNAPSHOT).write_text(json.dumps({
+        "schema_version": 1, "base_revision": base, "changes": changes, "children": [],
+        "expected": dict.fromkeys(EXPECTED, 0) | {"active_changes": count, "direct": count, "scenarios": count, "task_types": 1},
+    }), encoding="utf-8")
+    report = preflight_workload(project, store)
+    assert report["ok"], report["errors"]
+    start = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+    end = datetime(2026, 2, 1, tzinfo=UTC).timestamp()
+    for index, scope in enumerate(files):
+        task = f"task-{index}"
+        freeze_workload_selection(project, store, task, workload_identity(report, task))
+        name = scope[0]["path"]
+        (project / name).write_text("// synthetic exact candidate\n", encoding="utf-8")
+        git.run("add", "--", name)
+        git.run("commit", "-m", f"Golden reporting candidate {index}")
+        candidate = git.run("rev-parse", "HEAD").stdout.strip()
+        git.run("checkout", "--detach", base)
+        contract = json.loads((contracts / f"{task}.json").read_text(encoding="utf-8"))
+        version, contract_hash, canonical = contract_binding_args(contract)
+        store.set_task_baseline(task, base)
+        store.add_candidate(task, candidate, "synthetic", durable_handoff=True)
+        store.bind_contract(task, candidate, base, version, contract_hash, canonical)
+        add_passing_evidence(store, task, candidate, baseline=base, contract=contract)
+        binding = {"contract_version": version, "contract_hash": contract_hash, "baseline_sha": base, "candidate_sha": candidate}
+        store.add_evidence(task, candidate, EvidenceKind.INTEGRATION, EvidenceStatus.PASSED, binding)
+        store.advance_task(task, Stage.DONE)
+        policy = exact_delivery.prepare_publication(store, task, candidate, "main")
+        number = 300 + index
+        record_publication(store, task, f"https://github.com/o/r/pull/{number}", candidate, "main", delivery_policy=policy)
+        hosting = GitHubClient("o", "r", NumberedTransport(candidate, number))
+        assert GitHubOutboundSync(store, hosting).reconcile_merged(task)
+        with store.conn:
+            store.conn.execute(
+                "UPDATE audit_events SET created_at=? WHERE event_type='delivery.pr_merged_observed' "
+                "AND json_extract(payload, '$.task_id')=?", (end if index == count - 1 else start + index, task),
+            )
+    return store, start, end
+
+
+def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkeypatch, capsys):
+    from stagemesh.domain import Stage
+    from stagemesh.efficiency import format_efficiency
+    from stagemesh import workload_preflight
+    from stagemesh.git import GitWorkspace
+    from stagemesh.workload_preflight import DEFAULT_SNAPSHOT
+
+    # Reuse decoded manifests from the same immutable Git pins in this disposable repository.
+    monkeypatch.setattr(workload_preflight, "read_scope_manifest", lru_cache(maxsize=16)(workload_preflight.read_scope_manifest))
+    project = tmp_path / "project"
+    project.mkdir()
+    store, _start, end = _golden_merge_project(project, 10)
+    providers = {"fixture", "other"}
+    path = tmp_path / "observation.json"
+    try:
+        store.upsert_task("done only", source_id="done")
+        store.advance_task("done", Stage.DONE)
+        store.upsert_task("provider success only", source_id="provider-only")
+        for task, provider, usage in [
+            ("task-0", "fixture", Usage(input=4, model="model-a", cost_amount="0.01", cost_currency="USD")),
+            ("task-1", "other", Usage(output=3, model="model-b", cost_amount="0.02", cost_currency="EUR")),
+            ("provider-only", "fixture", None),
+        ]:
+            record_provider_call(store, task_id=task, purpose="implementation", provider=provider, outcome="succeeded", duration_seconds=1, usage=usage)
+        original = _observation()
+        for receipt in [
+            original,
+            _observation(2, provider="other", value={**original["value"], "amount": "1", "currency": "EUR"}),
+            _observation(3, value={**original["value"], "period_start": "2026-02-01", "period_end": "2026-03-01"}),
+            _observation(4, value={**original["value"], "period_start": "2026-03-01", "period_end": "2026-04-01"}),
+            _observation(5, value={**original["value"], "period_start": "2099-01-01", "period_end": "2100-01-01"}),
+        ]:
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            assert import_operator_observation(store, path, providers) == "IMPORTED"
+    finally:
+        store.close()
+    store = Store(cli_module.db_path(project))
+    try:
+        before = list(store.conn.iterdump())
+        args = {"observation_providers": providers}
+        assert cli_module.main(["--project", str(project), "efficiency", "--json", "--allocate-subscriptions"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        coverage = report["current_merge_verification"]
+        assert coverage["verified_task_share"] == {"numerator": 10, "denominator": 12}
+        assert coverage["verified_task_count"] == coverage["unique_pr_count"] == 10
+        assert coverage["unverifiable_task_count"] == 2
+        assert coverage["no_observation_task_count"] == 0
+        assert report["totals"]["usage"]["calls_unknown"] == 1
+        assert report["totals"]["usage"]["costs"] == [
+            {"amount": "0.02", "currency": "EUR"}, {"amount": "0.01", "currency": "USD"},
+        ]
+        assert {row["model"] for row in report["by_model"]} == {"model-a", "model-b", "unknown"}
+        allocation = report["subscription_allocation"]
+        assert allocation["state"] == "CALCULATED_ESTIMATE"
+        assert {(row["provider"], row["currency"], row["amount_numerator"], row["verified_task_divisor"])
+                for row in allocation["entries"]} == {("fixture", "USD", "12.34", 9), ("fixture", "USD", "12.34", 1), ("other", "EUR", "1", 9)}
+        assert "12.34 USD / 9 verified task(s)" in "\n".join(format_efficiency(report))
+        assert "subscription_allocation" not in efficiency_report(store, ["task-0", "task-0"], **args)
+        subset = efficiency_report(store, ["task-0", "task-0"], allocate_subscriptions=True, **args)
+        assert subset["current_merge_verification"]["verified_task_share"] == {"numerator": 1, "denominator": 1}
+        assert subset["subscription_allocation"]["entries"] == []
+        partial = efficiency_report(store, since=end - 1, until=end, allocate_subscriptions=True, **args)
+        assert partial["subscription_allocation"]["entries"] == []
+        assert list(store.conn.iterdump()) == before
+
+        from stagemesh import efficiency
+        read = efficiency._operator_observation_report
+
+        def mutate_during_read(*args):
+            concurrent = Store(cli_module.db_path(project))
+            try:
+                concurrent.upsert_task("concurrent change", source_id="concurrent")
+            finally:
+                concurrent.close()
+            return read(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_operator_observation_report", mutate_during_read)
+            raced = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert raced["subscription_allocation"]["entries"] == []
+        config = project / ".stagemesh/config.json"
+        original_config = config.read_bytes()
+
+        def change_config_during_read(*args):
+            config.write_bytes(original_config + b"\n")
+            return read(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_operator_observation_report", change_config_during_read)
+            raced = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert raced["current_merge_verification"]["verified_task_count"] == 1
+        assert raced["subscription_allocation"]["entries"] == []
+        git = GitWorkspace(project)
+        base = git.head()
+
+        def change_head_during_read(*args):
+            git.run("checkout", "--detach", str(store.latest_candidate("task-9")["sha"]))
+            return read(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(efficiency, "_operator_observation_report", change_head_during_read)
+            raced = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert raced["current_merge_verification"]["verified_task_count"] == 1
+        assert raced["subscription_allocation"]["entries"] == []
+        git.run("checkout", "--detach", base)
+        changed_config = json.loads(original_config)
+        del changed_config["providers"]["fixture"]
+        config.write_text(json.dumps(changed_config), encoding="utf-8")
+        stale_provider_set = efficiency_report(store, since=end, allocate_subscriptions=True, **args)
+        assert stale_provider_set["current_merge_verification"]["verified_task_count"] == 1
+        assert stale_provider_set["subscription_allocation"]["entries"] == []
+        (project / DEFAULT_SNAPSHOT).unlink()
+        drifted = efficiency_report(store, allocate_subscriptions=True, **args)
+        assert drifted["current_merge_verification"]["verified_task_count"] == 0
+        assert drifted["subscription_allocation"]["entries"] == []
+    finally:
+        store.close()
+    other = Store(tmp_path / "empty.db")
+    try:
+        other.migrate()
+        empty = efficiency_report(other, allocate_subscriptions=True, **args)
+        assert empty["current_merge_verification"]["verified_task_share"] is None
+        assert empty["subscription_allocation"]["entries"] == []
+    finally:
+        other.close()
