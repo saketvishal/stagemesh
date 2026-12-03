@@ -88,9 +88,10 @@ def retry_deadline(payload: dict[str, Any], observed_at: float, cooldown_seconds
 
 
 def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = None) -> list[dict[str, Any]]:
-    """Providers currently resting, one entry each: class, stages, first/last seen, last error, deadline and what to do."""
+    """Summarize active provider failures with the applicable operator action."""
     from .provider_pool import (
         PROVIDER_FAILURE_EVENT,
+        _TEMPORARY_CAPACITY_OUTCOMES,
         _failure_cooldown_seconds,
         provider_wide_outcomes,
     )
@@ -98,6 +99,7 @@ def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = 
     now = time.time() if now is None else now
     wide = provider_wide_outcomes()
     entries: dict[str, dict[str, Any]] = {}
+    display_precedence: dict[str, tuple[bool, float]] = {}
     for row in store.conn.execute(
         "SELECT rowid AS sequence, payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at, rowid",
         (PROVIDER_FAILURE_EVENT,),
@@ -116,14 +118,19 @@ def active_cooldowns(store: Store, cooldown_seconds: float, now: float | None = 
         if reason == PROVIDER_UNAVAILABLE and row["sequence"] <= unavailable_recovery_cutoff(store, provider, stage):
             continue
         entry = entries.setdefault(provider, {"provider": provider, "first_seen": seen, "stages": set(), "retry_at": deadline})
-        entry["failure_class"] = reason
         entry["last_seen"] = seen
         entry["stages"].add(stage)
         entry["retry_at"] = max(entry["retry_at"], deadline)
-        entry["last_error"] = sanitize_provider_output(
-            payload.get("provider_output") or reason, 200
-        )
-        entry["reset_hint"] = payload.get("retry_after")
+        temporary = reason in _TEMPORARY_CAPACITY_OUTCOMES
+        priority = (not temporary, deadline if temporary else 0.0)
+        previous = display_precedence.get(provider)
+        if previous is None or priority >= previous:
+            display_precedence[provider] = priority
+            entry["failure_class"] = reason
+            entry["last_error"] = sanitize_provider_output(
+                payload.get("provider_output") or reason, 200
+            )
+            entry["reset_hint"] = payload.get("retry_after")
     result = []
     for entry in sorted(entries.values(), key=lambda item: item["provider"]):
         entry["stages"] = sorted(s for s in entry["stages"] if s)

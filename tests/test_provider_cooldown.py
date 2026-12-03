@@ -27,6 +27,42 @@ from stagemesh.provider_pool import IMPLEMENT, REVIEW
 COOLDOWN = 900.0
 
 
+@pytest.mark.parametrize("auth_first", [False, True])
+def test_operator_cooldown_reports_the_controlling_receipt(tmp_path, auth_first):
+    from stagemesh.persistence import Store
+
+    now = time.time()
+    with contextlib.closing(Store(tmp_path / "cooldown.db")) as store:
+        store.migrate()
+        auth = {
+            "provider": "scripted", "stage": REVIEW, "reason": "authentication_failure",
+            "retry_at": now + 60, "provider_output": "sign in again",
+        }
+        quota = {
+            "provider": "scripted", "stage": IMPLEMENT, "reason": "quota_rate_limit",
+            "retry_at": now + 3600, "retry_after": "weekly reset", "provider_output": "quota exhausted",
+        }
+        for receipt in ((auth, quota) if auth_first else (quota, auth)):
+            store.add_audit_event("provider.failure", receipt)
+
+        (entry,) = active_cooldowns(store, COOLDOWN, now=now)
+        assert entry["failure_class"] == "authentication_failure"
+        assert entry["last_error"] == "sign in again"
+        assert entry["reset_hint"] is None
+        assert "log in" in entry["action"]
+        assert entry["retry_at"] == now + 3600
+
+        store.add_audit_event("provider.failure", {
+            **quota, "reason": "transient_provider_failure", "retry_at": now + 300,
+            "retry_after": None, "provider_output": "temporary outage",
+        })
+        (entry,) = active_cooldowns(store, COOLDOWN, now=now + 60)
+        assert entry["failure_class"] == "quota_rate_limit"
+        assert entry["last_error"] == "quota exhausted"
+        assert entry["reset_hint"] == "weekly reset"
+        assert entry["retry_at"] == now + 3600
+
+
 def test_old_successful_review_still_supersedes_task_local_failure(tmp_path):
     from test_provider_outage_recovery import pool_for
 
