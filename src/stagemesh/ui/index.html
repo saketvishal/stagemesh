@@ -179,6 +179,17 @@
   <section aria-labelledby="efficiency-heading">
     <h3 id="efficiency-heading">Bounded efficiency and usage</h3>
     <p id="efficiency-summary" class="muted"></p>
+    <details id="efficiency-groups" hidden>
+      <summary>Usage by provider, model, and role</summary>
+      <table>
+        <caption>Observed tokens in the bounded sample above</caption>
+        <thead><tr>
+          <th scope="col">Provider</th><th scope="col">Provider-reported model</th><th scope="col">Role</th>
+          <th scope="col">Attempts</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Cached input</th>
+        </tr></thead>
+        <tbody id="efficiency-group-rows"></tbody>
+      </table>
+    </details>
   </section>
   <section aria-labelledby="selection-heading">
     <h3 id="selection-heading">Provider selections</h3>

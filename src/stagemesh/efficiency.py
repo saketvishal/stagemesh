@@ -558,6 +558,15 @@ def _execution_summary(records: list[tuple[str, float | None, str | None]]) -> d
     }
 
 
+def recent_validation_elapsed(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    """Summarize the caller's bounded list of validation execution updates."""
+    records = []
+    for row in rows:
+        sample = (None, "invalid_start") if _finite_timestamp(row["started_at"]) is None else _execution_sample(row, None)
+        records.append(("VALIDATION", *sample))
+    return {**_execution_summary(records), "window_basis": "most_recent_validation_execution_updates"}
+
+
 def execution_elapsed(store: Store, task_ids: list[str], since: float, until: float | None) -> dict[str, Any]:
     """Read the execution-start cohort; invalid starts cannot be assigned to its window."""
     records: list[tuple[str, float | None, str | None]] = []

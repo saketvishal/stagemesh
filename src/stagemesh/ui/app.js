@@ -751,24 +751,56 @@
     ].join(" | ");
   }
 
+  const recentUsageCount = (value) => Number.isSafeInteger(value) && value >= 0 ? String(value) : "Unknown";
+
   function efficiencySummary(efficiency) {
     const usage = efficiency.usage || {}, elapsed = efficiency.invocation_elapsed || {};
     const known = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : "unknown";
+    const count = (value) => Number.isSafeInteger(value) && value >= 0 ? String(value) : "unknown";
     const coverage = usage.field_coverage || {};
     const fields = ["input", "output", "cached_input"].map((field) => {
       const counts = coverage[field] || {};
-      return field.replaceAll("_", " ") + " " + known(usage[field]) + " (" + known(counts.calls_reporting) + " reported, " + known(counts.calls_unknown) + " unknown)";
+      return field.replaceAll("_", " ") + " " + count(usage[field]) + " (" + count(counts.calls_reporting) + " reported, " + count(counts.calls_unknown) + " unknown)";
     });
-    return [
-      efficiency.scope || "bounded recent sample", "provider attempts " + known(efficiency.provider_attempts),
-      "failed " + known(efficiency.failed_provider_attempts),
-      "checks " + known(efficiency.checks_executed) + " run / " + known(efficiency.checks_reused) + " reused",
+    const lines = [
+      efficiency.scope || "bounded recent sample", "provider attempts " + count(efficiency.provider_attempts),
+      "failed " + count(efficiency.failed_provider_attempts),
+      "checks " + count(efficiency.checks_executed) + " run / " + count(efficiency.checks_reused) + " reused",
       "provider-reported " + fields.join(", "),
       "provider-reported cost " + (efficiency.provider_reported_cost ?? efficiency.billing_cost ?? "UNKNOWN"),
       "observed invocation sum " + known(elapsed.sum_seconds ?? efficiency.provider_seconds) + " seconds (not wall time)",
-      "duration samples " + known(elapsed.sample_count) + ", missing " + known(elapsed.missing_count ?? efficiency.provider_duration_unknown),
+      "duration samples " + count(elapsed.sample_count) + ", missing " + count(elapsed.missing_count ?? efficiency.provider_duration_unknown),
       "p50 " + known(elapsed.p50_seconds) + " seconds (min 2), p95 " + known(elapsed.p95_seconds) + " seconds (nearest rank, min 20)",
-    ].join(" | ");
+    ];
+    const validation = efficiency.validation_elapsed;
+    if (validation) {
+      lines.push(
+        "observed validation lifecycle " + known(validation.sum_seconds) + " seconds",
+        "validation samples " + count(validation.sample_count) + " measured / " + count(validation.missing_count) + " missing",
+        "validation p50 " + known(validation.p50_seconds) + " seconds, p95 " + known(validation.p95_seconds) + " seconds",
+      );
+    }
+    return lines.join(" | ");
+  }
+
+  function renderEfficiencyGroups(groups) {
+    const details = $("efficiency-groups"), body = $("efficiency-group-rows");
+    if (!details || !body) return;
+    body.replaceChildren();
+    const rows = Array.isArray(groups) ? groups.filter((group) => group && typeof group === "object" && !Array.isArray(group)) : [];
+    details.hidden = rows.length === 0;
+    for (const group of rows) {
+      const row = body.insertRow();
+      cell(row, group.provider ?? "Unknown");
+      cell(row, group.model ?? "Unknown");
+      cell(row, group.role ?? "Unknown");
+      const attempts = recentUsageCount(group.provider_attempts);
+      cell(row, attempts);
+      for (const field of ["input", "output", "cached_input"]) {
+        const token = group.tokens?.[field] || {};
+        cell(row, recentUsageCount(token.observed) + " (" + recentUsageCount(token.reporting_calls) + "/" + attempts + " reported)");
+      }
+    }
   }
 
   function taskCell(row, taskId) {
@@ -789,6 +821,7 @@
     if (!snapshot) {
       $("operator-summary").textContent = "Status unavailable.";
       $("efficiency-summary").textContent = "";
+      renderEfficiencyGroups(null);
       return;
     }
     $("operator-summary").textContent = [
@@ -846,6 +879,7 @@
     }
     const efficiency = snapshot.sections.efficiency[0] || {};
     $("efficiency-summary").textContent = efficiencySummary(efficiency);
+    renderEfficiencyGroups(efficiency.provider_model_role);
     for (const item of snapshot.sections.provider_selections) {
       const row = $("selection-rows").insertRow(); taskCell(row, item.task_id);
       cell(row, item.stage); cell(row, item.policy); cell(row, item.order.join(" -> "));

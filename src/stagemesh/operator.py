@@ -7,7 +7,14 @@ from dataclasses import dataclass, field
 
 from .block_kinds import BlockKind
 from .delivery_state import DELIVERY_UNBLOCKED, EXTERNALLY_BLOCKED
-from .efficiency import PURPOSE_NOTE, invocation_elapsed, provider_purpose, usage_totals
+from .efficiency import (
+    PURPOSE_NOTE,
+    _provider_model_role_usage,
+    invocation_elapsed,
+    provider_purpose,
+    recent_validation_elapsed,
+    usage_totals,
+)
 from .execution_ownership import recovery_identity_state, tree_cleanup_state
 from .external_evidence import external_evidence_records
 from .observability import health
@@ -293,10 +300,12 @@ def _recent_efficiency_row(store: Store) -> Mapping[str, object]:
             ran += len(reuse["ran"]) if isinstance(reuse.get("ran"), list) else 0
             reused += len(reuse["reused"]) if isinstance(reuse.get("reused"), list) else 0
     validations = store.conn.execute(
-        "SELECT started_at, updated_at FROM executions WHERE kind='VALIDATION' AND status!='RUNNING' "
+        "SELECT kind,status,started_at,updated_at FROM executions WHERE kind='VALIDATION' "
         "ORDER BY updated_at DESC, rowid DESC LIMIT ?", (RECENT_METRIC_LIMIT,)
     ).fetchall()
     elapsed = invocation_elapsed(calls)
+    validation_elapsed = recent_validation_elapsed(validations)
+    validation_seconds = validation_elapsed["sum_seconds"]
     usage = usage_totals(calls)
     billing_cost = (
         "UNKNOWN"
@@ -308,6 +317,7 @@ def _recent_efficiency_row(store: Store) -> Mapping[str, object]:
         "provider_attempts": len(calls),
         "attempts_by_purpose": dict(Counter(provider_purpose(call.get("purpose")) for call in calls)),
         "purpose_note": PURPOSE_NOTE,
+        "provider_model_role": _provider_model_role_usage(calls),
         "failed_provider_attempts": sum(call.get("outcome") in ("failed", "timeout") for call in calls),
         "provider_outcome_unknown": sum(call.get("outcome") not in ("succeeded", "failed", "timeout") for call in calls),
         "provider_seconds": elapsed["sum_seconds"],
@@ -315,7 +325,8 @@ def _recent_efficiency_row(store: Store) -> Mapping[str, object]:
         "invocation_elapsed": elapsed,
         "checks_executed": ran,
         "checks_reused": reused,
-        "validation_seconds": round(sum(max(0.0, row["updated_at"] - row["started_at"]) for row in validations), 3),
+        "validation_seconds": None if validation_seconds is None else round(validation_seconds, 3),
+        "validation_elapsed": validation_elapsed,
         "usage": usage,
         "billing_cost": billing_cost,
         "provider_reported_cost": billing_cost,

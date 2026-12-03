@@ -39,8 +39,8 @@ from .activity_periods import (
     query_activity_periods,
 )
 from .domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus, Stage, TaskStatus
-from .efficiency import PURPOSE_NOTE, PURPOSES
-from .operator import OperatorReport, execution_runtime_row, operator_report, pending_decision_rows
+from .efficiency import PURPOSE_NOTE, PURPOSES, _receipt_label, provider_purpose
+from .operator import RECENT_METRIC_LIMIT, OperatorReport, execution_runtime_row, operator_report, pending_decision_rows
 from .operator_attention import ATTENTION_CONTRACT, serialize_attention_queue
 from .operator_control import (
     CONTROL_CONTRACT,
@@ -442,6 +442,52 @@ def _safe_number(value: object) -> int | float | None:
     return None
 
 
+def _safe_elapsed_summary(value: object) -> dict[str, Any]:
+    elapsed = value if isinstance(value, Mapping) else {}
+    safe_elapsed = {}
+    for key in ("sample_count", "missing_count", "sum_seconds", "p50_seconds", "p95_seconds"):
+        value = _safe_recent_usage_count(elapsed.get(key)) if key.endswith("count") else _safe_number(elapsed.get(key))
+        if value is not None and value < 0:
+            value = None
+        safe_elapsed[key] = value
+    safe_elapsed.update(minimum_samples={"p50": 2, "p95": 20}, p95_method="nearest_rank")
+    return safe_elapsed
+
+
+def _safe_recent_usage_count(value: object) -> int | None:
+    # Browsers cannot represent integers above Number.MAX_SAFE_INTEGER exactly.
+    return value if type(value) is int and 0 <= value <= (1 << 53) - 1 else None
+
+
+def _safe_recent_usage_groups(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    groups = []
+    for row in value[:RECENT_METRIC_LIMIT]:
+        if not isinstance(row, Mapping):
+            continue
+        usage = row.get("usage")
+        if not isinstance(usage, Mapping):
+            continue
+        coverage = usage.get("field_coverage")
+        coverage = coverage if isinstance(coverage, Mapping) else {}
+        fields = {}
+        for field in ("input", "output", "cached_input"):
+            counts = coverage.get(field)
+            fields[field] = {
+                "observed": _safe_recent_usage_count(usage.get(field)),
+                "reporting_calls": _safe_recent_usage_count(counts.get("calls_reporting")) if isinstance(counts, Mapping) else None,
+            }
+        groups.append({
+            "provider": _receipt_label(row.get("provider")),
+            "model": _receipt_label(row.get("model")),
+            "role": provider_purpose(row.get("role")),
+            "provider_attempts": _safe_recent_usage_count(row.get("provider_attempts")),
+            "tokens": fields,
+        })
+    return groups
+
+
 def _objective_task_items(payload_text: object) -> tuple[str, list[dict[str, Any]]]:
     """Parse only the bounded, public planning shape; never return the stored payload."""
     if not isinstance(payload_text, str) or len(payload_text.encode("utf-8")) > OBJECTIVE_PAYLOAD_LIMIT:
@@ -685,6 +731,7 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
             for purpose in (*PURPOSES, "unknown")
         },
         "purpose_note": PURPOSE_NOTE,
+        "provider_model_role": _safe_recent_usage_groups(efficiency.get("provider_model_role")),
         "failed_provider_attempts": _safe_number(efficiency.get("failed_provider_attempts")),
         "provider_outcome_unknown": _safe_number(efficiency.get("provider_outcome_unknown")),
         "provider_seconds": _safe_number(efficiency.get("provider_seconds")),
@@ -693,7 +740,7 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
         "checks_reused": _safe_number(efficiency.get("checks_reused")),
         "validation_seconds": _safe_number(efficiency.get("validation_seconds")),
         "usage": {
-            key: (_safe_text(usage.get(key), 20) if key == "unit" else _safe_number(usage.get(key)))
+            key: (_safe_text(usage.get(key), 20) if key == "unit" else _safe_recent_usage_count(usage.get(key)))
             for key in (
                 "input", "output", "cached_input", "unit", "calls_reporting", "calls_unknown",
                 "requests", "request_calls_reporting", "request_calls_unknown",
@@ -705,16 +752,12 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
     }
     safe_efficiency["usage"]["costs"] = safe_costs
     safe_efficiency["usage"]["cost_comparable"] = bool(usage.get("cost_comparable"))
-    elapsed = efficiency.get("invocation_elapsed")
-    elapsed = elapsed if isinstance(elapsed, Mapping) else {}
-    safe_elapsed = {}
-    for key in ("sample_count", "missing_count", "sum_seconds", "p50_seconds", "p95_seconds"):
-        value = _safe_number(elapsed.get(key))
-        if value is not None and (value < 0 or (key.endswith("count") and not isinstance(value, int))):
-            value = None
-        safe_elapsed[key] = value
-    safe_elapsed.update(minimum_samples={"p50": 2, "p95": 20}, p95_method="nearest_rank")
-    safe_efficiency["invocation_elapsed"] = safe_elapsed
+    safe_efficiency["invocation_elapsed"] = _safe_elapsed_summary(efficiency.get("invocation_elapsed"))
+    if isinstance(efficiency.get("validation_elapsed"), Mapping):
+        safe_efficiency["validation_elapsed"] = {
+            **_safe_elapsed_summary(efficiency["validation_elapsed"]),
+            "window_basis": "most_recent_validation_execution_updates",
+        }
     coverage = usage.get("field_coverage")
     coverage = coverage if isinstance(coverage, Mapping) else {}
     safe_efficiency["usage"]["field_coverage"] = {}
@@ -722,7 +765,7 @@ def serialize_operator_report(report: OperatorReport) -> dict[str, Any]:
         row = coverage.get(field)
         row = row if isinstance(row, Mapping) else {}
         safe_efficiency["usage"]["field_coverage"][field] = {
-            key: value if type(value := row.get(key)) is int and value >= 0 else None
+            key: _safe_recent_usage_count(row.get(key))
             for key in ("calls_reporting", "calls_unknown")
         }
     cost_summary = ", ".join(f"{item['amount']} {item['currency']}" for item in safe_costs) or "UNKNOWN"
