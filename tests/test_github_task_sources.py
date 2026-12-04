@@ -3,7 +3,7 @@ import json
 import pytest
 from autonomy_support import commit, git, init_repo
 
-from stagemesh.cli import _sync_all_sources
+from stagemesh.cli import _SetupError, _sync_all_sources, main
 from stagemesh.config import load_config
 from stagemesh.domain import EvidenceKind, EvidenceStatus, Stage, TaskStatus
 from stagemesh.github import GitHubClient
@@ -303,8 +303,54 @@ def test_normal_source_refresh_reconciles_completed_spec_dependency(tmp_path, mo
 
         assert store.incomplete_dependencies("138") == []
         assert Scheduler(store).decision("138").eligible
+
+        _sync_all_sources(store, project, load_config(project), "138")
+
+        assert Scheduler(store).decision("138").eligible
+        assert store.source_state("github", "138")["satisfied_dependencies"] == [
+            {"task_id": "137", "kind": "approved_merged_spec", "commit": pin}
+        ]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("previously_blocked", [False, True])
+def test_continue_refreshes_spec_dependency_against_its_integration_branch(tmp_path, monkeypatch, previously_blocked):
+    project = init_repo(tmp_path / "project")
+    commit(project, {"base.md": "base\n"}, "base")
+    git(project, "switch", "-q", "-c", "window-staging")
+    pin = commit(project, {"spec.md": "approved\n"}, "merge approved spec")
+    git(project, "switch", "-q", "main")
+    integration_ref = "refs/heads/window-staging"
+
+    class Source:
+        def discover(self):
+            return _completed_spec_pair(pin=pin, include_other=False)
+
+    monkeypatch.setattr("stagemesh.cli.task_sources_from_config", lambda _config: [Source()])
+    project_store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        project_store.migrate()
+        config = load_config(project)
+        _sync_all_sources(project_store, project, config, None, integration_ref=integration_ref)
+        assert Scheduler(project_store).decision("138").eligible
+        assert project_store.get_task("137") is None
+        if previously_blocked:
+            _sync_all_sources(project_store, project, config, "138", integration_ref="refs/heads/main")
+            assert project_store.get_task("138")["status"] == TaskStatus.BLOCKED
+    finally:
+        project_store.close()
+
+    def stop_before_execution(store, _project, _make_coordinator, *, task_id, **_kwargs):
+        decision = Scheduler(store).decision(task_id)
+        assert decision.eligible, decision.reason
+        assert store.source_state("github", task_id)["satisfied_dependencies"] == [
+            {"task_id": "137", "kind": "approved_merged_spec", "commit": pin}
+        ]
+        raise _SetupError(47)
+
+    monkeypatch.setattr("stagemesh.cli.run_ready", stop_before_execution)
+    assert main(["--project", str(project), "continue", "--task", "138", "--integration-ref", integration_ref]) == 47
 
 
 def test_normal_refresh_restores_governing_spec_hold_until_pin_is_on_integration(
