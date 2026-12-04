@@ -237,3 +237,37 @@ def test_independent_review_unavailable_still_blocks_and_does_not_pass(tmp_path:
     fingerprint = runtime_fingerprint(project)
     assert reenter_blocked_task(store, TASK, fingerprint) is None
     assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
+
+
+class _InfrastructureFailureReviewer:
+    """A reviewer whose only outcome is an infrastructure failure with a given reason, as providers.py produces many."""
+
+    separate_roles = False
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def review(self, store, task_id, candidate_sha, project, **_kwargs):
+        bound = contract_for_candidate(store, task_id, candidate_sha, project)
+        store.add_evidence(
+            task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.CAPACITY,
+            {"review_infrastructure_failure": self.reason, "contract_hash": bound.digest},
+        )
+        return EvidenceStatus.CAPACITY
+
+
+def test_an_unlisted_review_infrastructure_failure_blocks_with_its_real_reason(tmp_path: Path):
+    rig = _setup_rig(tmp_path, review_pool_modes={"codex": "ok", "claude": "ok"}, require_independent=False)
+    coordinator, store = rig["coordinator"], rig["store"]
+    coordinator.tick()  # IMPLEMENT
+    coordinator.tick()  # VALIDATE
+    assert store.get_task(TASK)["stage"] == Stage.REVIEW
+    coordinator.reviewer = _InfrastructureFailureReviewer("capability_unavailable: browser runtime missing")
+
+    coordinator.tick()
+
+    assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
+    block = classify_block(store, TASK)
+    assert block is not None and block.kind == BlockKind.RECOVERABLE_OPERATIONAL
+    assert "capability_unavailable: browser runtime missing" in block.reason
+

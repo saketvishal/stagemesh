@@ -115,7 +115,12 @@ class TaskRecord:
     step_budget_state: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return dict(self.__dict__)
+        from .stop_taxonomy import classify_stop
+
+        data = dict(self.__dict__)
+        if self.stop_reason and self.outcome not in {"done", "pending"}:
+            data["stop"] = classify_stop(self.stop_reason, self.reason).to_dict()
+        return data
 
 
 @dataclass
@@ -1101,6 +1106,56 @@ def format_report(report: WaveReport) -> str:
 # --- real hooks -------------------------------------------------------------------------------------------------------------------
 
 
+_CHILD_REFUSAL_MARKERS = (
+    ("provider_qualification_", "REFUSED:provider_qualification"),
+    ("target selection error", "REFUSED:target_selection"),
+    ("continue refused:", "REFUSED:stage_dispatch"),
+)
+
+
+def classify_unstructured_child_output(stdout: str, stderr: str, returncode: int) -> RunResult:
+    """A child that exits without its JSON envelope crashed only if it left a traceback or nothing at all.
+
+    A plain-text refusal keeps its real cause instead of being reported as an infrastructure crash.
+    """
+    text = (stderr or stdout or "no output").strip()
+    if "Traceback (most recent call last)" not in text and text != "no output":
+        lowered = text.lower()
+        for marker, stop_reason in _CHILD_REFUSAL_MARKERS:
+            if marker in lowered:
+                return RunResult(stop_reason, text[-300:], returncode)
+    return RunResult("RUNNER_CRASH", text[-300:], returncode)
+
+
+CHILD_DEADLINE_GRACE_SECONDS = 120.0
+
+
+def run_child_bounded(
+    argv: list[str], env: dict[str, str], deadline: float | None, *, grace: float = CHILD_DEADLINE_GRACE_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    """Run one task child, killing its whole process tree if it outlives the window deadline plus `grace`.
+
+    The child enforces the deadline itself, but a hung git, hosting or provider call inside it would otherwise hold the
+    window open forever. A killed child reports RUNNER_CRASH with the reason, so the window ends and the task stays resumable.
+    """
+    from .execution import kill_process_tree, popen_descendant_kwargs
+
+    limit = None if deadline is None else max(1.0, deadline - time.time()) + grace
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **popen_descendant_kwargs())
+    try:
+        stdout, stderr = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        note = f"task process exceeded the window deadline by more than {int(grace)}s and its process tree was stopped"
+        return subprocess.CompletedProcess(argv, proc.returncode if proc.returncode is not None else -9, "", f"{note}\n{stderr}".strip())
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
+
 def subprocess_task_runner(
     project: Path, *, python: str | None = None, integration_ref: str | None = None,
     live_acceptance: str | None = None, scope_id: str | None = None,
@@ -1134,13 +1189,13 @@ def subprocess_task_runner(
         window_deadline = window_deadline_for_subprocess()
         if window_deadline is not None:
             env["STAGEMESH_WINDOW_DEADLINE"] = repr(float(window_deadline))
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
+        proc = run_child_bounded(argv, env, window_deadline)
         try:
             data = json.loads(proc.stdout)
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            return RunResult("RUNNER_CRASH", (proc.stderr or proc.stdout or "no output").strip()[-300:], proc.returncode)
+            return classify_unstructured_child_output(proc.stdout, proc.stderr, proc.returncode)
         reason = data.get("stop_reason")
         if not reason and data.get("refused"):
             reason = str(data.get("code") or "REFUSED").upper()
