@@ -267,29 +267,11 @@ class Coordinator:
             self.store, self.project, task_id, boundary,
             candidate_sha=candidate_sha, implementers=implementers, required_roles=required_roles,
             contract_hash=contract_hash, baseline_sha=baseline_sha,
-            record_refusal=boundary != BOUNDARY_PICKUP,
         )
-        if boundary == BOUNDARY_PICKUP and decision is not None and not decision.allowed:
-            decision = self._reuse_standing_approval(task_id, decision, contract_hash, baseline_sha)
         if decision is None or decision.allowed:
             return False
         self.last_approval_refusals.append({"task_id": task_id, **refusal_detail(decision, boundary, candidate_sha)})
         return True
-
-    def _reuse_standing_approval(self, task_id, decision, contract_hash, baseline_sha):
-        """A plan inside the owner's standing approval needs no new decision; anything else is recorded and refused."""
-        from .spec_planning import APPROVAL_BINDING_STALE, APPROVAL_MISSING, _record_refusal
-        from .standing_approval import apply_standing_approval
-
-        if decision.reason in {APPROVAL_MISSING, APPROVAL_BINDING_STALE} and apply_standing_approval(
-            self.store, self.project, task_id
-        ) is not None:
-            return check_accountable_approval(
-                self.store, self.project, task_id, BOUNDARY_PICKUP,
-                contract_hash=contract_hash, baseline_sha=baseline_sha,
-            )
-        _record_refusal(self.store, task_id, BOUNDARY_PICKUP, None, decision)
-        return decision
 
     def _possible_implementation_actors(self, task_id: str) -> tuple[str, ...]:
         """Every provider the executor could select for this dispatch, so a conflicting one is refused before any process starts."""

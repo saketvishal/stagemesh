@@ -270,4 +270,3 @@ def test_an_unlisted_review_infrastructure_failure_blocks_with_its_real_reason(t
     block = classify_block(store, TASK)
     assert block is not None and block.kind == BlockKind.RECOVERABLE_OPERATIONAL
     assert "capability_unavailable: browser runtime missing" in block.reason
-

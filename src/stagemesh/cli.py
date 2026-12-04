@@ -1886,16 +1886,6 @@ def command_approve_planning(args: argparse.Namespace) -> int:
         except ConfigValidationError as exc:
             raise RecoveryRefusal("invalid_config", f"config is invalid, approval authority unknown: {exc}") from exc
         try:
-            if getattr(args, "standing", False):
-                from .standing_approval import record_standing_approval
-
-                standing = record_standing_approval(store, args.task, authority=config.approval_authority)
-                if not args.json:
-                    state = "recorded" if standing["receipt_recorded"] else "already recorded"
-                    print(f"task {args.task}: standing planning approval {state} (receipt {standing['receipt_id']})")
-                    print(f"  contract: {standing['contract_hash']}")
-                    print("  new plans inside this contract's file scope reuse it; anything else needs a new decision")
-                return standing
             report = record_planning_approval(
                 store,
                 project,
@@ -6651,10 +6641,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Operator-only: record accountable approval of the task's current frozen planning spec (requires planning_gate.approval_authority)",
     )
     approve_planning.add_argument("--task", required=True)
-    approve_planning.add_argument(
-        "--standing", action="store_true",
-        help="Approve this task's exact frozen contract once; later plans inside its file scope reuse it without a new decision",
-    )
     approve_planning.add_argument("--json", action="store_true")
     approve_planning.set_defaults(func=command_approve_planning)
     attach_objective = sub.add_parser("attach-objective", help="Attach a terminal task to its accountable objective plan")
