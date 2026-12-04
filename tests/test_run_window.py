@@ -77,6 +77,29 @@ def go(tmp_path: Path, ids: list[str], behaviour: dict | None = None, hooks_edit
 # --- parsing and selection -------------------------------------------------------------------------------------------------------
 
 
+def test_read_only_selection_reuses_one_workload_check(tmp_path, monkeypatch):
+    import stagemesh.workload_preflight as workload
+
+    store, project, _rig, _hooks, _options, _config, _kwargs = window(tmp_path, ["1", "2", "3"])
+    calls = []
+    preflight = workload.preflight_workload
+
+    def observe(root, ledger):
+        calls.append(root)
+        return preflight(root, ledger)
+
+    monkeypatch.setattr(workload, "preflight_workload", observe)
+    monkeypatch.setattr(rw, "preflight_workload", observe)
+    try:
+        changes = store.conn.total_changes
+        selected, _ = rw.select_tasks(store, attempted=set(), limit=3, project=project)
+        assert selected == ["1", "2", "3"]
+        assert calls == [project]
+        assert store.conn.total_changes == changes
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(("text", "seconds"), [("2h", 7200), ("90m", 5400), ("45s", 45), ("1.5h", 5400), ("30", 30), (" 2H ", 7200)])
 def test_durations_parse(text: str, seconds: float) -> None:
     assert rw.parse_duration(text) == seconds

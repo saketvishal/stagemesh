@@ -18,7 +18,7 @@ from .autonomy.destructive_git import execute_preserved_cleanup
 from .autonomy.gitfacts import GitFacts
 from .capacity import CapacityKind
 from .concurrency import ProviderLimiter
-from .config import SELECTION_POLICIES
+from .config import SELECTION_POLICIES, StageMeshConfig
 from .contract_binding import bound_contract_from_record
 from .contracts import candidate_workspace, run_gate
 from .domain import ExecutionKind, ExecutionStatus
@@ -288,6 +288,22 @@ def default_pools(
             routed = stage_routes.get(stage)
             pools[stage] = tuple(([routed] if routed else []) + [n for n in ordered if n != routed])
     return pools
+
+
+def configured_stage_pools(
+    config: StageMeshConfig, adapters: list[RuntimeCommandAdapter], *, priorities: dict[str, int] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Resolve stage capabilities and routing from the same project configuration."""
+    if priorities is None:
+        priorities = {name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None}
+    capable = {
+        stage: {adapter.name for adapter in adapters if capability in adapter.capabilities}
+        for stage, capability in STAGE_CAPABILITY.items()
+    }
+    return default_pools(
+        [adapter.name for adapter in adapters], config.stage_routes, config.provider_pools,
+        config.single_agent_provider, config.routing_mode, capable=capable, priorities=priorities,
+    )
 
 
 def _failure_cooldown_seconds(reason: str, configured: float) -> float:

@@ -28,7 +28,7 @@ from .config import StageMeshConfig
 from .contracts import ChangeContract, ContractError, parse_contract
 from .mcp_capabilities import McpCapabilityError, configure_mcp_command
 from .provider_events import ProviderEventError, event_stream_command
-from .provider_pool import IMPLEMENT, REVIEW, default_pools
+from .provider_pool import IMPLEMENT, REVIEW, STAGE_CAPABILITY, configured_stage_pools
 from .providers import adapters_from_config
 
 _TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
@@ -257,29 +257,7 @@ def capability_preflight(
     root = Path(project).resolve()
     adapters = adapters_from_config(config)
     adapter_by_name = {adapter.name: adapter for adapter in adapters}
-    stage_capability = {IMPLEMENT: "code", REVIEW: "review"}
-    capable = {
-        stage: {
-            adapter.name
-            for adapter in adapters
-            if capability in adapter.capabilities
-        }
-        for stage, capability in stage_capability.items()
-    }
-    priorities = {
-        name: spec.priority
-        for name, spec in config.provider_specs.items()
-        if spec.priority is not None
-    }
-    pools = default_pools(
-        sorted(adapter_by_name),
-        config.stage_routes,
-        config.provider_pools,
-        config.single_agent_provider,
-        config.routing_mode,
-        capable=capable,
-        priorities=priorities,
-    )
+    pools = configured_stage_pools(config, adapters)
     stages: list[dict[str, object]] = []
     eligible_by_stage: dict[str, set[str]] = {}
     evidence_mode = skill_evidence_mode(root)
@@ -306,9 +284,9 @@ def capability_preflight(
                 reason = "not_configured"
             elif adapter.denied:
                 reason = f"not_authorized: {adapter.denied}"
-            elif stage_capability[stage] not in adapter.capabilities:
-                reason = f"missing_stage_capability: {stage_capability[stage]}"
-            elif adapter.check_stage_capacity(stage_capability[stage]) != CapacityKind.AVAILABLE:
+            elif STAGE_CAPABILITY[stage] not in adapter.capabilities:
+                reason = f"missing_stage_capability: {STAGE_CAPABILITY[stage]}"
+            elif adapter.check_stage_capacity(STAGE_CAPABILITY[stage]) != CapacityKind.AVAILABLE:
                 reason = "provider_command_unavailable"
             else:
                 try:
@@ -319,7 +297,7 @@ def capability_preflight(
                     observed_skill_requested = evidence_mode == "observed-load-required" and any(
                         item.kind in {"skill", "claude-plugin"} for item in attachments
                     )
-                    command = adapter.command_for(stage_capability[stage])
+                    command = adapter.command_for(STAGE_CAPABILITY[stage])
                     if any(item.kind == "claude-plugin" for item in attachments):
                         command = configure_claude_plugin_command(
                             command, [item.audit_payload() for item in attachments]

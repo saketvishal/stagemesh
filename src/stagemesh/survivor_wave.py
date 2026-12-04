@@ -1138,10 +1138,13 @@ def subprocess_task_runner(
         try:
             data = json.loads(proc.stdout)
         except ValueError:
+            data = None
+        if not isinstance(data, dict):
             return RunResult("RUNNER_CRASH", (proc.stderr or proc.stdout or "no output").strip()[-300:], proc.returncode)
-        if data.get("refused"):
-            return RunResult(str(data.get("code") or "REFUSED").upper(), str(data.get("message") or ""), proc.returncode)
-        return RunResult(str(data.get("stop_reason") or "UNKNOWN"), str(data.get("message") or ""), proc.returncode)
+        reason = data.get("stop_reason")
+        if not reason and data.get("refused"):
+            reason = str(data.get("code") or "REFUSED").upper()
+        return RunResult(str(reason or "UNKNOWN"), str(data.get("message") or ""), proc.returncode)
 
     return run
 

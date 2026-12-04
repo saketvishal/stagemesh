@@ -376,6 +376,8 @@ def test_subprocess_runner_maps_continue_output_to_a_run_result(tmp_path: Path, 
             sp.CompletedProcess([], 0, json.dumps({"stop_reason": "DONE", "message": ""}), ""),
             sp.CompletedProcess([], 2, json.dumps({"refused": True, "code": "current_problems", "message": "health has current problems"}), ""),
             sp.CompletedProcess([], 1, "Traceback (most recent call last): boom", ""),
+            sp.CompletedProcess([], 2, json.dumps({"refused": True, "stop_reason": "REFUSED:selection_scope", "message": "scope changed"}), ""),
+            sp.CompletedProcess([], 2, "[]", "expected an object"),
         ]
     )
     seen: list[list[str]] = []
@@ -396,6 +398,10 @@ def test_subprocess_runner_maps_continue_output_to_a_run_result(tmp_path: Path, 
     assert "--dry-run" not in seen[0] and seen[1][-4] == "156" and seen[2][-4] == "159"
     assert infrastructure_signature(refused) == "message:health has current problems"
     assert infrastructure_signature(crashed).startswith("RUNNER_CRASH:")
+    scope = run("160", 6)
+    assert (scope.stop_reason, scope.message) == ("REFUSED:selection_scope", "scope changed")
+    malformed = run("161", 6)
+    assert (malformed.stop_reason, malformed.message) == ("RUNNER_CRASH", "expected an object")
 
 
 @pytest.mark.parametrize("mode", [None, "skip_failed", "required"])
