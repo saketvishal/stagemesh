@@ -49,6 +49,7 @@ _STRING_ATTRIBUTES = {
     "user.account_uuid",
 }
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_SDK_FIELD_MISSING = object()
 
 
 class ClaudeEvidenceRefused(ValueError):
@@ -120,8 +121,9 @@ def assemble_claude_review_package(
 
 
 def _validation_package(
-    store: Store, task: str, candidate: str, bound: BoundChangeContract, policy: dict | None, required_gates: set[str],
-) -> dict:
+    store: Store, task: str, candidate: str, bound: BoundChangeContract,
+    policy: dict[str, object] | None, required_gates: set[str],
+) -> dict[str, object]:
     rows = store.conn.execute(
         "SELECT id, status, payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind='VALIDATION' "
         "ORDER BY created_at DESC, rowid DESC", (task, candidate),
@@ -148,7 +150,7 @@ def _validation_package(
     raise ClaudeEvidenceRefused("Claude review package lacks complete validation evidence")
 
 
-def _executed_package_gates(payload: dict, required_gates: set[str]) -> list[str]:
+def _executed_package_gates(payload: dict[str, object], required_gates: set[str]) -> list[str]:
     checks = payload.get("validation_checks")
     executed = checks.get("executed") if isinstance(checks, dict) and checks.get("missing") == [] else None
     if not isinstance(executed, list) or not all(isinstance(gate, str) and gate for gate in executed):
@@ -177,6 +179,8 @@ def _text_candidate_diff(project: Path, baseline: str, candidate: str) -> str:
         if not paths or any(row.startswith("-\t") for row in paths.splitlines()):
             raise ClaudeEvidenceRefused("Claude tool-free review requires a complete text diff")
         patch = git.run(*mode, "--full-index", baseline, candidate, "--", encoding="utf-8").stdout
+        if not isinstance(patch, str):
+            raise ClaudeEvidenceRefused("Claude review candidate diff is unavailable")
         if any(row.startswith(("+Subproject commit ", "-Subproject commit ")) for row in patch.splitlines()):
             raise ClaudeEvidenceRefused("Claude tool-free review cannot inspect a submodule change")
         return patch
@@ -217,7 +221,7 @@ class ClaudeReviewBinding:
 class ClaudeSdkReviewResult:
     """Projection of the owned SDK's sole top-level assistant and successful result.
 
-    The caller derives both text digests independently before review classification.
+    Both text digests derive independently from the owned messages before classification.
     """
 
     session_uuid: str
@@ -225,6 +229,106 @@ class ClaudeSdkReviewResult:
     model: str
     assistant_text_digest: str
     result_text_digest: str
+
+
+@dataclass(frozen=True)
+class ClaudeSdkMessageTypes:
+    """Exact message classes from the caller's verified installed Agent SDK."""
+
+    assistant: type[object]
+    result: type[object]
+    text: type[object]
+
+
+def project_claude_sdk_review(
+    messages: Sequence[object],
+    *,
+    sdk_types: ClaudeSdkMessageTypes,
+    expected_session_uuid: str,
+    expected_model: str,
+) -> ClaudeSdkReviewResult:
+    """Project a complete post-input capture from the owned, pinned SDK session.
+
+    Inspect the full private stream through its observed end. The SDK's
+    receive_response() can stop at the first ResultMessage and cannot prove this.
+    """
+    if len(messages) != 2 or len({sdk_types.assistant, sdk_types.result, sdk_types.text}) != 3:
+        raise ClaudeEvidenceRefused("Claude SDK review requires exactly two owned records")
+    assistant, result = messages
+    if type(assistant) is not sdk_types.assistant or type(result) is not sdk_types.result:
+        raise ClaudeEvidenceRefused("Claude SDK review records are out of order or unexpected")
+    try:
+        session = _uuid(expected_session_uuid)
+        message = _uuid(getattr(assistant, "uuid", None))
+    except ValueError:
+        raise ClaudeEvidenceRefused("Claude SDK review identity is invalid") from None
+    if (
+        not expected_model
+        or getattr(assistant, "session_id", None) != session
+        or getattr(result, "session_id", None) != session
+        or getattr(assistant, "model", None) != expected_model
+    ):
+        raise ClaudeEvidenceRefused("Claude SDK review session or model changed")
+    assistant_text = _sdk_assistant_text(assistant, sdk_types.text)
+    result_text = _sdk_result_text(result, expected_model)
+    if assistant_text != result_text:
+        raise ClaudeEvidenceRefused("Claude SDK result does not match the exact assistant text")
+    try:
+        assistant_digest = hashlib.sha256(assistant_text.encode("utf-8")).hexdigest()
+        result_digest = hashlib.sha256(result_text.encode("utf-8")).hexdigest()
+    except UnicodeError:
+        raise ClaudeEvidenceRefused("Claude SDK result text is not valid UTF-8") from None
+    return ClaudeSdkReviewResult(session, message, expected_model, assistant_digest, result_digest)
+
+
+def _sdk_assistant_text(assistant: object, text_type: type[object]) -> str:
+    if (
+        getattr(assistant, "parent_tool_use_id", _SDK_FIELD_MISSING) is not None
+        or getattr(assistant, "error", _SDK_FIELD_MISSING) is not None
+        or getattr(assistant, "stop_reason", _SDK_FIELD_MISSING) not in (None, "end_turn")
+    ):
+        raise ClaudeEvidenceRefused("Claude SDK assistant output is nested or incomplete")
+    blocks = getattr(assistant, "content", None)
+    if not isinstance(blocks, list) or not blocks:
+        raise ClaudeEvidenceRefused("Claude SDK assistant has no review text")
+    text_parts = []
+    for block in blocks:
+        text = getattr(block, "text", None)
+        if type(block) is not text_type or not isinstance(text, str):
+            raise ClaudeEvidenceRefused("Claude SDK review output must be text-only")
+        text_parts.append(text)
+    return "".join(text_parts)
+
+
+def _sdk_result_text(result: object, expected_model: str) -> str:
+    turns = getattr(result, "num_turns", None)
+    if (
+        getattr(result, "subtype", None) != "success"
+        or getattr(result, "is_error", None) is not False
+        or type(turns) is not int
+        or turns != 1
+        or getattr(result, "stop_reason", None) != "end_turn"
+        or getattr(result, "terminal_reason", None) != "completed"
+        or getattr(result, "origin", _SDK_FIELD_MISSING) not in (None, {"kind": "human"})
+    ):
+        raise ClaudeEvidenceRefused("Claude SDK result is not one successful completed review turn")
+    forbidden_values = ("api_error_status", "deferred_tool_use", "structured_output")
+    if any(getattr(result, name, _SDK_FIELD_MISSING) is not None for name in forbidden_values):
+        raise ClaudeEvidenceRefused("Claude SDK result carries an error or an unsupported output")
+    if any(
+        getattr(result, name, _SDK_FIELD_MISSING) not in (None, [])
+        for name in ("permission_denials", "errors")
+    ):
+        raise ClaudeEvidenceRefused("Claude SDK result carries errors or tool activity")
+    model_usage = getattr(result, "model_usage", None)
+    if model_usage is not None and (
+        not isinstance(model_usage, dict) or set(model_usage) - {expected_model}
+    ):
+        raise ClaudeEvidenceRefused("Claude SDK result reports another model")
+    text = getattr(result, "result", None)
+    if not isinstance(text, str) or not text.strip():
+        raise ClaudeEvidenceRefused("Claude SDK result has no review text")
+    return text
 
 
 @dataclass(frozen=True)

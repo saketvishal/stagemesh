@@ -539,3 +539,175 @@ def test_opaque_binary_attributes_cannot_supply_authenticated_identity(session):
     assert session.send("/v1/metrics", data) == 400
     with pytest.raises(claude.ClaudeEvidenceRefused, match="closed"):
         session.evidence.startup_account_reference()
+
+
+@dataclass(frozen=True)
+class SdkTextBlock:
+    text: str
+
+
+@dataclass(frozen=True)
+class SdkAssistantMessage:
+    content: list[object]
+    model: str
+    session_id: str | None
+    uuid: str | None
+    parent_tool_use_id: str | None = None
+    error: str | None = None
+    stop_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class SdkResultMessage:
+    session_id: str
+    result: str | None
+    subtype: str = "success"
+    is_error: bool = False
+    num_turns: int = 1
+    stop_reason: str | None = "end_turn"
+    terminal_reason: str | None = "completed"
+    origin: dict[str, str] | None = None
+    structured_output: object = None
+    permission_denials: list[object] | None = None
+    deferred_tool_use: object = None
+    errors: list[str] | None = None
+    api_error_status: int | None = None
+    model_usage: dict[str, object] | None = None
+
+
+_SDK_TYPES = claude.ClaudeSdkMessageTypes(SdkAssistantMessage, SdkResultMessage, SdkTextBlock)
+
+
+def sdk_messages(session, text: str | None = None) -> tuple[SdkAssistantMessage, SdkResultMessage]:
+    output = session.text if text is None else text
+    sdk_session = session.evidence.session_uuid
+    return (
+        SdkAssistantMessage([SdkTextBlock(output)], session.model, sdk_session, session.assistant),
+        SdkResultMessage(sdk_session, output),
+    )
+
+
+def project_sdk_review(session, messages):
+    return claude.project_claude_sdk_review(
+        messages,
+        sdk_types=_SDK_TYPES,
+        expected_session_uuid=session.evidence.session_uuid,
+        expected_model=session.model,
+    )
+
+
+def test_owned_sdk_projection_preserves_exact_text_bytes_and_joins_terminal_evidence(session):
+    parts = ['{"decision":"PASS",', '"notes":"é"}\n']
+    exact = "".join(parts)
+    assistant, result = sdk_messages(session, exact)
+    assistant = replace(assistant, content=[SdkTextBlock(part) for part in parts])
+    result = replace(
+        result,
+        origin={"kind": "human"},
+        permission_denials=[],
+        model_usage={session.model: object()},
+    )
+    session.release()
+    assert session.send("/v1/logs", session.logs(*session.events())) == 200
+    projection = project_sdk_review(session, [assistant, result])
+    proof = session.evidence.accept_result(
+        session.binding, projection, revalidate=lambda: session.package
+    )
+    exact_digest = hashlib.sha256(exact.encode("utf-8")).hexdigest()
+    assert projection.assistant_text_digest == projection.result_text_digest == exact_digest
+    assert proof.response_digest == exact_digest
+    assert exact not in repr(projection) and exact not in repr(proof)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "empty",
+        "missing_assistant",
+        "missing_result",
+        "reversed",
+        "duplicate_assistant",
+        "duplicate_result",
+        "extra_output",
+        "foreign_result",
+    ],
+)
+def test_sdk_projection_rejects_truncated_unordered_or_extra_stream_records(session, shape):
+    assistant, result = sdk_messages(session)
+    selection = {
+        "empty": [],
+        "missing_assistant": [result],
+        "missing_result": [assistant],
+        "reversed": [result, assistant],
+        "duplicate_assistant": [assistant, assistant, result],
+        "duplicate_result": [assistant, result, result],
+        "extra_output": [assistant, result, SimpleNamespace(subtype="unexpected")],
+        "foreign_result": [assistant, SimpleNamespace(**vars(result))],
+    }
+    with pytest.raises(claude.ClaudeEvidenceRefused, match="SDK review"):
+        project_sdk_review(session, selection[shape])
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("session_id", str(uuid4())),
+        ("session_id", None),
+        ("uuid", None),
+        ("uuid", "not-a-uuid"),
+        ("model", "unexpected-model"),
+        ("parent_tool_use_id", "tool_unit_test"),
+        ("error", "rate_limit"),
+        ("stop_reason", "tool_use"),
+        ("stop_reason", "max_tokens"),
+        ("content", []),
+        ("content", [SimpleNamespace(text="not a typed text block")]),
+        ("content", [SdkTextBlock("text"), SimpleNamespace(name="shell", input={})]),
+        ("content", [SdkTextBlock(2)]),
+    ],
+)
+def test_sdk_projection_requires_exact_top_level_tool_free_assistant(session, field, value):
+    assistant, result = sdk_messages(session)
+    with pytest.raises(claude.ClaudeEvidenceRefused, match="SDK"):
+        project_sdk_review(session, [replace(assistant, **{field: value}), result])
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("session_id", str(uuid4())),
+        ("subtype", "error_max_turns"),
+        ("is_error", True),
+        ("is_error", 0),
+        ("num_turns", True),
+        ("num_turns", 0),
+        ("num_turns", 2),
+        ("stop_reason", "refusal"),
+        ("stop_reason", "max_tokens"),
+        ("terminal_reason", "aborted_streaming"),
+        ("terminal_reason", None),
+        ("origin", {"kind": "task-notification"}),
+        ("structured_output", {"decision": "PASS"}),
+        ("permission_denials", [{"tool_name": "Bash"}]),
+        ("deferred_tool_use", {"tool_name": "Bash"}),
+        ("errors", ["private synthetic failure"]),
+        ("api_error_status", 429),
+        ("model_usage", {"unexpected-model": {}}),
+        ("result", None),
+        ("result", " "),
+        ("result", "Synthetic exact review result\n"),
+    ],
+)
+def test_sdk_projection_rejects_incomplete_non_tool_free_or_different_results(
+    session, field, value
+):
+    assistant, result = sdk_messages(session)
+    with pytest.raises(claude.ClaudeEvidenceRefused, match="SDK") as refused:
+        project_sdk_review(session, [assistant, replace(result, **{field: value})])
+    assert "private synthetic failure" not in str(refused.value)
+
+
+def test_sdk_projection_rejects_unencodable_exact_result(session):
+    assistant, result = sdk_messages(session, "private\ud800")
+    with pytest.raises(claude.ClaudeEvidenceRefused, match="not valid UTF-8"):
+        project_sdk_review(session, [assistant, result])

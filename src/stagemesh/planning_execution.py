@@ -12,26 +12,29 @@ import os
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from . import provider_operations, provider_planning_operations
 from .concurrency import IntegrationLockTimeout
-from .config import StageMeshConfig
+from .config import ConfigValidationError, StageMeshConfig
+from .contracts import ContractError
 from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import CallRecorder
 from .execution import (
     PROVIDER_TIMEOUT,
+    STOP_CLEANUP_SECONDS,
     classify_failure,
     communicate_bounded,
+    kill_process_tree,
     popen_session_kwargs,
     provider_timeout_seconds,
 )
 from .execution_ownership import RESEARCH_PROCESS_TREE
 from .persistence import Store
 from .process_identity import owner_execution_fields, popen_identity
-from . import provider_operations, provider_planning_operations
 from .provider_pool import REVIEW, ProviderPool, default_pools, describe_verdicts
 from .providers import (
     RuntimeCommandAdapter,
@@ -914,6 +917,57 @@ def _run_role(
         )
 
 
+def _bind_planning_process(
+    store: Store, operation: provider_operations.DispatchIntent, proc: subprocess.Popen[str]
+) -> None:
+    process = None
+    try:
+        process = popen_identity(proc)
+        provider_operations.bind_process(
+            store,
+            operation,
+            pid=process.pid,
+            process_create_time=process.create_time,
+            boot_id=process.boot_id,
+            executable=process.executable,
+        )
+    except BaseException:
+        # The in-memory child handle allows bounded cleanup. The durable operation must stay UNKNOWN.
+        if proc.poll() is None:
+            try:
+                if process is not None and process.is_known:
+                    kill_process_tree(proc)
+                else:
+                    proc.kill()
+            except OSError:
+                with suppress(OSError):
+                    proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=STOP_CLEANUP_SECONDS)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
+        raise
+
+
+def _require_current_planning_inputs(
+    store: Store, project: Path, task_id: str, purpose: str, expected: provider_operations.OperationInputs,
+) -> None:
+    try:
+        _require_workload_selection(store, project, task_id)
+        _recheck_planning_decisions(store, project, task_id, purpose)
+        current = provider_planning_operations.current_planning_inputs(store, project, task_id, purpose)
+    except provider_operations.OperationRefusal as exc:
+        raise PlanningExecutionError(exc.code, str(exc)) from exc
+    except (ConfigValidationError, ContractError, PlanningSpecError, json.JSONDecodeError, OSError, UnicodeError) as exc:
+        raise PlanningExecutionError(
+            "planning_authority_invalid", "Planning authority could not be read or validated before dispatch",
+        ) from exc
+    if current != expected:
+        raise PlanningExecutionError("planning_operation_inputs_changed", "Planning authority changed before dispatch")
+
+
 def _run_role_once(
     store: Store,
     project: Path,
@@ -955,22 +1009,33 @@ def _run_role_once(
         budget = _provider_budget_refusal(store, task_id, project)
         if budget:
             raise PlanningExecutionError("budget_exhausted", budget)
-        _require_workload_selection(store, project, task_id)
+        launch_environment = _review_provider_environment(checkout, checkout, adapter.name)
+        session_options = popen_session_kwargs()
         if operation_inputs is not None:
-            _recheck_planning_decisions(store, project, task_id, purpose)
-            current = provider_planning_operations.current_planning_inputs(store, project, task_id, purpose)
-            if current != operation_inputs:
-                raise PlanningExecutionError('planning_operation_inputs_changed', 'Planning authority changed before dispatch')
+            _require_current_planning_inputs(store, project, task_id, purpose, operation_inputs)
             try:
                 operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=None, command=identity)
             except provider_operations.OperationRefusal as exc:
                 raise PlanningExecutionError(exc.code, str(exc)) from exc
             execution_id = operation.execution_id
         else:
+            _require_workload_selection(store, project, task_id)
             execution_id = store.start_execution(
                 task_id=task_id, claim_id=None, kind=ExecutionKind.REVIEW, actor=adapter.name,
                 candidate_sha=baseline_sha, process_tree_scope=RESEARCH_PROCESS_TREE, **owner_execution_fields(),
             )
+        if operation is not None and operation_inputs is not None:
+            try:
+                _require_current_planning_inputs(store, project, task_id, purpose, operation_inputs)
+                refusal = _authorization_refusal(adapter, project, "review", command=command)
+                if refusal:
+                    raise PlanningExecutionError("provider_not_authorized", refusal)
+            except PlanningExecutionError as exc:
+                reason = exc.code if exc.code == "provider_not_authorized" else "planning_dispatch_authority_changed"
+                provider_operations.cancel_unstarted(store, operation, result=reason)
+                operation = None
+                execution_id = None
+                raise
         cleanup_confirmed = False
         try:
             proc = subprocess.Popen(
@@ -982,8 +1047,8 @@ def _run_role_once(
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                env=_review_provider_environment(checkout, checkout, adapter.name),
-                **popen_session_kwargs(),
+                env=launch_environment,
+                **session_options,
             )
         except OSError as exc:
             cleanup_confirmed = True
@@ -995,11 +1060,10 @@ def _run_role_once(
                 "planning_provider_unavailable", f"{purpose} provider could not start"
             ) from exc
         call = CallRecorder(store, task_id, f"planning_{purpose}", adapter.name)
-        process = popen_identity(proc)
         if operation is not None:
-            provider_operations.bind_process(store, operation, pid=process.pid,
-                process_create_time=process.create_time, boot_id=process.boot_id, executable=process.executable)
+            _bind_planning_process(store, operation, proc)
         else:
+            process = popen_identity(proc)
             store.conn.execute(
                 "UPDATE executions SET pid=?, process_create_time=?, boot_id=?, executable=? "
                 "WHERE id=? AND status='RUNNING'",

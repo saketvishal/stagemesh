@@ -70,6 +70,7 @@ from .mcp_capabilities import McpCapabilityError, configure_mcp_command
 from .persistence import Store
 from .process_identity import owner_execution_fields, popen_identity
 from .provider_catalog import catalog_commands, catalog_definitions, write_capable_command
+from .provider_codex_app_server import is_codex_app_server_command
 from .provider_events import (
     CAPABILITY_EVIDENCE_MISSING,
     CAPABILITY_POLICY_VIOLATION,
@@ -111,6 +112,29 @@ from .workspaces import (
 MAX_EXECUTION_RESULT_CHARS = 200
 PROVIDER_PERMISSION_DENIED = "provider_permission_denied"
 AGY_SETTINGS_UNAVAILABLE = "agy_settings_unavailable"
+OWNED_CODEX_HANDSHAKE_REQUIRED = "provider_qualification_owned_handshake_required"
+_CODEX_STARTUP_OPTIONS_WITH_VALUES = frozenset({
+    "-a", "--ask-for-approval", "-c", "--config", "-C", "--cd", "-i", "--image",
+    "-m", "--model", "-p", "--profile", "-s", "--sandbox", "--add-dir", "--disable",
+    "--enable", "--local-provider", "--permissions", "--remote", "--remote-auth-token-env",
+})
+
+
+def _codex_app_server_requested(command: Sequence[str]) -> bool:
+    """Identify requests for the handshake, including unsupported startup overrides."""
+    if is_codex_app_server_command(command):
+        return True
+    if not command or Path(command[0]).name.casefold() not in {"codex", "codex.exe"}:
+        return False
+    arguments = iter(command[1:])
+    for argument in arguments:
+        if argument == "--":
+            return False
+        if argument in _CODEX_STARTUP_OPTIONS_WITH_VALUES:
+            next(arguments, None)
+        elif not argument.startswith("-"):
+            return argument == "app-server"
+    return False
 
 
 IMPLEMENTATION_DISCIPLINE = (
@@ -287,12 +311,16 @@ class RuntimeCommandAdapter:
 
     def check_capacity(self) -> str:
         cmd = self.command_for("code") if "code" in self.capabilities else self.command
+        if _codex_app_server_requested(cmd):
+            return CapacityKind.PERMISSION
         executable = cmd[0] if cmd else ""
         return CapacityKind.AVAILABLE if executable and shutil.which(executable) else CapacityKind.UNKNOWN
 
     def check_stage_capacity(self, capability: str) -> str:
         """Is the command this provider would run for that stage callable? (check_capacity() only looks at the default command.)"""
         command = self.command_for(capability)
+        if _codex_app_server_requested(command):
+            return CapacityKind.PERMISSION
         if not command or not shutil.which(command[0]):
             return CapacityKind.UNKNOWN
         has_settings = any(argument == "--settings" or argument.startswith("--settings=") for argument in command[1:])
@@ -306,6 +334,8 @@ class RuntimeCommandAdapter:
     def execute(self, store: Store, task_id: str, claim_id: str | None, project: Path) -> ExecutionResult:
         from .workload_preflight import require_frozen_workload_selection
 
+        if _codex_app_server_requested(self.command_for("code")):
+            return ExecutionResult(ExecutionStatus.FAILED, failure_reason=OWNED_CODEX_HANDSHAKE_REQUIRED)
         refused = _authorization_refusal(self, project, "code")
         if refused:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=f"provider_not_authorized: {refused}")
@@ -988,6 +1018,8 @@ class RuntimeCommandAdapter:
         from .workload_preflight import require_frozen_workload_selection
         from . import provider_operations, provider_review_operations
 
+        if _codex_app_server_requested(self.command_for("review")):
+            return _review_infrastructure_failure(OWNED_CODEX_HANDSHAKE_REQUIRED)
         try:
             store, task_id = provider_review_operations.review_context(store, Path(project), task_id, candidate_sha)
         except provider_operations.OperationRefusal as exc:
@@ -2003,8 +2035,11 @@ def _authorization_refusal(
 
     if adapter.denied:
         return adapter.denied
+    argv = adapter.command_for(capability) if command is None else command
+    if _codex_app_server_requested(argv):
+        return OWNED_CODEX_HANDSHAKE_REQUIRED
     return provider_authorization.refusal(
-        Path(project), adapter.name, adapter.command_for(capability) if command is None else command,
+        Path(project), adapter.name, argv,
         build_time_allowed=adapter.allowed_at_build,
         permitted_codex_config=permitted_codex_config,
     )

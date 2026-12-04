@@ -22,6 +22,75 @@ def bind_inputs(monkeypatch, rig, *, readiness=True):
             _dispatch_receipt(rig.store, adapter)
 
 
+@pytest.mark.parametrize("arguments", [
+    ("app-server",),
+    ("app-server", "--listen", "stdio://"),
+    ("app-server", "--listen", "ws://localhost:8080"),
+    ("-c", "model=synthetic", "app-server"),
+    ("-m", "exec", "app-server"),
+    ("--remote", "ws://localhost:8080", "app-server"),
+])
+@pytest.mark.parametrize("entry", ["implement", "review", "unscoped-review"])
+def test_runtime_codex_app_server_refuses_plain_smoke_evidence(
+    tmp_path, monkeypatch, arguments, entry,
+):
+    import os
+    from contextlib import closing
+
+    from stagemesh import provider_review_operations
+    from stagemesh.capacity import CapacityKind
+    from stagemesh.persistence import Store
+
+    executable = tmp_path / ("codex.exe" if os.name == "nt" else "codex")
+    executable.write_bytes(b"Synthetic executable. Any launch is a test failure.")
+    executable.chmod(0o755)
+    ordinary = (str(executable), "-m", "app-server", "exec")
+    protected = (str(executable), *arguments)
+    is_implementation = entry == "implement"
+    adapter = providers.RuntimeCommandAdapter(
+        "codex", ordinary,
+        implement_command=protected if is_implementation else None,
+        review_command=None if is_implementation else protected,
+    )
+
+    def unexpected_boundary(*args, **kwargs):
+        pytest.fail("unqualified app-server entered a workspace, research, or process boundary")
+
+    with closing(Store(tmp_path / "state.db")) as store:
+        store.migrate()
+        task = store.upsert_task("Synthetic app-server task", source="fixture", source_id="1")
+        candidate = "a" * 40
+        capability = "code" if is_implementation else "review"
+        smoke = _dispatch_receipt(store, adapter)
+        assert smoke["command_fingerprints"][capability]
+        monkeypatch.setattr(providers, "owned_workspace", unexpected_boundary)
+        monkeypatch.setattr(providers, "_prepare_review_checkout", unexpected_boundary)
+        monkeypatch.setattr(providers.RuntimeCommandAdapter, "_run_research", unexpected_boundary)
+        monkeypatch.setattr(providers.subprocess, "Popen", unexpected_boundary)
+        reason = "provider_qualification_owned_handshake_required"
+        if is_implementation:
+            result = adapter.execute(store, task, None, tmp_path)
+            assert result.status == ExecutionStatus.FAILED
+            assert result.failure_reason == reason
+        elif entry == "review":
+            review = provider_review_operations.enter_review(
+                store, tmp_path, task, candidate, "normal",
+            )
+            try:
+                result = adapter.review_candidate("Synthetic review", tmp_path, candidate)
+            finally:
+                provider_review_operations.leave_review(review)
+            assert json.loads(result)["reason"] == reason
+        else:
+            result = adapter.review_candidate("Synthetic review", tmp_path, candidate)
+            assert json.loads(result)["reason"] == reason
+        other_stage = "review" if is_implementation else "code"
+        assert adapter.check_stage_capacity(capability) == CapacityKind.PERMISSION
+        assert adapter.check_stage_capacity(other_stage) == CapacityKind.AVAILABLE
+        assert not list(store.running_executions())
+        assert not list(store.task_audit_events(provider_operations.EVENT, task))
+
+
 @pytest.mark.parametrize('runtime', [False, True])
 def test_protected_dispatch_without_readiness_cannot_launch(tmp_path, monkeypatch, runtime):
     from stagemesh.execution import SubprocessExecutor
