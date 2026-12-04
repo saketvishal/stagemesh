@@ -1466,6 +1466,71 @@ def test_a_provider_setup_that_cannot_review_independently_refuses_to_start(tmp_
     assert report.refused and rig.runs == [] and seen["strict_live"] is True and report.next_command == "stagemesh capacity"
 
 
+@pytest.mark.parametrize("paused", [False, True])
+def test_only_temporary_provider_capacity_allows_retained_validation(tmp_path: Path, paused: bool) -> None:
+    import time
+
+    from stagemesh.provider_pause import set_provider_paused
+
+    def validate(rig: Rig, task_id: str) -> RunResult:
+        worker = rig.worker_store()
+        try:
+            worker.advance_task(task_id, Stage.REVIEW)
+        finally:
+            worker.close()
+        return RunResult("WAITING_FOR_CAPACITY")
+
+    store, project, rig, hooks, options, _, kwargs = window(
+        tmp_path, ["1", "2", "3"], {"2": validate}, integration_mode="local",
+    )
+    hooks.run_retained_stage = hooks.run_task
+    hooks.run_task = lambda *_: pytest.fail("ordinary child launched during a capacity hold")
+    with store.conn:
+        candidate = GitFacts(project).resolve("HEAD")
+        bind_task_contract(store, project, "2", store.task_baseline("2"))
+        store.add_candidate("2", candidate, "builder", True)
+        store.advance_task("2", Stage.VALIDATE)
+        store.add_candidate("3", candidate, "builder", True)
+        store.advance_task("3", Stage.REVIEW)
+    config_path = project / ".stagemesh" / "config.json"
+    config_path.write_text(json.dumps({
+        "providers": {
+            "builder": {"command": f'"{sys.executable}" -c "pass" builder', "capabilities": ["IMPLEMENT"]},
+            "reviewer": {"command": f'"{sys.executable}" -c "pass" reviewer', "capabilities": ["REVIEW"]},
+        },
+        "authorization": {"unattended_providers": ["builder", "reviewer"]},
+        "routing": {"require_independent_review": True},
+    }), encoding="utf-8")
+    for provider, stage in (("builder", "IMPLEMENT"), ("reviewer", "REVIEW")):
+        store.add_audit_event("provider.failure", {
+            "provider": provider, "stage": stage, "reason": "quota_rate_limit", "retry_at": time.time() + 3600,
+        })
+    if paused:
+        set_provider_paused(store, "reviewer", {"builder", "reviewer"}, paused=True)
+    kwargs["provider_check"] = rw.provider_pool_check
+    options.open_prs = False
+    try:
+        config = cli_module.load_config(project)
+        plan_checks = [rw.provider_pool_check(store, config, strict_live=False)]
+        retained_only = rw.allow_retained_stages(store, project, options, plan_checks)
+        assert retained_only == (not paused)
+        if retained_only:
+            planned, _ = rw.planned_selection(store, options, project, retained_stage_only=True)
+            assert planned == ["2"]
+            expired = rw.replace(plan_checks[0], fatal=True, provider_retry_at=time.time() - 1)
+            assert not rw.allow_retained_stages(store, project, options, [expired])
+        report = rw.run_window(store, project, config, options, hooks,
+                               base_ref="refs/heads/main", **kwargs)
+        provider_check = next(check for check in report.preflight if check.name == "providers")
+        assert provider_check.provider_readiness == ("blocked" if paused else "temporary_capacity")
+        assert report.refused == paused
+        assert rig.runs == ([] if paused else ["2"])
+        assert store.get_task("2")["stage"] == (Stage.VALIDATE if paused else Stage.REVIEW)
+        assert report.next_command == "stagemesh capacity"
+    finally:
+        store.close()
+
+
 def test_real_run_window_preflight_requires_project_provider_authorization(tmp_path: Path) -> None:
     store, project = make_store(tmp_path, [])
     config_path = project / ".stagemesh" / "config.json"

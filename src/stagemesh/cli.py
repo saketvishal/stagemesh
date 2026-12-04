@@ -1253,6 +1253,7 @@ def _build_coordinator(
     """
     if live_acceptance is None:
         live_acceptance = getattr(args, "live_acceptance", None)
+    retained_only = getattr(args, "retained_stage_only", False)
     # Wire real provider adapters unless --dry-run is requested.
     executor = None
     reviewer = None
@@ -1345,7 +1346,7 @@ def _build_coordinator(
             hasattr(args, "no_wait_for_providers") and not args.no_wait_for_providers
             and pool.next_retry_at(store, task_stage or IMPLEMENT, target.task_id if target else "", implementer) is not None
         )
-        if not ok and not temporary_queue_wait:
+        if not ok and not temporary_queue_wait and not retained_only:
             print(diagnostic, file=sys.stderr)
             raise _SetupError(2)
         executor = PooledExecutor(pool)
@@ -1387,6 +1388,7 @@ def _build_coordinator(
                 parallel.lock,
                 max_rebases=config.parallel.integration_rebase_attempts,
                 on_event=parallel.on_integration_event,
+                retain_exact_candidate=retained_only,
             )
             if parallel
             else SerializedIntegrator(
@@ -1394,6 +1396,7 @@ def _build_coordinator(
                 require_independent_review,
                 IntegrationLock(runtime_dir(project) / "integration.lock"),
                 max_rebases=config.parallel.integration_rebase_attempts,
+                retain_exact_candidate=retained_only,
             )
         )
         if autonomy.enabled:
@@ -1415,6 +1418,7 @@ def _build_coordinator(
                 parallel.lock if parallel else IntegrationLock(runtime_dir(project) / "integration.lock"),
                 max_rebases=max(config.parallel.integration_rebase_attempts, SUPERVISED_MIN_REFRESH_ATTEMPTS),
                 on_event=parallel.on_integration_event if parallel else None,
+                retain_exact_candidate=retained_only,
             )
     elif parallel:  # --dry-run: evidence-only integration, still behind the lock
         integrator = SerializedIntegrator(None, False, parallel.lock)
@@ -2047,11 +2051,15 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
             store, project, task_id, advance_ref, reason=f"survivor wave: baseline moved to {advance_ref}", yes=True
         )
 
-    return WaveHooks(
-        run_task=subprocess_task_runner(
+    def task_runner(*, retained_stage_only: bool = False):
+        return subprocess_task_runner(
             project, integration_ref=staging_ref, live_acceptance=live_acceptance, scope_id=scope_id, providers=providers,
-            unattended=unattended,
-        ),
+            unattended=unattended, retained_stage_only=retained_stage_only,
+        )
+
+    return WaveHooks(
+        run_task=task_runner(),
+        run_retained_stage=task_runner(retained_stage_only=True),
         advance_baseline=advance,
         open_pr=None if no_pr or local else git_gh_pr_opener(project, base=base_ref.removeprefix("refs/heads/")),
         target_sha=lambda: facts.resolve(advance_ref),
@@ -2076,6 +2084,7 @@ def command_run_window(args: argparse.Namespace) -> int:
     from .run_window import (
         Check,
         WindowOptions,
+        allow_retained_stages,
         check_pr_window_baseline,
         format_left_alone,
         format_window_checks,
@@ -2239,7 +2248,10 @@ def command_run_window(args: argparse.Namespace) -> int:
             picked, skipped = [], {}
             if repository_ready:
                 try:
-                    picked, skipped = planned_selection(store, options, project, config=config, base_ref=base_ref)
+                    retained_only = allow_retained_stages(store, project, options, checks)
+                    picked, skipped = planned_selection(
+                        store, options, project, config=config, base_ref=base_ref, retained_stage_only=retained_only,
+                    )
                 except RuntimeError as exc:
                     checks.append(Check("staging", False, str(exc)))
             payload = {
@@ -3210,6 +3222,9 @@ def _prepare_selection_scope(
 
 
 def command_continue(args: argparse.Namespace) -> int:
+    if getattr(args, "retained_stage_only", False) and (not args.task or args.once or args.parallel is not None):
+        print("the retained-stage child requires one targeted supervised task", file=sys.stderr)
+        return 2
     label, label_error = _label_selector(args)
     if label_error or (label and getattr(args, "once", False)):
         print(label_error or "--label selects the supervised or --parallel task flow and cannot be combined with --once", file=sys.stderr)
@@ -3738,6 +3753,7 @@ def command_run_ready(args: argparse.Namespace) -> int:
                 no_auto_retry=held_for_retry,
                 planning_runtime_config=config if getattr(args, "providers", None) else None,
                 planning_live_acceptance=getattr(args, "live_acceptance", None),
+                retained_stage_only=getattr(args, "retained_stage_only", False),
             )
             if blocked_tasks and summary.stop_reason == "REFUSED:no_eligible_task":
                 retryable = [item for item in blocked_tasks if can_auto_retry(store, str(item.task_id))]
@@ -4459,7 +4475,7 @@ def _operator_control(project: Path, enabled: bool):
     from .operator_control import OperatorControl
 
     secret = uuid.uuid4().hex + uuid.uuid4().hex
-    return OperatorControl(_operator_project_id(project), secret)
+    return OperatorControl(_operator_project_id(project), secret, project=project)
 
 
 def command_serve(args: argparse.Namespace) -> int:
@@ -7057,6 +7073,7 @@ def build_parser() -> argparse.ArgumentParser:
     cont.add_argument("--integration-ref", dest="integration_ref", help=argparse.SUPPRESS)  # survivor-wave PR mode: land on the staging ref
     cont.add_argument("--live-acceptance", choices=(LIVE_ACCEPTANCE_SKIP_FAILED, LIVE_ACCEPTANCE_REQUIRED), help=argparse.SUPPRESS)
     cont.add_argument("--providers", help=argparse.SUPPRESS)
+    cont.add_argument("--retained-stage-only", action="store_true", help=argparse.SUPPRESS)
     cont.set_defaults(func=command_continue)
     cont.add_argument("--resume-scope", help="Resume a saved scope without widening its label")
     cont.add_argument("--clear-label", action="store_true", help="Explicitly clear --resume-scope's label")

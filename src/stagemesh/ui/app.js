@@ -1430,6 +1430,7 @@
   function updateControlTarget() {
     const action = $("control-action").value;
     const releaseAction = action === "release_unknown_execution";
+    const pinAction = action === "provider_pin_model";
     const taskAction = action === "task_retry" || releaseAction;
     $("control-task-label").hidden = !taskAction;
     $("control-task").required = taskAction;
@@ -1438,6 +1439,9 @@
     $("control-reason-label").hidden = !releaseAction;
     $("control-reason").required = releaseAction;
     $("control-release-warning").hidden = !releaseAction;
+    $("control-pin-stage-label").hidden = !pinAction;
+    $("control-pin-model-label").hidden = !pinAction;
+    $("control-pin-model").required = pinAction;
   }
 
   function clearControlPlan() {
@@ -1457,6 +1461,11 @@
       ["Recorded-state digest", plan.state_digest.slice(0, 16) + "..."],
     ];
     if (plan.reason) facts.splice(2, 0, ["Verification reason", plan.reason]);
+    if (plan.model_pin) facts.splice(2, 0,
+      ["Current model ID", plan.model_pin.old_model_id],
+      ["Proposed model ID", plan.model_pin.new_model_id],
+      ["Availability", "Unverified"]
+    );
     const target = $("control-plan-facts");
     target.replaceChildren();
     for (const [label, value] of facts) {
@@ -1479,6 +1488,9 @@
       const capabilities = await api("/api/v1/control");
       if (!capabilities.enabled) return;
       controlCapabilities = capabilities;
+      const pinAvailable = (capabilities.actions || []).includes("provider_pin_model");
+      $("control-pin-action").hidden = !pinAvailable;
+      $("control-pin-action").disabled = !pinAvailable;
       renderStatus();
       $("show-control").hidden = false;
       $("control-summary").textContent =
@@ -1536,6 +1548,8 @@
     const taskId = $("control-task").value.trim();
     const executionId = $("control-execution").value.trim();
     const reason = $("control-reason").value.trim();
+    const pinStage = $("control-pin-stage").value;
+    const pinModel = $("control-pin-model").value.trim();
     if (["task_retry", "release_unknown_execution"].includes(action) && !taskId) {
       setControlResult("Enter the exact task id before reviewing this action.", "error");
       $("control-task").focus();
@@ -1551,6 +1565,11 @@
       $("control-reason").focus();
       return;
     }
+    if (action === "provider_pin_model" && !pinModel) {
+      setControlResult("Enter the proposed Codex model ID before reviewing the change.", "error");
+      $("control-pin-model").focus();
+      return;
+    }
     controlBusy = true;
     $("control-plan").disabled = true;
     clearControlPlan();
@@ -1561,8 +1580,20 @@
       request.execution_id = executionId;
       request.reason = reason;
     }
+    if (action === "provider_pin_model") {
+      request.stage = pinStage;
+      request.model = pinModel;
+    }
     try {
-      controlIntent = await controlApi("/api/v1/control/plan", { method: "POST", body: request });
+      const planned = await controlApi("/api/v1/control/plan", { method: "POST", body: request });
+      if (action === "provider_pin_model" && (
+        $("control-action").value !== action || $("control-pin-stage").value !== pinStage ||
+        $("control-pin-model").value.trim() !== pinModel
+      )) {
+        setControlResult("The proposed pin changed. Review the updated plan before confirming.", "warn");
+        return;
+      }
+      controlIntent = planned;
       renderControlPlan(controlIntent);
       setControlResult("Plan prepared. Review the exact target, expiry, and preconditions before confirming.");
     } catch (error) {
@@ -1576,7 +1607,12 @@
   function receiptText(receipt, reconciled) {
     const result = receipt.result || {};
     const outcome = result.queue_state || result.status || result.outcome || receipt.status || "recorded";
-    return (reconciled ? "Receipt reconciled after an uncertain response. " : "Action accepted. ") +
+    const prefix = reconciled ? "Receipt reconciled after an uncertain response. " : "Action accepted. ";
+    if (receipt.action === "provider_pin_model") {
+      return prefix + "Codex " + result.stage + " pin " + outcome.toLowerCase() +
+        " for " + result.new_model_id + ". Model availability is unverified. Receipt " + receipt.idempotency_key + ".";
+    }
+    return prefix +
       receipt.action.replaceAll("_", " ") + " for " + (receipt.task_id || "this queue") +
       ": " + outcome + ". Receipt " + receipt.idempotency_key + ".";
   }
@@ -1773,6 +1809,8 @@
   $("close-objective").addEventListener("click", closeObjective);
   $("auto").addEventListener("change", schedule);
   $("control-action").addEventListener("change", () => { clearControlPlan(); updateControlTarget(); });
+  $("control-pin-stage").addEventListener("change", clearControlPlan);
+  $("control-pin-model").addEventListener("input", clearControlPlan);
   $("control-form").addEventListener("submit", planControl);
   $("control-confirm").addEventListener("click", confirmControl);
   $("control-cancel").addEventListener("click", () => {
