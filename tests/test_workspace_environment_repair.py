@@ -2,17 +2,32 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 
 import pytest
 
 from stagemesh.candidate_environments import _is_link, prepare_candidate_environments
+from stagemesh.contracts import GateCommand, run_gate
 from stagemesh.domain import ExecutionKind, ExecutionStatus
 from stagemesh.git import GitWorkspace
 from stagemesh.persistence import Store
 from stagemesh.providers import RuntimeCommandAdapter
 from stagemesh.workspace_guard import owned_workspace
 from stagemesh.workspaces import prepare_task_workspace
+
+
+def test_missing_pytest_launcher_is_an_environment_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    venv = tmp_path / "validation environment"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=30)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    result = run_gate(tmp_path, GateCommand("candidate-tests", [str(python), "-m", "pytest", "-q"]))
+
+    assert result.status == "FAILED" and result.returncode == 1
+    assert result.failure_kind == "environment"
+    assert "No module named pytest" in result.stderr
 
 
 def node_repo(tmp_path):

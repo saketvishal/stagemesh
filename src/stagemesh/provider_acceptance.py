@@ -587,23 +587,70 @@ def record_live_provider_acceptance(store: Store, result: LiveProviderSmokeResul
     store.add_audit_event(LIVE_PROVIDER_ACCEPTANCE_EVENT, result.to_payload())
 
 
-def _temporary_check_expired(payload: dict[str, Any]) -> bool:
+def _temporary_check_retry_at(payload: dict[str, Any], now: float) -> float | None:
     reason = payload.get("failure_reason")
-    if not isinstance(reason, str):
-        return False
+    if payload.get("status") != "FAIL" or not isinstance(reason, str):
+        return None
     delay = {
         "quota_rate_limit": DEFAULT_QUOTA_COOLDOWN_SECONDS,
         PROVIDER_TIMEOUT: DEFAULT_FAILURE_COOLDOWN_SECONDS,
         "transient_provider_failure": DEFAULT_FAILURE_COOLDOWN_SECONDS,
     }.get(reason)
-    now = time.time()
     checked_at = valid_acceptance_time(payload.get("checked_at"), now)
-    return (
-        payload.get("status") == "FAIL"
-        and delay is not None
-        and checked_at is not None
-        and now >= checked_at + delay
-    )
+    return checked_at + delay if checked_at is not None and delay is not None else None
+
+
+def _temporary_check_expired(payload: dict[str, Any]) -> bool:
+    now = time.time()
+    retry_at = _temporary_check_retry_at(payload, now)
+    return retry_at is not None and now >= retry_at
+
+
+def _active_smoke_timeout_deadline(store: Store, name: str, now: float) -> float | None:
+    # A task-scoped timeout also delays the provider-wide smoke check.
+    from .provider_cooldown import cleared_at, retry_deadline
+    from .provider_pool import PROVIDER_FAILURE_EVENT
+
+    active = None
+    for row in store.conn.execute(
+        "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>?",
+        (PROVIDER_FAILURE_EVENT, cleared_at(store, name)),
+    ):
+        try:
+            failure = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(failure, dict) or failure.get("provider") != name or failure.get("reason") != PROVIDER_TIMEOUT:
+            continue
+        retry_at = retry_deadline(failure, float(row["created_at"]), DEFAULT_FAILURE_COOLDOWN_SECONDS)
+        if now < retry_at:
+            active = max(active or retry_at, retry_at)
+    return active
+
+
+def live_acceptance_capacity_retry_at(store: Store, adapter: Any, capability: str) -> float | None:
+    """Project the earliest bounded automatic recheck of a failed smoke stage."""
+    from .provider_cooldown import active_cooldowns
+    from .provider_pool import _TEMPORARY_CAPACITY_OUTCOMES
+
+    name = adapter.name
+    payload = _latest_live_acceptance_payload(store, name)
+    stage = {"code": "implementation", "review": "review"}.get(capability)
+    if (payload is None or stage is None or payload.get(f"{stage}_checked") is not True
+            or payload.get(f"{stage}_ready") is not False):
+        return None
+    now = time.time()
+    retry_at = _temporary_check_retry_at(payload, now)
+    if retry_at is None or _smoke_capacity(adapter) != CapacityKind.AVAILABLE:
+        return None
+    for entry in active_cooldowns(store, DEFAULT_FAILURE_COOLDOWN_SECONDS, now=now):
+        if entry["provider"] != name:
+            continue
+        if entry["failure_class"] not in _TEMPORARY_CAPACITY_OUTCOMES:
+            return None
+        retry_at = max(retry_at, entry["retry_at"])
+    timeout_retry_at = _active_smoke_timeout_deadline(store, name, now)
+    return max(retry_at, timeout_retry_at) if timeout_retry_at is not None else retry_at
 
 
 def refresh_expired_quota_checks(
@@ -620,8 +667,7 @@ def refresh_expired_quota_checks(
     The existing bounded smoke runs in a disposable repository, not the client checkout.
     An OS lock coalesces checks from concurrent starters; fresh failures renew the backoff.
     """
-    from .provider_cooldown import active_cooldowns, cleared_at, retry_deadline
-    from .provider_pool import PROVIDER_FAILURE_EVENT
+    from .provider_cooldown import active_cooldowns
 
     def due(adapter: Any) -> bool:
         name = adapter.name
@@ -637,22 +683,7 @@ def refresh_expired_quota_checks(
             return False
         if any(item["provider"] == name for item in active_cooldowns(store, DEFAULT_FAILURE_COOLDOWN_SECONDS)):
             return False
-        # Task-scoped timeout routing stays unchanged, but a provider smoke must
-        # not bypass a newer timeout's backoff on any task or stage.
-        for row in store.conn.execute(
-            "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>?",
-            (PROVIDER_FAILURE_EVENT, cleared_at(store, name)),
-        ):
-            try:
-                failure = json.loads(row["payload"])
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(failure, dict) or failure.get("provider") != name or failure.get("reason") != PROVIDER_TIMEOUT:
-                continue
-            retry_at = retry_deadline(failure, float(row["created_at"]), DEFAULT_FAILURE_COOLDOWN_SECONDS)
-            if time.time() < retry_at:
-                return False
-        return True
+        return _active_smoke_timeout_deadline(store, name, time.time()) is None
 
     for adapter in adapters:
         if should_stop() or (deadline is not None and clock() >= deadline):

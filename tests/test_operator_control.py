@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Event
 
 import pytest
 
@@ -56,6 +59,75 @@ def test_retry_requires_plan_current_state_and_records_one_idempotent_receipt(co
         "SELECT COUNT(*) FROM audit_events WHERE event_type=?", (CONTROL_RECEIPT_EVENT,)
     ).fetchone()[0]
     assert retry_rows == receipt_rows == 1
+
+
+def test_receipt_write_failure_rolls_back_action_and_allows_same_intent(control_store):
+    store, _ = control_store
+    control = _control()
+    key = "queue-pause-retry"
+    intent = control.plan(store, {"action": "queue_pause", "idempotency_key": key})
+    with store.conn:
+        store.conn.execute(
+            """
+            CREATE TRIGGER reject_control_receipt BEFORE INSERT ON audit_events
+            WHEN NEW.event_type = 'operator.control.receipt' BEGIN
+                SELECT RAISE(ABORT, 'injected receipt write failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="injected receipt write failure"):
+        control.confirm(store, intent.token)
+
+    with closing(Store(store.db_path)) as reopened:
+        assert latest_queue_control(reopened) is None
+        assert control.receipt(reopened, key) is None
+        with reopened.conn:
+            reopened.conn.execute("DROP TRIGGER reject_control_receipt")
+        assert control.confirm(reopened, intent.token)["replayed"] is False
+        assert control.confirm(reopened, intent.token)["replayed"] is True
+        assert latest_queue_control(reopened)["state"] == "paused"
+        assert [event["event_type"] for event in reopened.audit_events(2)] == [
+            CONTROL_RECEIPT_EVENT,
+            QUEUE_CONTROL_EVENT,
+        ]
+
+
+def test_intent_expiring_behind_another_sqlite_writer_cannot_mutate(control_store):
+    store, _ = control_store
+    clock = [100.0]
+    control = _control(now=lambda: clock[0])
+    key = "expires-behind-writer"
+    intent = control.plan(store, {"action": "queue_pause", "idempotency_key": key})
+    connection_ready = Event()
+    start_confirmation = Event()
+    begin_attempted = Event()
+
+    def confirm():
+        def trace(statement: str) -> None:
+            if statement == "BEGIN IMMEDIATE":
+                begin_attempted.set()
+
+        with closing(Store(store.db_path)) as another_store:
+            another_store.conn.set_trace_callback(trace)
+            connection_ready.set()
+            assert start_confirmation.wait(5)
+            return control.confirm(another_store, intent.token)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(confirm)
+        assert connection_ready.wait(5)
+        with store.conn.atomic():
+            start_confirmation.set()
+            assert begin_attempted.wait(5)
+            assert not pending.done()
+            clock[0] = intent.expires_at + 1
+        with pytest.raises(OperatorControlError) as error:
+            pending.result(timeout=5)
+
+    assert error.value.code == "expired_intent" and error.value.status == 409
+    assert latest_queue_control(store) is None
+    assert control.receipt(store, key) is None
 
 
 def test_stale_task_state_refuses_confirmation_without_mutation(control_store):

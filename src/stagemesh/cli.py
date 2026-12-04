@@ -3542,6 +3542,14 @@ def command_provider_models(args: argparse.Namespace) -> int:
     return 0 if status == SNAPSHOT_INSPECTED else 2
 
 
+def command_provider_pin_model(args: argparse.Namespace) -> int:
+    from .provider_model_pin import update_model_pin
+
+    code, receipt = update_model_pin(Path(args.project), args.provider, args.stage, args.model, args.save)
+    print(json.dumps(receipt, sort_keys=True))
+    return code
+
+
 def command_retry_task(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     config = load_config(project)
@@ -7096,6 +7104,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider", required=True, help="Configured provider that supplied the snapshot (agy or codex)",
     )
     provider_models.set_defaults(func=command_provider_models)
+    provider_pin_model = provider_sub.add_parser(
+        "pin-model", help="Preview or save a replacement for an existing Codex stage model pin",
+    )
+    provider_pin_model.add_argument("--provider", required=True, help="Registered provider (codex)")
+    provider_pin_model.add_argument("--stage", required=True, help="Stage command to edit (IMPLEMENT or REVIEW)")
+    provider_pin_model.add_argument("--model", required=True, help="Exact model ID")
+    provider_pin_model.add_argument("--save", metavar="REVISION", help="Save the proposal using its preview revision")
+    provider_pin_model.set_defaults(func=command_provider_pin_model)
     retry_task = sub.add_parser("retry-task", help="Return a BLOCKED task to OPEN with a fresh remediation budget")
     retry_task.add_argument("--task", required=True)
     retry_task.add_argument("--json", action="store_true")

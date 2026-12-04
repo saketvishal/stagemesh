@@ -1494,6 +1494,135 @@ def test_real_run_window_preflight_requires_project_provider_authorization(tmp_p
     assert ready.ok is True
 
 
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("both cooling", "temporary_capacity"),
+    ("reviewer ready", "temporary_capacity"),
+    ("builder ready", "temporary_capacity"),
+    ("fallback pair", "temporary_capacity"),
+    ("same command", "blocked"),
+    ("denied", "blocked"),
+    ("paused", "blocked"),
+    ("missing executable", "blocked"),
+    ("auth failure", "blocked"),
+    ("invalid live receipt", "blocked"),
+    ("no implementation pool", "blocked"),
+    ("live capacity only", "temporary_capacity"),
+    ("live capacity later", "temporary_capacity"),
+    ("durable capacity later", "temporary_capacity"),
+    ("smoke timeout on another stage", "temporary_capacity"),
+    ("smoke auth block on another stage", "blocked"),
+    ("untrusted live capacity", "blocked"),
+    ("strict live expiry", "blocked"),
+    ("strict live ready peer expires", "blocked"),
+    ("strict live survives", "temporary_capacity"),
+])
+def test_provider_preflight_types_only_recorded_capacity_with_a_distinct_pair(tmp_path, scenario, expected):
+    import time
+
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.provider_acceptance import LiveProviderSmokeResult, provider_command_fingerprint
+    from stagemesh.provider_cooldown import DEFAULT_QUOTA_COOLDOWN_SECONDS
+    from stagemesh.provider_pause import set_provider_paused
+    from stagemesh.providers import adapters_from_config
+
+    store, project, rig, hooks, options, _, kwargs = window(tmp_path, ["1"], integration_mode="local")
+    commands = {
+        "builder": f'"{sys.executable}" -c "pass" builder',
+        "reviewer": f'"{sys.executable}" -c "pass" reviewer',
+    }
+    if scenario == "same command":
+        commands["reviewer"] = commands["builder"]
+    if scenario == "missing executable":
+        commands["reviewer"] = f'"{tmp_path / "missing-provider"}"'
+    providers = {
+        name: {"command": commands[name], "capabilities": [stage]}
+        for name, stage in (("builder", "IMPLEMENT"), ("reviewer", "REVIEW"))
+        if scenario != "no implementation pool" or name != "builder"
+    }
+    if scenario == "fallback pair":
+        providers["alias"] = {"command": commands["builder"], "capabilities": ["REVIEW"]}
+    strict_ttl = {"strict live expiry": 60, "strict live ready peer expires": 10000}.get(scenario, 86400)
+    config_path = project / ".stagemesh" / "config.json"
+    config_path.write_text(json.dumps({
+        "providers": providers,
+        "authorization": {"unattended_providers": [name for name in providers if scenario != "denied" or name != "reviewer"]},
+        "routing": {"require_independent_review": True, "live_acceptance_ttl_seconds": strict_ttl},
+    }), encoding="utf-8")
+    config = cli_module.load_config(project)
+    now = time.time()
+    builder_retry_at, reviewer_retry_at = now + 3600, now + 7200
+    live_retry_at = now + DEFAULT_QUOTA_COOLDOWN_SECONDS
+    timeout_retry_at = live_retry_at + 3600
+    if scenario == "durable capacity later":
+        reviewer_retry_at = timeout_retry_at
+    for provider, stage, retry_at in (("builder", "IMPLEMENT", builder_retry_at), ("reviewer", "REVIEW", reviewer_retry_at)):
+        if scenario == "live capacity only":
+            continue
+        if (provider, scenario) not in {
+            ("builder", "builder ready"), ("reviewer", "reviewer ready"), ("builder", "strict live ready peer expires"),
+        }:
+            store.add_audit_event("provider.failure", {"provider": provider, "stage": stage, "reason": "quota_rate_limit", "retry_at": retry_at})
+    if scenario == "paused":
+        set_provider_paused(store, "reviewer", providers, paused=True)
+    if scenario == "auth failure":
+        store.add_audit_event("provider.failure", {"provider": "reviewer", "stage": "REVIEW", "reason": "authentication_failure"})
+    if scenario == "invalid live receipt":
+        store.add_audit_event("provider.live_acceptance", {
+            "provider": "reviewer", "status": "FAIL", "checked_at": now, "review_checked": True,
+            "review_ready": False, "failure_reason": "authentication_failure",
+        })
+    if scenario in {
+        "live capacity only", "live capacity later", "durable capacity later", "untrusted live capacity",
+        "smoke timeout on another stage", "smoke auth block on another stage",
+    }:
+        receipt = LiveProviderSmokeResult(
+            "FAIL", "reviewer", ExecutionStatus.FAILED, None,
+            True, False, True, True, False, False, "quota_rate_limit",
+        ).to_payload()
+        receipt["checked_at"] = True if scenario == "untrusted live capacity" else now
+        store.add_audit_event("provider.live_acceptance", receipt)
+    if scenario == "smoke timeout on another stage":
+        store.add_audit_event("provider.failure", {
+            "provider": "reviewer", "stage": "IMPLEMENT", "task_id": "another-task",
+            "reason": "provider_timeout", "retry_at": timeout_retry_at,
+        })
+    if scenario == "smoke auth block on another stage":
+        store.add_audit_event("provider.failure", {"provider": "reviewer", "stage": "IMPLEMENT", "reason": "authentication_failure"})
+    if scenario.startswith("strict live"):
+        options.strict_live = True
+        for adapter in adapters_from_config(config):
+            is_builder = adapter.name == "builder"
+            stage = "code" if is_builder else "review"
+            if stage not in adapter.capabilities:
+                continue
+            receipt = LiveProviderSmokeResult(
+                "PASS", adapter.name, ExecutionStatus.SUCCEEDED, None,
+                True, is_builder, not is_builder, True, True, True, None,
+                command_fingerprints={stage: provider_command_fingerprint(adapter, stage)},
+            ).to_payload()
+            receipt["checked_at"] = now - 9500 if is_builder and scenario == "strict live ready peer expires" else now
+            store.add_audit_event("provider.live_acceptance", receipt)
+
+    kwargs["provider_check"] = rw.provider_pool_check
+    report = rw.run_window(store, project, config, options, hooks, base_ref="refs/heads/main", **kwargs)
+
+    assert report.refused and rig.runs == []
+    result = next(check for check in report.to_dict()["preflight"] if check["name"] == "providers")
+    assert not result["ok"] and result["fatal"] and result["fix"] == "stagemesh capacity"
+    assert result["provider_readiness"] == expected
+    if expected == "temporary_capacity":
+        retry_at = {
+            "reviewer ready": builder_retry_at,
+            "live capacity only": live_retry_at,
+            "live capacity later": live_retry_at,
+            "smoke timeout on another stage": timeout_retry_at,
+        }.get(scenario, reviewer_retry_at)
+        assert result["provider_retry_at"] == retry_at
+    else:
+        assert "provider_retry_at" not in result
+    assert "cooldown" in result["detail"] or scenario in {"no implementation pool", "live capacity only"}
+
+
 @pytest.mark.parametrize("role", ["planner", "challenger"])
 def test_governed_window_with_no_independent_pair_starts_no_task(tmp_path: Path, role: str) -> None:
     store, project, rig, hooks, options, _config, kwargs = window(tmp_path, ["1"])

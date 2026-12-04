@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from test_bounded_execution import TASK, _setup
 import stagemesh.cli as cli_module
 from stagemesh.block_kinds import BlockKind, classify_block, record_block
 from stagemesh.config import ConfigValidationError, load_config
+from stagemesh.contracts import GateCommand, run_gate
 from stagemesh.coordinator import Coordinator, TargetSelection
 from stagemesh.diagnosis import (
     CONTRACT_SCOPE,
@@ -31,6 +34,7 @@ from stagemesh.domain import (
     EvidenceStatus,
     ExecutionKind,
     ExecutionStatus,
+    Stage,
     TaskStatus,
 )
 from stagemesh.execution import ExecutionResult, Executor
@@ -363,6 +367,62 @@ def test_unavailable_gate_stops_before_any_code_remediation(tmp_path: Path, stop
     block = events(store, "task.block_classified")[-1]
     assert block["kind"] == "BLOCKED_RECOVERABLE_OPERATIONAL"
     assert "validation_environment_unavailable" in block["reason"]
+
+
+def test_missing_pytest_blocks_then_revalidates_the_same_candidate(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    venv = tmp_path / "validation environment"
+    subprocess.run([PY, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=30)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    oracle = tmp_path / "test_oracle.py"
+    oracle.write_text(
+        "from pathlib import Path\n\ndef test_candidate():\n"
+        "    assert Path('docs/a.md').read_text(encoding='utf-8').strip() == 'bravo'\n",
+        encoding="utf-8",
+    )
+    gate = {"name": "docs-unit", "command": [str(python), "-m", "pytest", "-q", str(oracle)]}
+    project, store = _setup(tmp_path, dict(DOCS_CONTRACT, required_tests=[gate]))
+    executor = Attempts()
+    try:
+        drive(project, store, executor, ticks=4)
+        candidate = store.latest_candidate(TASK)["sha"]
+        assert executor.calls == 1
+        task = store.get_task(TASK)
+        assert task["status"] == TaskStatus.BLOCKED and task["stage"] == Stage.VALIDATE
+        assert store.task_remediation_count(TASK, "VALIDATE") == 0
+        assert not events(store, "task.remediation_queued")
+        stop, = events(store, "task.diagnosis_stop")
+        assert stop["category"] == VALIDATION_GATE and stop["environment_unavailable"]
+        diagnosis = diagnose(store, TASK)
+        assert diagnosis is not None and "No module named pytest" in diagnosis.failing_evidence[-1]["excerpt"]
+        block = classify_block(store, TASK)
+        assert block is not None and block.kind is BlockKind.RECOVERABLE_OPERATIONAL
+        assert block.candidate_sha == candidate
+
+        monkeypatch.setenv("PYTHONPATH", str(Path(pytest.__file__).resolve().parents[1]))
+        assert cli_module.command_retry_task(SimpleNamespace(project=str(project), task=TASK, json=True)) == 0
+        drive(project, store, executor, ticks=1)
+        assert executor.calls == 1 and store.latest_candidate(TASK)["sha"] == candidate
+        assert store.get_task(TASK)["stage"] == Stage.REVIEW
+        assert store.has_evidence(TASK, candidate, EvidenceKind.VALIDATION)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("source,returncode", [
+    ("def test_failure():\n    raise AssertionError('No module named pytest')\n", 1),
+    ("import stagemesh_nonexistent_candidate_module\n", 2),
+])
+def test_pytest_test_and_collection_failures_are_not_runner_outages(tmp_path: Path, monkeypatch, source, returncode) -> None:
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    test_path = tmp_path / "test_candidate.py"
+    test_path.write_text(source, encoding="utf-8")
+
+    result = run_gate(tmp_path, GateCommand("candidate-tests", [PY, "-m", "pytest", "-q", test_path.name]))
+
+    assert result.status == "FAILED" and result.returncode == returncode
+    assert result.failure_kind is None and result.diagnosis is None
 
 
 @pytest.mark.parametrize("stop_on_repeat", [False, True])

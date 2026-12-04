@@ -26,7 +26,7 @@ from .efficiency import record_provider_call, take_call_usage
 from .execution import PROVIDER_TIMEOUT, ExecutionResult, Executor
 from .git import GitError
 from .persistence import Store
-from .provider_acceptance import live_provider_readiness
+from .provider_acceptance import LIVE_PASSING, live_acceptance_capacity_retry_at, live_acceptance_status, live_provider_readiness
 from .provider_catalog import catalog_names
 from .provider_cooldown import (
     DEFAULT_FAILURE_COOLDOWN_SECONDS,
@@ -180,6 +180,8 @@ class Verdict:
     provider: str
     eligible: bool
     reason: str
+    capacity_retry_at: float | None = None
+    live_acceptance_blocked: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {"provider": self.provider, "eligible": self.eligible, "reason": self.reason}
@@ -397,15 +399,12 @@ class ProviderPool:
                     or recent.reason not in _TEMPORARY_CAPACITY_OUTCOMES
                     or recent.retry_at > limiter_retry_at
                 ):
-                    verdicts.append(Verdict(name, False, recent.detail))
+                    retry_at = recent.retry_at if recent.reason in _TEMPORARY_CAPACITY_OUTCOMES else None
+                    verdicts.append(Verdict(name, False, recent.detail, retry_at))
                 elif cooling is not None:
                     verdicts.append(Verdict(name, False, cooling))
-                elif (
-                    self.require_live_acceptance
-                    and (live := live_provider_readiness(store, name, capability, ttl_seconds=self.live_acceptance_ttl_seconds, adapter=adapter))[0] is False
-                    and (self.block_unproven or not _optional_live_acceptance_reason(live[1]))
-                ):
-                    verdicts.append(Verdict(name, False, live[1]))
+                elif live_problem := self._live_acceptance_problem(store, adapter, capability):
+                    verdicts.append(Verdict(name, False, live_problem, live_acceptance_blocked=True))
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
                     why = "produced the candidate" if adapter.name == implementer else "uses the same command as the implementer"
                     verdicts.append(Verdict(name, False, f"not_independent: {why}"))
@@ -417,6 +416,17 @@ class ProviderPool:
         if stage == IMPLEMENT and task_id is not None:
             verdicts = self._apply_recovery_switch(store, task_id, verdicts)
         return verdicts
+
+    def _live_acceptance_problem(self, store: Store, adapter: RuntimeCommandAdapter, capability: str) -> str | None:
+        if not self.require_live_acceptance:
+            return None
+        ok, reason = live_provider_readiness(
+            store, adapter.name, capability, ttl_seconds=self.live_acceptance_ttl_seconds, adapter=adapter,
+        )
+        if not ok and (self.block_unproven or not _optional_live_acceptance_reason(reason)):
+            return reason
+        return None
+
     @staticmethod
     def _apply_recovery_switch(store: Store, task_id: str, verdicts: list[Verdict]) -> list[Verdict]:
         """After an exhausted remediation budget the next attempt goes to a different provider, if another one is usable."""
@@ -822,6 +832,45 @@ class ProviderPool:
                 review,
             )
         return True, "", impl, review
+
+    def preflight_capacity_retry_at(self, store: Store, impl: list[Verdict], review: list[Verdict]) -> float | None:
+        """Earliest recorded deadline that could restore a configured preflight pair."""
+        def ready_by(verdicts: list[Verdict], capability: str) -> list[tuple[RuntimeCommandAdapter, float, float]]:
+            candidates = []
+            for verdict in verdicts:
+                if not (verdict.eligible or verdict.capacity_retry_at is not None or verdict.live_acceptance_blocked):
+                    continue
+                adapter = self.adapters[verdict.provider]
+                retry_at = verdict.capacity_retry_at or 0.0
+                expires_at = float("inf")
+                if self.require_live_acceptance:
+                    live = live_acceptance_status(
+                        store, adapter.name, capability, ttl_seconds=self.live_acceptance_ttl_seconds, adapter=adapter,
+                    )
+                    if self.block_unproven and live["state"] == LIVE_PASSING:
+                        expires_at = live["checked_at"] + live["ttl_seconds"]
+                    elif live["state"] != LIVE_PASSING and (
+                        self.block_unproven or not _optional_live_acceptance_reason(live["reason"])
+                    ):
+                        live_retry_at = live_acceptance_capacity_retry_at(store, adapter, capability)
+                        if live_retry_at is None:
+                            continue
+                        retry_at = max(retry_at, live_retry_at)
+                if retry_at <= expires_at:
+                    candidates.append((adapter, retry_at, expires_at))
+            return candidates
+
+        implementers = ready_by(impl, "code")
+        if not self.require_independent:
+            return min((deadline for _, deadline, _ in implementers), default=0.0) or None
+        reviewers = ready_by(review, "review")
+        deadlines = (
+            max(build_at, review_at)
+            for builder, build_at, build_expires in implementers
+            for reviewer, review_at, review_expires in reviewers
+            if max(build_at, review_at) <= min(build_expires, review_expires) and _distinct(reviewer, builder)
+        )
+        return min(deadlines, default=0.0) or None
 
     def preflight_stage(
         self,

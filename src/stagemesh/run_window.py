@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .audit import record_audit
 from .auto_plan import AutoPlanError, create_contract, outside_label_selector
@@ -114,11 +114,17 @@ class Check:
     fatal: bool = True  # a failed fatal check refuses to start the window
     fix: str = ""
     revision: str | None = None
+    provider_readiness: Literal["ready", "temporary_capacity", "blocked"] | None = None
+    provider_retry_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = dict(self.__dict__)
         if self.revision is None:
             result.pop("revision")
+        if self.provider_readiness is None:
+            result.pop("provider_readiness")
+        if self.provider_retry_at is None:
+            result.pop("provider_retry_at")
         return result
 
 
@@ -663,7 +669,7 @@ def _governed_window_planning_block(
 
 
 def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: bool) -> Check:
-    """Can the configured providers implement a task AND review it independently? (cooldowns are reported, not fatal on their own)."""
+    """Check configured implementation and independent review capacity without starting providers."""
     from . import provider_authorization
     from .planning_execution import governed_planning_error, planning_role_error
     from .provider_pool import IMPLEMENT, REVIEW, ProviderPool, default_pools
@@ -709,14 +715,18 @@ def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: b
             live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
         )
         ok, message, impl, review = pool.preflight(store)
+        retry_at = pool.preflight_capacity_retry_at(store, impl, review) if not ok else None
         planning_error = (
             governed_planning_error(store, config, pool=pool)
             if config.governance_profile == "governed-sdd" else planning_role_error(config, adapters)
         )
     except Exception as exc:  # noqa: BLE001 - a broken provider setup is a refusal with its reason, not a traceback
-        return Check("providers", False, f"provider setup is invalid: {type(exc).__name__}: {exc}", fix="stagemesh config")
+        return Check("providers", False, f"provider setup is invalid: {type(exc).__name__}: {exc}",
+                     fix="stagemesh config", provider_readiness="blocked")
     if not ok:
-        return Check("providers", False, message, fix="stagemesh capacity")
+        return Check("providers", False, message, fix="stagemesh capacity",
+                     provider_readiness="temporary_capacity" if retry_at is not None else "blocked",
+                     provider_retry_at=retry_at)
     if planning_error is not None:
         # Accountably approved pickup can use its frozen receipts without either planning provider.
         return Check(
@@ -730,7 +740,7 @@ def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: b
     )
     if cooling:
         detail += f"; cooling down (the others carry the work): {', '.join(sorted(set(cooling)))}"
-    return Check("providers", True, detail)
+    return Check("providers", True, detail, provider_readiness="ready")
 
 
 def _remote_baseline(project: Path, base_ref: str, *, plan: bool) -> str | None:
@@ -1419,7 +1429,8 @@ def run_window(
             )
             refreshed = provider_check(store, config, strict_live=options.strict_live)
         except Exception as exc:  # noqa: BLE001 - provider recheck failure is a typed preflight result
-            refreshed = Check("providers", False, f"provider recheck unavailable: {type(exc).__name__}", fix="stagemesh capacity")
+            refreshed = Check("providers", False, f"provider recheck unavailable: {type(exc).__name__}",
+                              fix="stagemesh capacity", provider_readiness="blocked")
         report.preflight = [
             refreshed if check.name in {"providers", "planning_roles"} else check for check in report.preflight
         ]
