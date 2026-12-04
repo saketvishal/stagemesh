@@ -1202,7 +1202,8 @@ def _sync_all_sources(
 ) -> str | None:
     return refresh_unscoped_sources(
         store, project, task_sources_from_config(config), targeted_task_id=targeted_task_id,
-        preserve_existing_dependencies=preserve_existing_dependencies, integration_ref=integration_ref,
+        preserve_existing_dependencies=preserve_existing_dependencies,
+        integration_ref=integration_ref or config.integration_ref or _current_branch_ref(project),
     )
 
 
@@ -3269,8 +3270,9 @@ def command_continue(args: argparse.Namespace) -> int:
         return 2
     store = Store(db_path(project))
     store.migrate()
+    integration_override = getattr(args, "integration_ref", None)
     _sync_all_sources(store, project, config, targeted_task_id,
-                      preserve_existing_dependencies=bool(getattr(args, "integration_ref", None)))
+                      preserve_existing_dependencies=bool(integration_override), integration_ref=integration_override)
     try:
         _prepare_selection_scope(store, project, config, args, task_id=targeted_task_id)
         coord, info = _build_coordinator(args, project, config, store, target)
@@ -3691,11 +3693,15 @@ def command_run_ready(args: argparse.Namespace) -> int:
         return 2
     store = Store(db_path(project))
     store.migrate()
+    integration_override = getattr(args, "integration_ref", None)
+    integration_ref = integration_override or config.integration_ref or _current_branch_ref(project)
     try:
-        scope = _prepare_selection_scope(store, project, config, args, task_id=requested)
+        scope = _prepare_selection_scope(
+            store, project, config, args, task_id=requested, integration_ref=integration_ref,
+        )
         if scope is None:
             _sync_all_sources(store, project, config, requested,
-                              preserve_existing_dependencies=bool(getattr(args, "integration_ref", None)))
+                              preserve_existing_dependencies=bool(integration_override), integration_ref=integration_ref)
     except _SetupError as exc:
         store.close()
         return exc.code
