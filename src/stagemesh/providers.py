@@ -1828,13 +1828,13 @@ def _provider_permission_denial(stdout: str, stderr: str) -> str | None:
 
 
 def _prepare_review_checkout(project: Path, review_path: Path, candidate_sha: str) -> str | None:
-    if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", candidate_sha) is None:
-        return _review_infrastructure_failure("review candidate revision is not an exact object ID")
     review_path.mkdir(parents=True, exist_ok=True)
     init = subprocess.run(["git", "init", "--quiet"], cwd=review_path, text=True, capture_output=True, check=False)
     if init.returncode != 0:
         detail = _bounded_process_output(init)
         return _review_infrastructure_failure("review workspace setup failed" + (f": {detail}" if detail else ""))
+    if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", candidate_sha) is None:
+        return _review_infrastructure_failure("review candidate revision is not an exact object ID")
 
     # Keep the candidate's history inside the review workspace. Local fetch can
     # start a shell to run upload-pack, which restricted Windows hosts reject.
