@@ -7,7 +7,7 @@ from pathlib import Path
 from . import __version__
 from .acceptance_matrix import acceptance_matrix
 from .completion_audit import completion_audit
-from .e2e_acceptance import end_to_end_acceptance
+from .e2e_acceptance import project_development_journey
 from .external_evidence import external_evidence_records
 from .persistence import Store
 from .release import ReleaseValidationError, validate_candidate_sha
@@ -152,43 +152,31 @@ def _external_evidence_count(store: Store | None, candidate: str) -> int:
 
 
 def _completion_summary(root: Path, candidate: str, store: Store | None) -> str:
-    if store is not None:
-        data = completion_audit(store, candidate)
-        items = data["items"]
-        if isinstance(items, list):
-            proven = sum(1 for item in items if isinstance(item, dict) and item.get("status") == "PROVEN")
-            return f"complete={data.get('complete', False)} candidate={candidate} ({proven}/{len(items)} requirements proven)"
-    path = root / ".stagemesh" / "completion-audit.json"
-    data = _read_report_json(path)
-    if data is None:
-        return "not generated"
-    if not isinstance(data, dict):
-        return "invalid report"
-    items = data.get("items", [])
+    if store is None:
+        cached = _read_report_json(root / ".stagemesh" / "completion-audit.json")
+        if cached is not None:
+            cached_items = cached.get("items", []) if isinstance(cached, dict) else None
+            if not isinstance(cached_items, list) or not all(isinstance(item, dict) for item in cached_items):
+                return "invalid report"
+    data = completion_audit(store, candidate, root=root)
+    items = data["items"]
     if not isinstance(items, list):
         return "invalid report"
-    if not all(isinstance(item, dict) for item in items):
-        return "invalid report"
-    proven = sum(1 for item in items if item.get("status") == "PROVEN")
+    proven = sum(1 for item in items if isinstance(item, dict) and item.get("status") == "PROVEN")
     return f"complete={data.get('complete', False)} candidate={candidate} ({proven}/{len(items)} requirements proven)"
 
 
 def _matrix_summary(root: Path, candidate: str, store: Store | None) -> str:
-    if store is not None:
-        data = acceptance_matrix(store, candidate)
-        return f"{data.get('status', 'UNKNOWN')} candidate={candidate} ({data.get('proven', 0)}/{data.get('total', 0)} rows proven)"
-    path = root / ".stagemesh" / "acceptance-matrix.json"
-    data = _read_report_json(path)
-    if data is None:
-        return "not generated"
-    if not isinstance(data, dict):
-        return "invalid report"
+    if store is None:
+        cached = _read_report_json(root / ".stagemesh" / "acceptance-matrix.json")
+        if cached is not None and not isinstance(cached, dict):
+            return "invalid report"
+    data = acceptance_matrix(store, candidate, root=root)
     return f"{data.get('status', 'UNKNOWN')} candidate={candidate} ({data.get('proven', 0)}/{data.get('total', 0)} rows proven)"
 
 
 def _end_to_end_summary(root: Path, candidate: str) -> str:
-    receipt = root / ".stagemesh" / "reports" / "qualification" / "development-journey.json"
-    data = end_to_end_acceptance(receipt if receipt.exists() else None, candidate)
+    data = project_development_journey(root, candidate)
     return f"{data.get('status', 'UNKNOWN')} ({data.get('proven', 0)}/{data.get('total', 0)} steps proven)"
 
 

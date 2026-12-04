@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from stagemesh.contract_check import check_contract
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("handsoff_sandbox", ROOT / "scripts" / "handsoff_sandbox.py")
 sandbox = importlib.util.module_from_spec(spec)
@@ -240,6 +242,9 @@ def test_contracts_forbid_editing_the_specs_and_use_absolute_python(tmp_path: Pa
     assert len(ids) == 10
     for task_id in ids:
         contract = json.loads((project / ".stagemesh" / "contracts" / f"{task_id}.json").read_text(encoding="utf-8"))
+        oracle = contract["required_tests"][1]["command"][-1]
+        assert contract["spec_refs"] == [oracle]
+        assert check_contract(project, task_id, require_spec=True)["ok"]
         assert not any(path.startswith("spec/") for path in contract["allowed_files"])
         assert all(test["command"][0] == sys.executable for test in contract["required_tests"])
 
@@ -271,7 +276,119 @@ def test_extend_adds_only_missing_tasks_and_leaves_existing_rows_alone(tmp_path:
     assert [(row["id"], row["source_id"]) for row in after] == [
         (row["id"], row["source_id"]) for row in before
     ]
+    contract = project / ".stagemesh" / "contracts" / f"{added[0]}.json"
+    known_contract = contract.read_bytes() + b"\n"
+    contract.write_bytes(known_contract)
     assert sandbox.extend_sandbox(project, sys.executable) == []
+    assert contract.read_bytes() == known_contract
+
+
+@pytest.mark.parametrize("row_was_registered", [False, True])
+def test_extend_recovers_after_committing_oracle_before_writing_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row_was_registered: bool,
+) -> None:
+    from stagemesh.persistence import Store
+
+    project = tmp_path / "sandbox"
+    sandbox.create_sandbox(project, sys.executable, task_count=1)
+    oracle = "spec/check_caesar.py"
+    task_id = "SANDBOX-11"
+    before = None
+
+    def interrupted_registration(project, _python, store, numbered):
+        nonlocal before
+        number, task = numbered[0]
+        assert sandbox._git(project, "show", f"HEAD:{oracle}") == (sandbox.SPEC_HEADER + task["spec"]).strip()
+        if row_was_registered:
+            store.upsert_task(task["title"], source_id=f"SANDBOX-{number:02d}", project=str(project))
+            before = dict(store.get_task(task_id))
+        raise RuntimeError("interrupted registration")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(sandbox, "_register_tasks", interrupted_registration)
+        with pytest.raises(RuntimeError, match="interrupted registration"):
+            sandbox.extend_sandbox(project, sys.executable, task_count=1)
+
+    head = sandbox._git(project, "rev-parse", "HEAD")
+    assert sandbox.extend_sandbox(project, sys.executable, task_count=1) == [task_id]
+    assert sandbox._git(project, "rev-parse", "HEAD") == head
+    assert check_contract(project, task_id, require_spec=True)["ok"]
+    assert sandbox.extend_sandbox(project, sys.executable, task_count=1) == []
+    if before is not None:
+        store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+        try:
+            assert dict(store.get_task(task_id)) == before
+        finally:
+            store.close()
+
+
+@pytest.mark.parametrize("divergent_copy", ["committed", "working"])
+def test_extend_leaves_divergent_oracles_out_of_registration(tmp_path: Path, divergent_copy: str) -> None:
+    project = tmp_path / "sandbox"
+    sandbox.create_sandbox(project, sys.executable, task_count=1)
+    oracle = "spec/check_caesar.py"
+    path = project / oracle
+    generated = sandbox.SPEC_HEADER + sandbox.TASKS[10]["spec"]
+    divergent = "raise AssertionError('operator-owned oracle')\n"
+    committed, working = (divergent, generated) if divergent_copy == "committed" else (generated, divergent)
+    path.write_text(committed, encoding="utf-8")
+    sandbox._git(project, "add", "--", oracle)
+    sandbox._git(project, "commit", "-q", "-m", "Set up the existing spec")
+    path.write_text(working, encoding="utf-8")
+    sandbox._git(project, "add", "--", oracle)
+
+    assert sandbox.extend_sandbox(project, sys.executable, task_count=2) == ["SANDBOX-12"]
+    assert path.read_text(encoding="utf-8") == working
+    assert sandbox._git(project, "show", f"HEAD:{oracle}") == committed.strip()
+    assert sandbox._git(project, "diff", "--cached", "--name-only") == oracle
+    assert not (project / ".stagemesh" / "contracts" / "SANDBOX-11.json").exists()
+
+
+def test_extend_recovers_a_published_contract_after_ledger_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stagemesh.persistence import Store
+
+    project = tmp_path / "sandbox"
+    sandbox.create_sandbox(project, sys.executable, task_count=1)
+    task_id = "SANDBOX-11"
+    contract = project / ".stagemesh" / "contracts" / f"{task_id}.json"
+    upsert_task = Store.upsert_task
+
+    def before_ledger_commit(store, *args, **kwargs):
+        assert upsert_task(store, *args, **kwargs) == task_id and contract.is_file()
+        raise RuntimeError("interrupted ledger commit")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Store, "upsert_task", before_ledger_commit)
+        with pytest.raises(RuntimeError, match="interrupted ledger commit"):
+            sandbox.extend_sandbox(project, sys.executable, task_count=1)
+
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        assert store.get_task(task_id) is None
+        published = (contract.read_bytes(), contract.stat().st_mtime_ns)
+        assert sandbox.extend_sandbox(project, sys.executable, task_count=1) == [task_id]
+        assert store.get_task(task_id) is not None
+        assert (contract.read_bytes(), contract.stat().st_mtime_ns) == published
+    finally:
+        store.close()
+
+
+def test_extend_leaves_a_nonmatching_existing_task_without_a_contract(tmp_path: Path) -> None:
+    from stagemesh.persistence import Store
+
+    project = tmp_path / "sandbox"
+    task_id, = sandbox.create_sandbox(project, sys.executable, task_start=11, task_count=1)
+    contract = project / ".stagemesh" / "contracts" / f"{task_id}.json"
+    contract.unlink()
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        store.upsert_task("Operator-owned task", source_id=task_id, project=str(project))
+        before = dict(store.get_task(task_id))
+        assert sandbox.extend_sandbox(project, sys.executable, task_count=1) == []
+        assert dict(store.get_task(task_id)) == before
+        assert not contract.exists()
+    finally:
+        store.close()
 
 
 def test_custom_task_batch_preserves_global_task_numbers(tmp_path: Path) -> None:

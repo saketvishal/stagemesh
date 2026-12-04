@@ -242,9 +242,10 @@ def test_quota_refresh_stops_before_next_provider(tmp_path, monkeypatch, stop_ki
     clock = [0.0]
     stopped = [False]
     calls = []
-    def smoke(adapter, *, timeout_seconds, should_stop):
+    def smoke(adapter, *, timeout_seconds, should_stop, is_paused):
         calls.append(adapter.name)
         assert timeout_seconds <= 5
+        assert not is_paused()
         if stop_kind == "deadline":
             clock[0] = 11
         else:

@@ -8,8 +8,9 @@ from pathlib import Path
 
 from .acceptance import AcceptanceCheck, proof_gaps
 from .completion_audit import completion_audit
-from .e2e_acceptance import end_to_end_acceptance
+from .e2e_acceptance import FULL_CANDIDATE_SHA, project_development_journey
 from .external_evidence import external_evidence_records
+from .final_report import candidate_sha as current_candidate_sha
 from .persistence import Store
 from .qualification import qualification_commands
 from .security import WorkspaceBoundary
@@ -44,6 +45,12 @@ def release_readiness(
     candidate_sha: str | None = None,
 ) -> dict[str, object]:
     root = _validate_root(root)
+    verify_journey = run_checks and include_acceptance
+    if verify_journey:
+        if candidate_sha is None:
+            candidate_sha = current_candidate_sha(root)
+        if FULL_CANDIDATE_SHA.fullmatch(candidate_sha) is None:
+            candidate_sha = "UNKNOWN"
     checks: list[ReadinessCheck] = []
     if run_checks:
         checks = [
@@ -57,9 +64,8 @@ def release_readiness(
     ]
     evidence = _evidence_summary(store, candidate_sha)
     journey = None
-    if run_checks and include_acceptance:
-        receipt = root / ".stagemesh" / "reports" / "qualification" / "development-journey.json"
-        journey = end_to_end_acceptance(receipt if receipt.exists() else None, candidate_sha)
+    if verify_journey:
+        journey = project_development_journey(root, candidate_sha or "UNKNOWN")
     local_pass = (all(check.status == "PASS" for check in checks) if checks else True) and (
         journey is None or journey["status"] == "COMPLETE"
     )

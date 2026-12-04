@@ -291,11 +291,122 @@ def test_structured_request_cost_and_identity_receipts_are_preserved_without_pri
         {"amount": "not-a-number", "currency": "USD"},
         {"amount": "1E+1000000", "currency": "USD"},
         {"amount": "1" * 81, "currency": "USD"},
+        {"amount": "1.25", "currency": "USD", "reported": False},
+        {"amount": "1.25", "currency": "USD", "reported": "true"},
     ],
 )
 def test_untrustworthy_cost_shapes_remain_unknown(cost: dict[str, object]) -> None:
     usage = extract_usage(json.dumps({"type": "result", "usage": {"cost": cost}}))
     assert usage.cost_amount is None and usage.cost_currency is None and not usage.telemetry_reported
+
+
+def test_provider_usage_extraction_respects_explicit_field_provenance() -> None:
+    usage = extract_usage(json.dumps({
+        "type": "result", "model": "configured-model", "runtime": "fixture-cli/1.4",
+        "provenance": {"input": "PROVIDER_REPORTED", "output": "OPERATOR_INPUT", "runtime": "PROVIDER_REPORTED"},
+        "usage": {
+            "input_tokens": 99, "output_tokens": 0, "cached_input_tokens": 14, "request_count": 4,
+            "cost": {"amount": "7.25", "currency": "USD", "reported": True},
+            "provenance": {
+                "input": "OPERATOR_INPUT", "output": "PROVIDER_REPORTED", "requests": "CALCULATED_ESTIMATE",
+                "cost": "UNAVAILABLE", "model": "OPERATOR_INPUT", "runtime": "PROVIDER_REPORTED",
+            },
+        },
+    }))
+
+    assert usage == Usage(output=0, runtime="fixture-cli/1.4")
+
+
+def test_usage_identities_fall_back_to_eligible_nested_aliases() -> None:
+    usage = extract_usage(json.dumps({
+        "type": "result", "model": "configured-model", "runtime": "configured-runtime",
+        "execution_id": "configured-execution",
+        "provenance": dict.fromkeys(("model", "runtime", "provider_execution_id"), "OPERATOR_INPUT"),
+        "usage": {
+            "model_id": "observed-model", "runtime_name": "observed-runtime", "run_id": "observed-execution",
+            "provenance": dict.fromkeys(("model", "runtime", "provider_execution_id"), "PROVIDER_REPORTED"),
+        },
+    }))
+
+    assert usage == Usage(model="observed-model", runtime="observed-runtime", provider_execution_id="observed-execution")
+
+
+def test_nested_usage_provenance_vetoes_ineligible_identity_aliases() -> None:
+    usage = extract_usage(json.dumps({
+        "model": "envelope-model", "runtime_name": "envelope-runtime", "run_id": "envelope-execution",
+        "provenance": dict.fromkeys(("model", "runtime", "provider_execution_id"), "PROVIDER_REPORTED"),
+        "usage": {
+            "model": "nested-model", "runtime": "nested-runtime", "execution_id": "nested-execution",
+            "provenance": dict.fromkeys(("model", "runtime", "provider_execution_id"), "OPERATOR_INPUT"),
+        },
+    }))
+
+    assert usage == Usage()
+
+
+@pytest.mark.parametrize("envelope_declares_model", [False, True])
+def test_legacy_identity_alias_does_not_override_explicit_usage_identity(envelope_declares_model) -> None:
+    receipt = {
+        "type": "result", "model": "envelope-model",
+        "usage": {"model": "observed-model", "provenance": {"model": "PROVIDER_REPORTED"}},
+    }
+    if envelope_declares_model:
+        receipt["provenance"] = {"model": "PROVIDER_REPORTED"}
+
+    usage = extract_usage(json.dumps(receipt))
+
+    assert usage.model == (None if envelope_declares_model else "observed-model")
+
+
+@pytest.mark.parametrize("reported", [False, "true", None])
+@pytest.mark.parametrize("has_provenance", [False, True])
+def test_unreported_tokens_do_not_hide_independent_request_cost_receipts(reported, has_provenance) -> None:
+    fields = {
+        "input": 99, "output": 73, "cached_input_tokens": 31, "requests": 0,
+        "cost": {"amount": "0", "currency": "USD", "reported": True}, "reported": reported,
+    }
+    if has_provenance:
+        fields["provenance"] = dict.fromkeys(("input", "output", "cached_input", "requests", "cost"), "PROVIDER_REPORTED")
+
+    usage = extract_usage(json.dumps({"type": "result", "usage": fields}))
+
+    assert usage == Usage(requests=0, cost_amount="0", cost_currency="USD")
+
+
+@pytest.mark.parametrize("earlier_type", ["result", "turn.completed"])
+@pytest.mark.parametrize("final", [
+    {"usage": {"input": 1, "reported": False}},
+    {"usage": {"cost": {"amount": "1.25", "currency": "USD", "reported": False}}},
+    {"usage": {"input": 1, "provenance": {"input": "OPERATOR_INPUT"}}},
+    {"usage": {}, "model": "configured-model", "provenance": {"model": "OPERATOR_INPUT"}},
+    {"usage": None, "provenance": {"input": "UNAVAILABLE"}},
+    {"usage": [], "provenance": {"input": "UNAVAILABLE"}},
+    {"usage": "malformed", "provenance": {"input": "UNAVAILABLE"}},
+])
+def test_explicit_final_nonreporting_overrides_earlier_usage(earlier_type, final) -> None:
+    earlier = {
+        "type": earlier_type, "usage": {"input_tokens": 7, "cost": {"amount": "2", "currency": "USD"}},
+    }
+    text = "\n".join(json.dumps(event) for event in (earlier, {"type": "result", **final}))
+
+    assert extract_usage(text) == Usage()
+
+
+@pytest.mark.parametrize("earlier_type", ["result", "turn.completed"])
+def test_legacy_empty_final_allows_earlier_usage(earlier_type) -> None:
+    text = "\n".join(json.dumps(event) for event in (
+        {"type": earlier_type, "usage": {"input_tokens": 7}}, {"type": "result", "usage": {}},
+    ))
+
+    assert extract_usage(text) == Usage(input=7)
+
+
+def test_unrelated_envelope_provenance_without_usage_does_not_hide_single_usage_block() -> None:
+    text = "\n".join(json.dumps(event) for event in (
+        {"usage": {"input_tokens": 7}}, {"type": "log", "provenance": {"severity": "OPERATOR_INPUT"}},
+    ))
+
+    assert extract_usage(text) == Usage(input=7)
 
 
 def test_turn_costs_sum_only_when_every_turn_reports_the_same_currency() -> None:
@@ -530,6 +641,42 @@ def test_field_provenance_and_partial_coverage_remain_truthful() -> None:
     assert totals["input"] == 0 and totals["output"] is None
     assert totals["field_coverage"]["input"] == {"calls_reporting": 2, "calls_unknown": 1}
     assert totals["field_coverage"]["output"] == {"calls_reporting": 0, "calls_unknown": 3}
+
+
+def test_totals_accept_only_explicit_provider_fields_or_historical_usage() -> None:
+    mixed = {
+        "reported": True, "input": 199, "output": 0, "cached_input": 35, "requests": 5,
+        "cost": {"amount": "7.25", "currency": "USD", "reported": True},
+        "provenance": {
+            "input": "OPERATOR_INPUT", "output": "PROVIDER_REPORTED",
+            "cached_input": "UNAVAILABLE", "requests": "CALCULATED_ESTIMATE", "cost": "BILLING_STATEMENT",
+        },
+    }
+    history = {
+        "reported": True, "input": 3, "requests": 0,
+        "cost": {"amount": "0", "currency": "USD"},
+    }
+    false_cost = {
+        "cost": {"amount": "6.50", "currency": "EUR", "reported": False},
+        "provenance": {"cost": "PROVIDER_REPORTED"},
+    }
+    totals = usage_totals([
+        {"usage": mixed}, {"usage": history}, {"usage": false_cost},
+        {"usage": {**history, "provenance": {}}},
+        {"usage": {**history, "provenance": "PROVIDER_REPORTED"}},
+        {"usage": {**history, "provenance": None}},
+    ])
+
+    assert (totals["input"], totals["output"], totals["cached_input"]) == (3, 0, None)
+    assert totals["calls_reporting"] == 2 and totals["calls_unknown"] == 4
+    assert totals["field_coverage"] == {
+        "input": {"calls_reporting": 1, "calls_unknown": 5},
+        "output": {"calls_reporting": 1, "calls_unknown": 5},
+        "cached_input": {"calls_reporting": 0, "calls_unknown": 6},
+    }
+    assert totals["requests"] == 0 and totals["request_calls_reporting"] == 1 and totals["request_calls_unknown"] == 5
+    assert totals["costs"] == [{"amount": "0", "currency": "USD"}]
+    assert totals["cost_calls_reporting"] == 1 and totals["cost_calls_unknown"] == 5
 
 
 def test_current_merge_metrics_do_not_infer_delivery_from_done_or_call_success(tmp_path):
@@ -884,6 +1031,40 @@ def test_the_efficiency_command_prints_honest_totals(tmp_path: Path, capsys) -> 
     assert "provider attempts: 1" in out and "input 900, output 100, cached input 700" in out and "1 call(s) reported, 0 unknown" in out
     assert cli_module.main(["--project", str(rig.project), "efficiency", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["totals"]["provider_attempts"] == 1
+
+
+def test_efficiency_cli_and_budget_share_verified_usage_coverage(tmp_path: Path, capsys) -> None:
+    project = tmp_path / "project"
+    policy = BudgetPolicy(max_reported_usage_per_task=10)
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        store.migrate()
+        task = store.upsert_task("work", source_id="T1")
+        store.add_audit_event(PROVIDER_CALL, {
+            "task_id": task, "provider": "fixture", "purpose": "implementation", "outcome": "succeeded",
+            "usage": {
+                "reported": True, "input": 199, "output": 3,
+                "cost": {"amount": "7.25", "currency": "USD", "reported": False},
+                "provenance": {"input": "OPERATOR_INPUT", "output": "PROVIDER_REPORTED", "cost": "PROVIDER_REPORTED"},
+            },
+        })
+        assert check_task_budget(store, task, policy) is None
+        record_provider_call(
+            store, task_id=task, provider="fixture", purpose="implementation", outcome="succeeded",
+            duration_seconds=1, usage=Usage(input=7),
+        )
+        verdict = check_task_budget(store, task, policy)
+        assert verdict is not None and verdict.exceeded == "reported_usage" and verdict.observed == 10
+    finally:
+        store.close()
+
+    assert cli_module.main(["--project", str(project), "efficiency", "--json"]) == 0
+    totals = json.loads(capsys.readouterr().out)["totals"]
+    assert totals["provider_attempts"] == 2
+    usage = totals["usage"]
+    assert (usage["input"], usage["output"], usage["costs"]) == (7, 3, [])
+    assert usage["field_coverage"]["input"] == {"calls_reporting": 1, "calls_unknown": 1}
+    assert usage["cost_calls_unknown"] == 2
 
 
 # -------------------------------------------------------------------------------------------------------------------------------

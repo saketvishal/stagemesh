@@ -79,6 +79,7 @@ from .config import (
     TaskSelectionConfig,
     load_config,
 )
+from .config_edit import edit_config
 from .config_migration import (
     config_path_for,
     plan_provider_stage_command_migration,
@@ -91,7 +92,7 @@ from .demo import DemoValidationError, create_demo_project
 from .diagnosis import DiagnosisPolicy, diagnose, format_findings, make_adapter_analyst
 from .distributed import WorkQueue, WorkQueueError
 from .domain import Stage, TaskStatus
-from .e2e_acceptance import EndToEndAcceptanceValidationError, end_to_end_acceptance
+from .e2e_acceptance import EndToEndAcceptanceValidationError, project_development_journey
 from .efficiency import BudgetPolicy
 from .external_evidence import (
     ExternalEvidenceValidationError,
@@ -237,92 +238,70 @@ def db_path(project: Path) -> Path:
 
 
 def _ensure_default_github_task_source(project: Path) -> bool:
-    config_path = runtime_dir(project) / "config.json"
-    data: dict[str, object] = {}
-    if config_path.exists():
-        try:
-            loaded = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ConfigValidationError("config file must be valid JSON") from exc
-        if not isinstance(loaded, dict):
-            raise ConfigValidationError("config root must be an object")
-        data = loaded
-    load_config(project)  # Validate existing settings before any migration write.
-    detected = detect_github_repository(project)
-    github = data.setdefault("github", {})
-    if not isinstance(github, dict):
-        raise ConfigValidationError("github must be an object")
-    for key in ("owner", "repo"):
-        if key in github and (not isinstance(github[key], str) or not github[key].strip()):
-            raise ConfigValidationError(f"github.{key} must be a non-empty string")
-    changed = False
-    if detected is not None:
-        if "owner" not in github:
-            github["owner"] = detected.owner
-            changed = True
-        if "repo" not in github:
-            github["repo"] = detected.repo
-            changed = True
-    if not (github.get("owner") and github.get("repo")):
+    with edit_config(runtime_dir(project) / "config.json") as edit:
+        data = edit.data
+        load_config(project)  # Validate existing settings before any migration write.
+        detected = detect_github_repository(project)
+        github = data.setdefault("github", {})
+        if not isinstance(github, dict):
+            raise ConfigValidationError("github must be an object")
+        for key in ("owner", "repo"):
+            if key in github and (not isinstance(github[key], str) or not github[key].strip()):
+                raise ConfigValidationError(f"github.{key} must be a non-empty string")
+        changed = False
+        if detected is not None:
+            if "owner" not in github:
+                github["owner"] = detected.owner
+                changed = True
+            if "repo" not in github:
+                github["repo"] = detected.repo
+                changed = True
+        if github.get("owner") and github.get("repo"):
+            if "auto_label_unlabeled" not in github:
+                github["auto_label_unlabeled"] = False
+                changed = True
+            if "task_sources" not in data:
+                data["task_sources"] = [{
+                    "name": "github", "type": "github",
+                    "labels": list(DEFAULT_GITHUB_SOURCE_LABELS),
+                    "excluded_labels": list(DEFAULT_GITHUB_EXCLUDED_LABELS),
+                }]
+                changed = True
         if changed:
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            edit.write()
         return changed
-    if "auto_label_unlabeled" not in github:
-        github["auto_label_unlabeled"] = False
-        changed = True
-    if "task_sources" not in data:
-        data["task_sources"] = [{
-            "name": "github", "type": "github",
-            "labels": list(DEFAULT_GITHUB_SOURCE_LABELS),
-            "excluded_labels": list(DEFAULT_GITHUB_EXCLUDED_LABELS),
-        }]
-        changed = True
-    if changed:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return changed
 
 
 def _ensure_provider_registry(
     project: Path,
 ) -> tuple[bool, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Merge newly installed provider plugins into the project registry without provider calls."""
-    config_path = runtime_dir(project) / "config.json"
-    data: dict[str, object] = {}
-    if config_path.exists():
-        try:
-            loaded = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ConfigValidationError("config file must be valid JSON") from exc
-        if not isinstance(loaded, dict):
-            raise ConfigValidationError("config root must be an object")
-        data = loaded
-    providers = data.get("providers", {})
-    if not isinstance(providers, dict):
-        raise ConfigValidationError("providers must be an object")
-    hardened = set(migrate_unsafe_bundled_provider_commands(providers))
-    available = discovered_provider_entries()
-    changed = bool(hardened)
-    for name, entry in available.items():
-        if name not in providers:
-            providers[name] = entry
+    with edit_config(runtime_dir(project) / "config.json") as edit:
+        data = edit.data
+        providers = data.get("providers", {})
+        if not isinstance(providers, dict):
+            raise ConfigValidationError("providers must be an object")
+        hardened = set(migrate_unsafe_bundled_provider_commands(providers))
+        available = discovered_provider_entries()
+        changed = bool(hardened)
+        for name, entry in available.items():
+            if name not in providers:
+                providers[name] = entry
+                changed = True
+        if _ensure_project_agy_settings(project, providers):
+            hardened.add("agy")
             changed = True
-    if _ensure_project_agy_settings(project, providers):
-        hardened.add("agy")
-        changed = True
-    if "providers" not in data:
-        data["providers"] = providers
-        changed = True
-    if changed:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return (
-        changed,
-        tuple(sorted(str(name) for name in providers)),
-        tuple(sorted(available)),
-        tuple(sorted(hardened)),
-    )
+        if "providers" not in data:
+            data["providers"] = providers
+            changed = True
+        if changed:
+            edit.write()
+        return (
+            changed,
+            tuple(sorted(str(name) for name in providers)),
+            tuple(sorted(available)),
+            tuple(sorted(hardened)),
+        )
 
 
 def _ensure_project_agy_settings(project: Path, providers: dict[str, object]) -> bool:
@@ -468,40 +447,29 @@ def _format_setup_command(command: tuple[str, ...]) -> str:
 
 def _write_provider_authorization(project: Path, requested: tuple[str, ...]) -> tuple[str, ...]:
     """Add explicitly selected providers to the project allowlist without changing its registry or routing policy."""
-    config_path = runtime_dir(project) / "config.json"
-    try:
-        original = config_path.read_bytes()
-        data = json.loads(original.decode("utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ConfigValidationError("config file must be valid JSON") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("providers"), dict):
-        raise ConfigValidationError("provider registry must be initialized before authorization")
-    known = tuple(str(name) for name in data["providers"])
-    unknown = sorted(set(requested) - set(known))
-    if unknown:
-        raise ConfigValidationError(
-            f"cannot authorize provider(s) not detected in this project: {', '.join(unknown)}; detected: {', '.join(known) or 'none'}"
-        )
-    section = data.get("authorization", {})
-    if not isinstance(section, dict):
-        raise ConfigValidationError("authorization must be an object")
-    existing = section.get("unattended_providers", [])
-    if existing and (not isinstance(existing, list) or not all(isinstance(name, str) for name in existing)):
-        raise ConfigValidationError("authorization.unattended_providers must be a list of provider names")
-    names = tuple(dict.fromkeys([*(str(name) for name in existing), *requested]))
-    if not names:
-        return ()
-    section["unattended_providers"] = list(names)
-    data["authorization"] = section
-    tmp = config_path.with_name(f".config.json.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        if config_path.read_bytes() != original:
-            raise ConfigValidationError("config changed during provider authorization; rerun `stagemesh init`")
-        os.replace(tmp, config_path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return names
+    with edit_config(runtime_dir(project) / "config.json") as edit:
+        data = edit.data
+        providers = data.get("providers")
+        if not isinstance(providers, dict):
+            raise ConfigValidationError("provider registry must be initialized before authorization")
+        known = tuple(str(name) for name in providers)
+        unknown = sorted(set(requested) - set(known))
+        if unknown:
+            raise ConfigValidationError(
+                f"cannot authorize provider(s) not detected in this project: {', '.join(unknown)}; detected: {', '.join(known) or 'none'}"
+            )
+        section = data.get("authorization", {})
+        if not isinstance(section, dict):
+            raise ConfigValidationError("authorization must be an object")
+        existing = section.get("unattended_providers", [])
+        if existing and (not isinstance(existing, list) or not all(isinstance(name, str) for name in existing)):
+            raise ConfigValidationError("authorization.unattended_providers must be a list of provider names")
+        names = tuple(dict.fromkeys([*(str(name) for name in existing), *requested]))
+        if names:
+            section["unattended_providers"] = list(names)
+            data["authorization"] = section
+            edit.write()
+        return names
 
 
 def _available_planning_providers(config: StageMeshConfig, candidates: tuple[str, ...]) -> tuple[str, ...]:
@@ -538,102 +506,83 @@ def _configure_governance_profile(
         raise ConfigValidationError(
             f"governance profile must be one of: {', '.join(GOVERNANCE_PROFILES)}"
         )
-    config_path = runtime_dir(project) / "config.json"
-    try:
-        original = config_path.read_bytes()
-        data = json.loads(original.decode("utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ConfigValidationError("config file must be valid JSON") from exc
-    if not isinstance(data, dict):
-        raise ConfigValidationError("config root must be an object")
-    current = load_config(project)
-    authorized = set(current.authorized_providers or ())
-    candidates = tuple(name for name in available_providers if name in authorized)
-    eligible = _available_planning_providers(current, candidates)
-    gate = data.get("planning_gate", {})
-    if not isinstance(gate, dict):
-        raise ConfigValidationError("planning_gate must be an object")
-    selected_planner = planner_provider or _string_option(gate.get("planner_provider"))
-    selected_challenger = challenger_provider or _string_option(gate.get("challenger_provider"))
-    if selected_planner is None:
-        selected_planner = eligible[0] if eligible else None
-    if selected_challenger is None:
-        selected_challenger = next((name for name in eligible if name != selected_planner), None)
-    if not selected_planner or not selected_challenger or selected_planner == selected_challenger:
-        raise ConfigValidationError(
-            "governed-sdd setup needs two distinct installed and authorized REVIEW-capable providers; "
-            "authorize them during init or pass --planner-provider and --challenger-provider"
-        )
-    unavailable = [
-        name
-        for name in (selected_planner, selected_challenger)
-        if name not in candidates
-    ]
-    if unavailable:
-        raise ConfigValidationError(
-            "governance provider roles must use installed and authorized providers: "
-            f"{', '.join(unavailable)}"
-        )
-    missing_review = [name for name in (selected_planner, selected_challenger) if name not in eligible]
-    if missing_review:
-        raise ConfigValidationError(f"governance provider roles require an available REVIEW command: {', '.join(missing_review)}")
-    from .planning_execution import planning_role_error
-
-    planned = replace(current, planner_provider=selected_planner, challenger_provider=selected_challenger)
-    error = planning_role_error(planned, adapters_from_config(current, unattended=True))
-    if error is not None:
-        raise ConfigValidationError(str(error))
-    authority = gate.get("approval_authority", {})
-    if authority and not isinstance(authority, dict):
-        raise ConfigValidationError("planning_gate.approval_authority must be an object")
-    existing_authority = authority if isinstance(authority, dict) else {}
-    selected_authority = authority_id or _string_option(existing_authority.get("authority_id"))
-    selected_approver = approver_id or _string_option(existing_authority.get("approver_id"))
-    if not selected_authority or not selected_approver:
-        raise ConfigValidationError(
-            "governed-sdd setup requires an accountable identity; pass both "
-            "--approval-authority-id and --approver-id (for example, a project-owner authority and GitHub login)"
-        )
-    routing = data.get("routing", {})
-    merging = data.get("merging", {})
-    if not isinstance(routing, dict):
-        raise ConfigValidationError("routing must be an object")
-    if not isinstance(merging, dict):
-        raise ConfigValidationError("merging must be an object")
-    data["governance_profile"] = profile
-    routing["require_independent_review"] = True
-    data["routing"] = routing
-    merging["mode"] = "pr_only"
-    data["merging"] = merging
-    gate.update(
-        {
-            "require_approved_spec": True,
-            "require_plan_challenge": True,
-            "planner_provider": selected_planner,
-            "challenger_provider": selected_challenger,
-            "approval_authority": {
-                "version": 1,
-                "authority_id": selected_authority,
-                "approver_id": selected_approver,
-            },
-        }
-    )
-    data["planning_gate"] = gate
-    rendered = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    if rendered == original:
-        return False
-    tmp = config_path.with_name(f".config.json.{os.getpid()}.tmp")
-    try:
-        tmp.write_bytes(rendered)
-        load_config(project, config_path=tmp)
-        if config_path.read_bytes() != original:
+    with edit_config(runtime_dir(project) / "config.json") as edit:
+        data = edit.data
+        current = load_config(project)
+        authorized = set(current.authorized_providers or ())
+        candidates = tuple(name for name in available_providers if name in authorized)
+        eligible = _available_planning_providers(current, candidates)
+        gate = data.get("planning_gate", {})
+        if not isinstance(gate, dict):
+            raise ConfigValidationError("planning_gate must be an object")
+        selected_planner = planner_provider or _string_option(gate.get("planner_provider"))
+        selected_challenger = challenger_provider or _string_option(gate.get("challenger_provider"))
+        if selected_planner is None:
+            selected_planner = eligible[0] if eligible else None
+        if selected_challenger is None:
+            selected_challenger = next((name for name in eligible if name != selected_planner), None)
+        if not selected_planner or not selected_challenger or selected_planner == selected_challenger:
             raise ConfigValidationError(
-                "config changed during governance setup; rerun `stagemesh init`"
+                "governed-sdd setup needs two distinct installed and authorized REVIEW-capable providers; "
+                "authorize them during init or pass --planner-provider and --challenger-provider"
             )
-        os.replace(tmp, config_path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return True
+        unavailable = [
+            name
+            for name in (selected_planner, selected_challenger)
+            if name not in candidates
+        ]
+        if unavailable:
+            raise ConfigValidationError(
+                "governance provider roles must use installed and authorized providers: "
+                f"{', '.join(unavailable)}"
+            )
+        missing_review = [name for name in (selected_planner, selected_challenger) if name not in eligible]
+        if missing_review:
+            raise ConfigValidationError(f"governance provider roles require an available REVIEW command: {', '.join(missing_review)}")
+        from .planning_execution import planning_role_error
+
+        planned = replace(current, planner_provider=selected_planner, challenger_provider=selected_challenger)
+        error = planning_role_error(planned, adapters_from_config(current, unattended=True))
+        if error is not None:
+            raise ConfigValidationError(str(error))
+        authority = gate.get("approval_authority", {})
+        if authority and not isinstance(authority, dict):
+            raise ConfigValidationError("planning_gate.approval_authority must be an object")
+        existing_authority = authority if isinstance(authority, dict) else {}
+        selected_authority = authority_id or _string_option(existing_authority.get("authority_id"))
+        selected_approver = approver_id or _string_option(existing_authority.get("approver_id"))
+        if not selected_authority or not selected_approver:
+            raise ConfigValidationError(
+                "governed-sdd setup requires an accountable identity; pass both "
+                "--approval-authority-id and --approver-id (for example, a project-owner authority and GitHub login)"
+            )
+        routing = data.get("routing", {})
+        merging = data.get("merging", {})
+        if not isinstance(routing, dict):
+            raise ConfigValidationError("routing must be an object")
+        if not isinstance(merging, dict):
+            raise ConfigValidationError("merging must be an object")
+        data["governance_profile"] = profile
+        routing["require_independent_review"] = True
+        data["routing"] = routing
+        merging["mode"] = "pr_only"
+        data["merging"] = merging
+        gate.update(
+            {
+                "require_approved_spec": True,
+                "require_plan_challenge": True,
+                "planner_provider": selected_planner,
+                "challenger_provider": selected_challenger,
+                "approval_authority": {
+                    "version": 1,
+                    "authority_id": selected_authority,
+                    "approver_id": selected_approver,
+                },
+            }
+        )
+        data["planning_gate"] = gate
+        changed, _ = edit.write(validate=lambda candidate: load_config(project, config_path=candidate))
+        return changed
 
 
 def _string_option(value: object) -> str | None:
@@ -3585,6 +3534,14 @@ def command_provider(args: argparse.Namespace) -> int:
         store.close()
 
 
+def command_provider_models(args: argparse.Namespace) -> int:
+    from .provider_models import SNAPSHOT_INSPECTED, inspect_model_snapshot
+
+    status, model_ids = inspect_model_snapshot(Path(args.project), args.provider, getattr(sys.stdin, "buffer", None))
+    print(json.dumps({"status": status, "model_ids": model_ids}, sort_keys=True))
+    return 0 if status == SNAPSHOT_INSPECTED else 2
+
+
 def command_retry_task(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     config = load_config(project)
@@ -4897,7 +4854,7 @@ def command_acceptance_matrix(args: argparse.Namespace) -> int:
     output = WorkspaceBoundary(project).require_inside(Path(args.output).resolve())
     store = Store(db_path(project))
     store.migrate()
-    data = acceptance_matrix(store, candidate_sha(project))
+    data = acceptance_matrix(store, candidate_sha(project), root=project)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     store.close()
@@ -4911,8 +4868,7 @@ def command_acceptance_matrix(args: argparse.Namespace) -> int:
 def command_end_to_end_acceptance(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     output = WorkspaceBoundary(project).require_inside(Path(args.output).resolve())
-    receipt = project / ".stagemesh" / "reports" / "qualification" / "development-journey.json"
-    data = end_to_end_acceptance(receipt if receipt.exists() else None, candidate_sha(project))
+    data = project_development_journey(project, candidate_sha(project))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     if args.json:
@@ -5578,7 +5534,10 @@ def command_config(args: argparse.Namespace) -> int:
 
 def command_config_migrate(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    path = config_path_for(project, Path(args.config).resolve() if args.config else None)
+    explicit = Path(args.config) if args.config else None
+    if explicit is not None:
+        explicit = explicit.absolute() if args.write else explicit.resolve()
+    path = config_path_for(project, explicit)
     result = write_provider_stage_command_migration(path) if args.write else plan_provider_stage_command_migration(path)
     if args.json:
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -5607,43 +5566,33 @@ def command_config_migrate(args: argparse.Namespace) -> int:
 def command_provider_profile(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     config_path = runtime_dir(project) / "config.json"
-    if config_path.exists():
-        try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"config error: {exc}", file=sys.stderr)
-            return 2
-        if not isinstance(data, dict):
-            print("config error: config root must be an object", file=sys.stderr)
-            return 2
-    else:
-        data = {}
-    routing = data.setdefault("routing", {})
-    if not isinstance(routing, dict):
-        print("config error: routing must be an object", file=sys.stderr)
-        return 2
     if args.profile != "balanced":
         print(f"provider profile not found: {args.profile}", file=sys.stderr)
         return 2
-    routing["provider_profile"] = "balanced"
-    routing.setdefault("provider_selection_policy", "least_recently_used")
-    loaded = load_config(project)
-    configured = {adapter.name for adapter in adapters_from_config(loaded)}
-    if not configured:
-        print(
-            "provider profile cannot be enabled: the project provider registry is empty; "
-            "run `stagemesh init` after installing a provider or add one to config.json",
-            file=sys.stderr,
-        )
-        return 2
-    priorities = {
-        name: spec.priority for name, spec in loaded.provider_specs.items() if spec.priority is not None
-    }
-    routing["pools"] = {
-        stage: list(names) for stage, names in balanced_provider_pools(configured, priorities).items()
-    }
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    with edit_config(config_path) as edit:
+        data = edit.data
+        routing = data.setdefault("routing", {})
+        if not isinstance(routing, dict):
+            print("config error: routing must be an object", file=sys.stderr)
+            return 2
+        routing["provider_profile"] = "balanced"
+        routing.setdefault("provider_selection_policy", "least_recently_used")
+        loaded = load_config(project)
+        configured = {adapter.name for adapter in adapters_from_config(loaded)}
+        if not configured:
+            print(
+                "provider profile cannot be enabled: the project provider registry is empty; "
+                "run `stagemesh init` after installing a provider or add one to config.json",
+                file=sys.stderr,
+            )
+            return 2
+        priorities = {
+            name: spec.priority for name, spec in loaded.provider_specs.items() if spec.priority is not None
+        }
+        routing["pools"] = {
+            stage: list(names) for stage, names in balanced_provider_pools(configured, priorities).items()
+        }
+        edit.write()
     payload = {"provider_profile": "balanced", "config": str(config_path), "routing": routing}
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -6013,7 +5962,7 @@ def command_completion_audit(args: argparse.Namespace) -> int:
     output = WorkspaceBoundary(project).require_inside(Path(args.output).resolve())
     store = Store(db_path(project))
     store.migrate()
-    data = completion_audit(store, candidate_sha(project))
+    data = completion_audit(store, candidate_sha(project), root=project)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     store.close()
@@ -7140,6 +7089,13 @@ def build_parser() -> argparse.ArgumentParser:
     provider_status = provider_sub.add_parser("status")
     provider_status.add_argument("--json", action="store_true")
     provider_status.set_defaults(func=command_provider)
+    provider_models = provider_sub.add_parser(
+        "models", help="Inspect a piped provider model snapshot without invoking a provider",
+    )
+    provider_models.add_argument(
+        "--provider", required=True, help="Configured provider that supplied the snapshot (agy or codex)",
+    )
+    provider_models.set_defaults(func=command_provider_models)
     retry_task = sub.add_parser("retry-task", help="Return a BLOCKED task to OPEN with a fresh remediation budget")
     retry_task.add_argument("--task", required=True)
     retry_task.add_argument("--json", action="store_true")

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,9 +26,12 @@ from stagemesh.provider_acceptance import (
     live_provider_readiness,
     provider_command_fingerprint,
     record_live_provider_acceptance,
+    refresh_expired_quota_checks,
     run_live_provider_smoke,
     run_provider_acceptance,
 )
+from stagemesh.provider_cooldown import DEFAULT_FAILURE_COOLDOWN_SECONDS
+from stagemesh.provider_pause import set_provider_paused
 from stagemesh.providers import RuntimeCommandAdapter
 from stagemesh.scheduling import Scheduler
 
@@ -496,6 +500,57 @@ def test_provider_smoke_runs_selected_provider_in_temporary_fixture(tmp_path: Pa
     assert data["file_ok"] is True
 
 
+@pytest.mark.parametrize(("review_capacity", "reason"), [
+    (CapacityKind.UNKNOWN, "provider_unavailable"),
+    (CapacityKind.PERMISSION, "provider_permission_denied"),
+])
+def test_smoke_does_not_start_implementation_when_review_command_cannot_run(tmp_path, review_capacity, reason):
+    from dataclasses import replace
+
+    marker = tmp_path / "implementation-started"
+    implementation = tmp_path / "implementation.py"
+    implementation.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        "Path('provider-smoke.txt').write_text('after\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    unavailable = tmp_path / "agy.exe"
+    if review_capacity == CapacityKind.PERMISSION:
+        unavailable.touch()
+        unavailable.chmod(0o700)
+    adapter = RuntimeCommandAdapter(
+        "smoke", (sys.executable, str(implementation)), review_command=(str(unavailable),),
+    )
+    assert adapter.check_capacity() == CapacityKind.AVAILABLE
+    assert adapter.check_stage_capacity("review") == review_capacity
+
+    result = run_live_provider_smoke(adapter)
+
+    assert not marker.exists()
+    assert result.status == "FAIL" and result.failure_reason == reason
+    assert not result.implementation_checked and not result.review_checked
+    assert not result.implementation_ready and not result.review_ready
+
+    review = (sys.executable, "-c", "print('{\"decision\":\"PASS\"}')")
+    recovered = run_live_provider_smoke(replace(adapter, review_command=review))
+    assert recovered.status == "PASS" and marker.exists()
+    assert recovered.implementation_ready and recovered.review_ready
+
+
+def test_review_only_smoke_uses_the_review_command_override(tmp_path):
+    adapter = RuntimeCommandAdapter(
+        "smoke", (str(tmp_path / "missing-provider"),), frozenset({"review"}),
+        review_command=(sys.executable, "-c", "print('{\"decision\":\"PASS\"}')"),
+    )
+
+    result = run_live_provider_smoke(adapter)
+
+    assert result.status == "PASS"
+    assert not result.implementation_checked
+    assert result.review_checked and result.review_ready
+
+
 def test_provider_acceptance_live_runs_selected_provider(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime = project / ".stagemesh"
@@ -957,6 +1012,212 @@ def test_live_provider_receipt_requires_valid_check_time(tmp_path: Path, invalid
         assert live_provider_readiness(store, "smoke", "code")[0] is False
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    ("checked_at", "expected_state"),
+    [
+        pytest.param(10**400, "failed", id="overflow"),
+        pytest.param("invalid", "failed", id="malformed"),
+        pytest.param(True, "failed", id="boolean"),
+        pytest.param(4_102_444_800, "failed", id="future"),
+        pytest.param(1, "retry_due", id="expired"),
+    ],
+)
+def test_capacity_fails_closed_on_invalid_quota_receipt_time(tmp_path: Path, checked_at, expected_state) -> None:
+    project = _smoke_project(tmp_path)
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    store.migrate()
+    try:
+        payload = LiveProviderSmokeResult(
+            "FAIL", "smoke", ExecutionStatus.FAILED, None,
+            False, False, True, False, False, False, "quota_rate_limit",
+        ).to_payload()
+        payload["checked_at"] = checked_at
+        store.add_audit_event("provider.live_acceptance", payload)
+    finally:
+        store.close()
+
+    data = _capacity_json(project, "--require-live-acceptance")
+
+    verdict = _review_verdict(data)
+    provider = next(row for row in data["providers"] if row["provider"] == "smoke")
+    assert verdict["eligible"] is False
+    assert verdict["reason"].startswith(f"live_acceptance_{expected_state}:")
+    assert provider["live_status"]["state"] == expected_state
+    assert provider["live_status"]["checked_at"] == (checked_at if expected_state == "retry_due" else None)
+
+
+@pytest.mark.parametrize(
+    "retry_at",
+    [pytest.param(10**400, id="overflow"), pytest.param(True, id="boolean"), "invalid", float("inf"), None],
+)
+def test_quota_refresh_uses_timeout_backoff_when_retry_deadline_is_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_at: object,
+) -> None:
+    store = Store(tmp_path / "stagemesh.sqlite3")
+    store.migrate()
+    adapter = RuntimeCommandAdapter("smoke", (sys.executable,), frozenset({"code"}))
+    probes = []
+
+    def smoke(adapter, **_kwargs):
+        probes.append(adapter.name)
+        return LiveProviderSmokeResult(
+            "PASS", adapter.name, ExecutionStatus.SUCCEEDED, None,
+            True, True, False, True, True, True, None,
+        )
+
+    monkeypatch.setattr("stagemesh.provider_acceptance.run_live_provider_smoke", smoke)
+    try:
+        failed = LiveProviderSmokeResult(
+            "FAIL", adapter.name, ExecutionStatus.FAILED, None,
+            False, True, False, False, True, True, "quota_rate_limit",
+        ).to_payload()
+        failed["checked_at"] = 1
+        store.add_audit_event("provider.live_acceptance", failed)
+        timeout_id = store.add_audit_event("provider.failure", {
+            "provider": adapter.name, "reason": "provider_timeout", "stage": "IMPLEMENT", "retry_at": retry_at,
+        })
+        created_at = store.conn.execute("SELECT created_at FROM audit_events WHERE id=?", (timeout_id,)).fetchone()[0]
+        deadline = created_at + DEFAULT_FAILURE_COOLDOWN_SECONDS
+        now = deadline - 1
+        monkeypatch.setattr("stagemesh.provider_acceptance.time", SimpleNamespace(time=lambda: now))
+
+        changes = store.conn.total_changes
+        refresh_expired_quota_checks(store, tmp_path, [adapter])
+        assert probes == [] and store.conn.total_changes == changes
+
+        now = deadline
+        refresh_expired_quota_checks(store, tmp_path, [adapter])
+        assert probes == [adapter.name]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("unavailable", ["paused", "denied", "missing_executable", "missing_review_executable"])
+def test_quota_refresh_waits_for_a_callable_authorized_unpaused_cli(tmp_path, monkeypatch, unavailable):
+    database = tmp_path / "stagemesh.sqlite3"
+    primary = RuntimeCommandAdapter("primary", (sys.executable,), frozenset({"code", "review"}))
+    alternative = RuntimeCommandAdapter("alternative", (sys.executable,), frozenset({"code"}))
+    blocked_primary = RuntimeCommandAdapter(
+        primary.name,
+        (str(tmp_path / "missing-provider"),) if unavailable == "missing_executable" else primary.command,
+        primary.capabilities,
+        review_command=(str(tmp_path / "missing-reviewer"),) if unavailable == "missing_review_executable" else None,
+        denied="not permitted" if unavailable == "denied" else None,
+    )
+    probes = []
+
+    def smoke(adapter, **_kwargs):
+        probes.append(adapter.name)
+        return LiveProviderSmokeResult(
+            "PASS", adapter.name, ExecutionStatus.SUCCEEDED, None,
+            True, True, False, True, True, True, None,
+        )
+
+    monkeypatch.setattr("stagemesh.provider_acceptance.run_live_provider_smoke", smoke)
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        for adapter in (primary, alternative):
+            failed = LiveProviderSmokeResult(
+                "FAIL", adapter.name, ExecutionStatus.FAILED, None,
+                False, True, False, False, True, True, "quota_rate_limit",
+            ).to_payload()
+            failed["checked_at"] = 1
+            store.add_audit_event("provider.live_acceptance", failed)
+        if unavailable == "paused":
+            set_provider_paused(store, primary.name, [primary.name], paused=True)
+
+    with contextlib.closing(Store(database)) as store:
+        refresh_expired_quota_checks(store, tmp_path, [blocked_primary, alternative])
+        assert probes == [alternative.name]
+        receipts = store.conn.execute(
+            "SELECT payload FROM audit_events WHERE event_type='provider.live_acceptance' ORDER BY rowid"
+        ).fetchall()
+        primary_receipt, = [payload for row in receipts if (payload := json.loads(row["payload"]))["provider"] == primary.name]
+        assert primary_receipt["failure_reason"] == "quota_rate_limit"
+
+        if unavailable == "paused":
+            set_provider_paused(store, primary.name, [primary.name], paused=False)
+        refresh_expired_quota_checks(store, tmp_path, [primary, alternative])
+        assert probes == [alternative.name, primary.name]
+
+
+@pytest.mark.parametrize(("pause_during", "primary_launches"), [
+    ("checkout_setup", ()),
+    ("implementation", ("code",)),
+    ("manual_review_candidate", ()),
+    ("review", ("review",)),
+])
+def test_auto_smoke_honors_pause_committed_during_probe(tmp_path, monkeypatch, pause_during, primary_launches):
+    from stagemesh import provider_acceptance
+    from stagemesh.execution import ExecutionResult
+
+    database = tmp_path / "stagemesh.sqlite3"
+    capabilities = frozenset({"review"} if pause_during in {"manual_review_candidate", "review"} else {"code", "review"})
+    primary = RuntimeCommandAdapter("primary", (sys.executable,), capabilities)
+    alternative = RuntimeCommandAdapter("alternative", (sys.executable,), frozenset({"review"}))
+    launches = []
+    paused = False
+
+    def pause_primary():
+        nonlocal paused
+        if not paused:
+            with contextlib.closing(Store(database)) as operator:
+                set_provider_paused(operator, primary.name, [primary.name], paused=True)
+            paused = True
+
+    prepare_project = provider_acceptance._prepare_smoke_project
+    prepare_review = provider_acceptance._manual_review_candidate
+
+    def prepare_checkout(project):
+        prepare_project(project)
+        if pause_during == "checkout_setup":
+            pause_primary()
+
+    def prepare_candidate(project):
+        candidate = prepare_review(project)
+        if pause_during == "manual_review_candidate":
+            pause_primary()
+        return candidate
+
+    def implement(adapter, *_args):
+        launches.append((adapter.name, "code"))
+        if pause_during == "implementation":
+            pause_primary()
+        return ExecutionResult(ExecutionStatus.SUCCEEDED)
+
+    def review(adapter, *_args):
+        launches.append((adapter.name, "review"))
+        if pause_during == "review" and adapter.name == primary.name:
+            pause_primary()
+        return '{"decision":"PASS"}'
+
+    monkeypatch.setattr(provider_acceptance, "_prepare_smoke_project", prepare_checkout)
+    monkeypatch.setattr(provider_acceptance, "_manual_review_candidate", prepare_candidate)
+    monkeypatch.setattr(RuntimeCommandAdapter, "execute", implement)
+    monkeypatch.setattr(RuntimeCommandAdapter, "review_candidate", review)
+
+    with contextlib.closing(Store(database)) as store:
+        store.migrate()
+        for adapter in (primary, alternative):
+            failed = LiveProviderSmokeResult(
+                "FAIL", adapter.name, ExecutionStatus.FAILED, None,
+                False, "code" in adapter.capabilities, True, False, False, False, "quota_rate_limit",
+            ).to_payload()
+            failed["checked_at"] = 1
+            store.add_audit_event("provider.live_acceptance", failed)
+
+        refresh_expired_quota_checks(store, tmp_path, [primary, alternative])
+
+        expected = [(primary.name, capability) for capability in primary_launches]
+        assert paused and launches == [*expected, (alternative.name, "review")]
+        receipts = [json.loads(row["payload"]) for row in store.conn.execute(
+            "SELECT payload FROM audit_events WHERE event_type='provider.live_acceptance' ORDER BY rowid"
+        )]
+        primary_receipt, = [payload for payload in receipts if payload["provider"] == primary.name]
+        assert primary_receipt["failure_reason"] == "quota_rate_limit" and primary_receipt["checked_at"] == 1
+        assert receipts[-1]["provider"] == alternative.name and receipts[-1]["status"] == "PASS"
 
 
 def test_capacity_strict_mode_fails_closed_on_stale_live_acceptance(tmp_path: Path) -> None:

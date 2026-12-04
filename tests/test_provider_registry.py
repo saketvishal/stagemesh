@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
+import urllib.request
 from argparse import Namespace
 from pathlib import Path
 
@@ -13,6 +15,8 @@ from test_provider_pool import TASK, Rig
 import stagemesh.cli as cli_module
 from stagemesh.config import ConfigValidationError, load_config
 from stagemesh.domain import Stage
+from stagemesh.provider_authorization import pinned_model
+from stagemesh.provider_models import MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_MODELS
 from stagemesh.provider_pool import IMPLEMENT, REVIEW
 from stagemesh.providers import RuntimeCommandAdapter, adapters_from_config
 
@@ -22,6 +26,177 @@ def _config(tmp_path: Path, data: dict) -> Path:
     runtime.mkdir(exist_ok=True)
     (runtime / "config.json").write_text(json.dumps(data), encoding="utf-8")
     return tmp_path
+
+
+@pytest.fixture
+def read_provider_models(monkeypatch, capsys):
+    def unexpected_effect(*_args, **_kwargs):
+        pytest.fail("offline provider model inspection tried to spawn a process or access the network")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected_effect)
+    monkeypatch.setattr(urllib.request, "urlopen", unexpected_effect)
+
+    def run(project: Path, provider: str, raw: bytes | None, *, interactive: bool = False) -> tuple[int, dict]:
+        class Input(io.BytesIO):
+            def isatty(self) -> bool:
+                return interactive
+
+            def read(self, size: int = -1) -> bytes:
+                assert raw is not None, "configuration refusal must not read the snapshot"
+                assert size == MAX_SNAPSHOT_BYTES + 1
+                return super().read(size)
+
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(Input(raw), encoding="utf-8"))
+        code = cli_module.main(["--project", str(project), "provider", "models", "--provider", provider])
+        output = capsys.readouterr()
+        assert output.err == ""
+        return code, json.loads(output.out)
+
+    return run
+
+
+def test_provider_models_inspects_snapshot_without_writes(tmp_path: Path, read_provider_models) -> None:
+    project = _config(tmp_path, {
+        "providers": {"agy": {"command": "agy", "review_command": "agy --model gemini-4-carbon-low"}},
+        "authorization": {"unattended_providers": ["agy"]},
+    })
+    config_path = project / ".stagemesh" / "config.json"
+    config_before = config_path.read_bytes()
+    before = set(project.rglob("*"))
+
+    code, payload = read_provider_models(project, "agy", (
+        "gemini-4-carbon-low              Gemini 4 Carbon (Low)\r\n"
+        "claude-sonnet-5-5\tPrivate Label Not For Display\r\n"
+        "gemini-pro-orchestrator          Orchestration — metadata"
+    ).encode())
+
+    assert code == 0 and payload == {
+        "status": "OPERATOR_SNAPSHOT_UNVERIFIED",
+        "model_ids": ["gemini-4-carbon-low", "claude-sonnet-5-5", "gemini-pro-orchestrator"],
+    }
+    assert config_path.read_bytes() == config_before and set(project.rglob("*")) == before
+
+
+def test_codex_provider_models_inspects_saved_single_response_without_writes(
+    tmp_path: Path, read_provider_models,
+) -> None:
+    project = _config(tmp_path, {
+        "providers": {"codex": {"command": "codex exec", "review_command": "codex exec --model gpt-example"}},
+        "authorization": {"unattended_providers": ["codex"]},
+    })
+    config_path = project / ".stagemesh" / "config.json"
+    config_before = config_path.read_bytes()
+    before = set(project.rglob("*"))
+    response = {
+        "id": "saved-request",
+        "result": {
+            "data": [
+                {"id": "option-id", "model": "gpt-example", "displayName": "Private label", "hidden": False},
+                {"id": "hidden-id", "model": "gpt-example-hidden", "accountId": "private-account", "hidden": True},
+            ],
+            "nextCursor": None,
+        },
+    }
+
+    assert read_provider_models(project, "codex", json.dumps(response).encode()) == (
+        0, {"status": "OPERATOR_SNAPSHOT_UNVERIFIED", "model_ids": ["gpt-example", "gpt-example-hidden"]},
+    )
+    assert read_provider_models(project, "codex", b'{"id":1,"result":{"data":[],"nextCursor":null}}') == (
+        0, {"status": "OPERATOR_SNAPSHOT_UNVERIFIED", "model_ids": []},
+    )
+    assert config_path.read_bytes() == config_before and set(project.rglob("*")) == before
+
+
+@pytest.mark.parametrize("provider,config,status", [
+    ("claude", {}, "UNSUPPORTED_PROVIDER"),
+    ("codex", {}, "PROVIDER_NOT_CONFIGURED"),
+    ("codex", {"providers": {"codex": "codex exec"}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("codex", {"providers": {"codex": "python wrapper.py"},
+               "authorization": {"unattended_providers": ["codex"]}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("agy", {"providers": {}}, "PROVIDER_NOT_CONFIGURED"),
+    ("agy", {"providers": {"agy": "agy"}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("agy", {"providers": {"agy": "agy", "codex": "codex exec"},
+             "authorization": {"unattended_providers": ["codex"]}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("agy", {"providers": {"agy": "python wrapper.py"},
+             "authorization": {"unattended_providers": ["agy"]}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("agy", {"providers": {"agy": {"command": "agy", "review_command": "python wrapper.py"}},
+             "authorization": {"unattended_providers": ["agy"]}}, "PROVIDER_NOT_AUTHORIZED"),
+    ("agy", {"providers": {"agy": "'"}, "authorization": {"unattended_providers": ["agy"]}},
+     "CONFIGURATION_UNAVAILABLE"),
+])
+def test_provider_models_refuses_unavailable_or_unauthorized_configuration(
+    tmp_path: Path, read_provider_models, provider: str, config: dict, status: str,
+) -> None:
+    project = _config(tmp_path, config)
+    assert read_provider_models(project, provider, None) == (2, {"status": status, "model_ids": []})
+
+
+@pytest.mark.parametrize("provider,command", [("agy", "agy"), ("codex", "codex exec")])
+def test_provider_models_requires_piped_input_on_terminal(
+    tmp_path: Path, read_provider_models, provider: str, command: str,
+) -> None:
+    project = _config(tmp_path, {
+        "providers": {provider: command}, "authorization": {"unattended_providers": [provider]},
+    })
+    assert read_provider_models(project, provider, None, interactive=True) == (
+        2, {"status": "SNAPSHOT_REQUIRED", "model_ids": []},
+    )
+
+
+@pytest.mark.parametrize("data,status", [
+    (b"", "INVALID_SNAPSHOT"),
+    (b"\xff", "INVALID_SNAPSHOT"),
+    (b"gemini-low A label", "INVALID_SNAPSHOT"),
+    (b"gemini-low    A label\ngemini-low    Conflicting label", "INVALID_SNAPSHOT"),
+    (b"gemini-low    A label\nSign in to inspect your catalog", "INVALID_SNAPSHOT"),
+    (b"gemini-low    A\x1b[0m label", "INVALID_SNAPSHOT"),
+    (b"gemini-low    A\vclaude-low    Other", "INVALID_SNAPSHOT"),
+    (b"vendor-sk-credential-like    A label", "INVALID_SNAPSHOT"),
+    (b"private/identifier    A label", "INVALID_SNAPSHOT"),
+    (b"a" * 129 + b"    A label", "INVALID_SNAPSHOT"),
+    (b"a" * (MAX_SNAPSHOT_BYTES + 1), "SNAPSHOT_TOO_LARGE"),
+    (b"\n".join(f"gemini-{index}    Label".encode() for index in range(MAX_SNAPSHOT_MODELS + 1)), "TOO_MANY_MODELS"),
+])
+def test_provider_models_withholds_invalid_or_unbounded_snapshots(
+    tmp_path: Path, read_provider_models, data: bytes, status: str,
+) -> None:
+    project = _config(tmp_path, {"providers": {"agy": "agy"}, "authorization": {"unattended_providers": ["agy"]}})
+    assert read_provider_models(project, "agy", data) == (2, {"status": status, "model_ids": []})
+
+
+@pytest.mark.parametrize("data,status", [
+    (b'{"id":1,"result":{"data":[{"model":"model-slug"}],"nextCursor":"private"}}', "INCOMPLETE_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[]}}', "INCOMPLETE_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[],"nextCursor":false}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"error":{"message":"private server error"}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"error":null,"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":true,"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"jsonrpc":"1.0","result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"method":"model/list","id":1,"params":{},"result":{"data":[],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":{},"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"id":"option-id"}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":9}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"private/identifier"}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"vendor-sk-secret"}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"test-model","default":NaN}],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"a"},{"model":"a"}],"nextCursor":null}}', "AMBIGUOUS_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[],"nextCursor":"private","nextCursor":null}}', "AMBIGUOUS_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[{"model":"a","model":"b"}],"nextCursor":null}}', "AMBIGUOUS_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":[],"nextCursor":null}}\n{}', "INVALID_SNAPSHOT"),
+    (b'{"id":1,"result":{"data":["\xff"],"nextCursor":null}}', "INVALID_SNAPSHOT"),
+    (b"x" * (MAX_SNAPSHOT_BYTES + 1), "SNAPSHOT_TOO_LARGE"),
+    (json.dumps({"id": 1, "result": {
+        "data": [{"model": f"model-{i}"} for i in range(MAX_SNAPSHOT_MODELS + 1)], "nextCursor": None,
+    }}).encode(), "TOO_MANY_MODELS"),
+])
+def test_codex_provider_models_refuses_unusable_responses(
+    tmp_path: Path, read_provider_models, data: bytes, status: str,
+) -> None:
+    project = _config(tmp_path, {
+        "providers": {"codex": "codex exec"}, "authorization": {"unattended_providers": ["codex"]},
+    })
+    assert read_provider_models(project, "codex", data) == (2, {"status": status, "model_ids": []})
 
 
 def _picks(rig: Rig, stage: str, count: int, implementer: str | None = None) -> list[str]:
@@ -219,7 +394,17 @@ def test_legacy_builtin_priority_config_is_normalized_to_round_robin(tmp_path: P
         tmp_path,
         {
             "providers": {
-                "codex": {"command": "codex exec", "capabilities": ["IMPLEMENT", "REVIEW"], "priority": 10},
+                "codex": {
+                    "command": "codex exec --model default-model",
+                    "capabilities": ["IMPLEMENT", "REVIEW"],
+                    "priority": 10,
+                    "weight": 2,
+                    "max_concurrency": 1,
+                    "implement_command": "codex exec --model implementation-model",
+                    "review_command": "codex exec --model review-model",
+                    "recovery_setup_actions": {"missing_dependency": "python -m pip check"},
+                    "operator_models": ["implementation-model", "review-model"],
+                },
                 "claude": {"command": "claude -p", "capabilities": ["IMPLEMENT", "REVIEW"], "priority": 20},
                 "grok": {"command": "grok", "capabilities": ["IMPLEMENT", "REVIEW"], "priority": 30},
             },
@@ -239,6 +424,13 @@ def test_legacy_builtin_priority_config_is_normalized_to_round_robin(tmp_path: P
     assert config.provider_pools[IMPLEMENT] == ("codex", "claude", "grok")
     assert config.provider_pools[REVIEW] == ("claude", "grok", "codex")
     assert all(spec.priority is None for spec in config.provider_specs.values())
+    codex = config.provider_specs["codex"]
+    assert (codex.weight, codex.max_concurrency) == (2, 1)
+    assert codex.operator_models == ("implementation-model", "review-model")
+    adapter = next(adapter for adapter in adapters_from_config(config) if adapter.name == "codex")
+    assert pinned_model(adapter.command_for("code")) == "implementation-model"
+    assert pinned_model(adapter.command_for("review")) == "review-model"
+    assert adapter.recovery_setup_actions == (("missing_dependency", ("python", "-m", "pip", "check")),)
 
 def test_config_json_shows_effective_default_providers_and_rotation_policy(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

@@ -6,11 +6,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .security import WorkspaceBoundary
+from .security import SecurityBoundaryError, WorkspaceBoundary
 
 
 class EndToEndAcceptanceValidationError(ValueError):
     pass
+
+
+DEVELOPMENT_JOURNEY_RECEIPT = Path(".stagemesh/reports/qualification/development-journey.json")
+FULL_CANDIDATE_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -49,7 +53,7 @@ def end_to_end_acceptance(
 
     payload, receipt_problem = _load_receipt(receipt)
     receipt_sha = payload.get("candidate_sha") if payload else None
-    if candidate_sha is not None and receipt_sha != candidate_sha:
+    if payload is not None and candidate_sha is not None and receipt_sha != candidate_sha:
         receipt_problem = "receipt candidate does not match the requested candidate"
     if payload and payload.get("status") != "PASS":
         receipt_problem = "development journey did not pass"
@@ -57,6 +61,9 @@ def end_to_end_acceptance(
         receipt_problem = "development journey did not run from a clean candidate"
 
     observed = _observed_steps(payload)
+    if observed is None:
+        receipt_problem = "development journey receipt has invalid or duplicate steps"
+        observed = {}
     steps: list[dict[str, object]] = []
     for requirement in END_TO_END_REQUIREMENTS:
         row = observed.get(requirement.step)
@@ -87,6 +94,16 @@ def end_to_end_acceptance(
     }
 
 
+def project_development_journey(root: Path, candidate_sha: str) -> dict[str, object]:
+    try:
+        receipt = WorkspaceBoundary(root).require_inside(root / DEVELOPMENT_JOURNEY_RECEIPT)
+        receipt = receipt if receipt.is_file() else None
+    except (OSError, RuntimeError, SecurityBoundaryError):
+        receipt = None
+    exact_sha = candidate_sha if FULL_CANDIDATE_SHA.fullmatch(candidate_sha) is not None else "UNKNOWN"
+    return end_to_end_acceptance(receipt, exact_sha)
+
+
 def write_end_to_end_acceptance(
     path: Path,
     root: Path | None = None,
@@ -107,12 +124,16 @@ def _load_receipt(receipt: dict[str, Any] | Path | None) -> tuple[dict[str, Any]
         return None, "development journey has not been executed"
     if isinstance(receipt, Path):
         try:
-            loaded = json.loads(receipt.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            loaded = json.loads(receipt.read_text(encoding="utf-8"), object_pairs_hook=_distinct_keys)
+        except (OSError, ValueError, RecursionError):
             return None, "development journey receipt is unreadable"
     else:
         loaded = receipt
-    if not isinstance(loaded, dict) or loaded.get("schema_version") != 1:
+    if (
+        not isinstance(loaded, dict)
+        or type(loaded.get("schema_version")) is not int
+        or loaded["schema_version"] != 1
+    ):
         return None, "development journey receipt is malformed"
     if not isinstance(loaded.get("candidate_sha"), str) or re.fullmatch(r"[0-9a-f]{7,40}", loaded["candidate_sha"]) is None:
         return None, "development journey receipt has no candidate SHA"
@@ -121,15 +142,22 @@ def _load_receipt(receipt: dict[str, Any] | Path | None) -> tuple[dict[str, Any]
     return loaded, None
 
 
-def _observed_steps(payload: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
+def _distinct_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate development journey receipt key")
+    return data
+
+
+def _observed_steps(payload: dict[str, Any] | None) -> dict[int, dict[str, Any]] | None:
     if payload is None:
         return {}
     observed: dict[int, dict[str, Any]] = {}
     for row in payload.get("steps", []):
-        if not isinstance(row, dict) or not isinstance(row.get("step"), int):
-            continue
-        if row["step"] in observed:
-            continue
+        if not isinstance(row, dict) or type(row.get("step")) is not int:
+            return None
+        if not 1 <= row["step"] <= len(END_TO_END_REQUIREMENTS) or row["step"] in observed:
+            return None
         observed[row["step"]] = row
     return observed
 

@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .config import ConfigValidationError
+from .config_edit import edit_config
 
 LEGACY_REVIEW_SUFFIXES = ("-review", "_review")
 MIGRATE_COMMAND = "stagemesh config migrate --write"
@@ -67,23 +67,22 @@ def plan_provider_stage_command_migration(config_path: Path, *, dry_run: bool = 
 
 
 def write_provider_stage_command_migration(config_path: Path) -> ConfigMigrationResult:
-    path = Path(config_path)
-    planned = plan_provider_stage_command_migration(path, dry_run=False)
-    if not planned.changed:
-        return planned
-    backup = _next_backup_path(path)
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(path, backup)
-    path.write_text(json.dumps(planned.data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return ConfigMigrationResult(
-        config_path=path,
-        dry_run=False,
-        changed=True,
-        backup_path=backup,
-        data=planned.data,
-        changes=planned.changes,
-        limitations=planned.limitations,
-    )
+    with edit_config(Path(config_path)) as edit:
+        migrated, changes, limitations = migrate_provider_stage_commands(edit.data)
+        backup = None
+        if changes:
+            edit.data.clear()
+            edit.data.update(migrated)
+            _, backup = edit.write(backup=True, sort_keys=True)
+        return ConfigMigrationResult(
+            config_path=edit.path,
+            dry_run=False,
+            changed=bool(changes),
+            backup_path=backup,
+            data=migrated,
+            changes=tuple(changes),
+            limitations=tuple(limitations),
+        )
 
 
 def migrate_provider_stage_commands(data: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
@@ -137,7 +136,7 @@ def _read_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ConfigValidationError("config file must be valid JSON") from exc
     if not isinstance(loaded, dict):
@@ -234,15 +233,3 @@ def _rewrite_provider_list(names: list[Any], mapping: dict[str, str]) -> list[An
             seen.add(rewritten)
         result.append(rewritten)
     return result
-
-
-def _next_backup_path(path: Path) -> Path:
-    candidate = path.with_name(path.name + ".bak")
-    if not candidate.exists():
-        return candidate
-    index = 1
-    while True:
-        numbered = path.with_name(f"{path.name}.bak.{index}")
-        if not numbered.exists():
-            return numbered
-        index += 1

@@ -595,7 +595,7 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 244
+    assert len(FILE_TIER_MAP) == 245
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
     assert FILE_TIER_MAP["tests/test_workload_preflight.py"] is TestTier.INTEGRATION_PROCESS
 
@@ -714,6 +714,7 @@ def test_windows_essential_profile_is_exact_and_never_claims_complete_catalog() 
     assert {lane.tier for lane in execution_lanes} == WINDOWS_ESSENTIAL_TIERS
     assert all(not lane.parallel_safe for lane in execution_lanes)
     execution_nodeids = [nodeid for lane in execution_lanes for nodeid in lane.files]
+    assert any(nodeid.startswith("tests/test_config_edit.py::") for nodeid in execution_nodeids)
     execution_counts = Counter(
         lane.tier.value for lane in execution_lanes for _nodeid in lane.files
     )

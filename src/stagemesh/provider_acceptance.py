@@ -22,6 +22,7 @@ from .execution import PROVIDER_TIMEOUT, ExecutionResult, kill_active_provider_p
 from .git import GitError, GitWorkspace
 from .persistence import Store
 from .provider_cooldown import DEFAULT_FAILURE_COOLDOWN_SECONDS, DEFAULT_QUOTA_COOLDOWN_SECONDS
+from .provider_pause import is_provider_paused
 from .provider_readiness_time import valid_acceptance_time
 from .providers import _setup_executable_digest, record_provider_capacity
 from .review import VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, classify_review_response
@@ -370,6 +371,7 @@ def run_live_provider_smoke(
     timeout_seconds: float | None = None,
     keep_temp: bool = False,
     should_stop: Callable[[], bool] = lambda: False,
+    is_paused: Callable[[], bool] = lambda: False,
 ) -> LiveProviderSmokeResult:
     """Run one configured provider against a throwaway repository, but only a provider the real project authorized.
 
@@ -378,16 +380,35 @@ def run_live_provider_smoke(
     """
     from . import provider_authorization
 
+    def run_smoke() -> LiveProviderSmokeResult:
+        return _run_live_provider_smoke(
+            adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp,
+            should_stop=should_stop, is_paused=is_paused,
+        )
+
     before = _smoke_command_fingerprints(adapter)
     if getattr(adapter, "denied", None):
-        result = _run_live_provider_smoke(adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp, should_stop=should_stop)
+        result = run_smoke()
     else:
         with provider_authorization.pre_authorized([adapter.name]):
-            result = _run_live_provider_smoke(adapter, timeout_seconds=timeout_seconds, keep_temp=keep_temp, should_stop=should_stop)
+            result = run_smoke()
     after = _smoke_command_fingerprints(adapter)
     stable = {capability: fingerprint for capability, fingerprint in before.items()
               if after.get(capability) == fingerprint}
     return replace(result, command_fingerprints=stable)
+
+
+def _smoke_capacity(adapter: Any) -> str:
+    """Check the commands the smoke will run before starting either stage."""
+    stages = [stage for stage in ("code", "review") if stage in adapter.capabilities]
+    check_stage = getattr(adapter, "check_stage_capacity", None)
+    if not stages or not callable(check_stage):
+        return adapter.check_capacity()
+    for stage in stages:
+        capacity = check_stage(stage)
+        if capacity != CapacityKind.AVAILABLE:
+            return capacity
+    return CapacityKind.AVAILABLE
 
 
 def _run_live_provider_smoke(
@@ -396,6 +417,7 @@ def _run_live_provider_smoke(
     timeout_seconds: float | None = None,
     keep_temp: bool = False,
     should_stop: Callable[[], bool] = lambda: False,
+    is_paused: Callable[[], bool] = lambda: False,
 ) -> LiveProviderSmokeResult:
     """Run one configured provider against a throwaway one-file repository."""
     import dataclasses
@@ -411,7 +433,8 @@ def _run_live_provider_smoke(
         except (AttributeError, TypeError):
             pass
 
-    if adapter.check_capacity() != CapacityKind.AVAILABLE:
+    if (capacity := _smoke_capacity(adapter)) != CapacityKind.AVAILABLE:
+        reason = "provider_permission_denied" if capacity == CapacityKind.PERMISSION else "provider_unavailable"
         return LiveProviderSmokeResult(
             "FAIL",
             adapter.name,
@@ -423,7 +446,7 @@ def _run_live_provider_smoke(
             False,
             False,
             False,
-            "provider_unavailable",
+            reason,
             timed_out=False,
             timeout_seconds=effective_timeout,
         )
@@ -435,14 +458,28 @@ def _run_live_provider_smoke(
         store.migrate()
         result = ExecutionResult(ExecutionStatus.SUCCEEDED)
         candidate_sha: str | None = None
-        implementation_checked = "code" in adapter.capabilities
-        file_ok = not implementation_checked
-        review_checked = "review" in adapter.capabilities
+        file_ok = "code" not in adapter.capabilities
+        implementation_checked = False
+        review_checked = False
         implementation_ready = "code" not in adapter.capabilities
         review_ready = "review" not in adapter.capabilities
         review_json_ok = False
         failure_reason: str | None = None
         timed_out = False
+
+        def interruption() -> LiveProviderSmokeResult | None:
+            if should_stop():
+                reason = "provider_smoke_cancelled"
+            elif is_paused():
+                reason = "provider_smoke_paused"
+            else:
+                return None
+            return LiveProviderSmokeResult(
+                "FAIL", adapter.name, ExecutionStatus.FAILED, candidate_sha,
+                file_ok, implementation_checked, False, implementation_ready,
+                False, False, reason,
+            )
+
         try:
             if "code" in adapter.capabilities:
                 task_id = store.upsert_task(
@@ -450,6 +487,9 @@ def _run_live_provider_smoke(
                     source="provider-smoke",
                     source_id="provider-smoke",
                 )
+                if (interrupted := interruption()) is not None:
+                    return interrupted
+                implementation_checked = True
                 try:
                     result = adapter.execute(store, task_id, None, project)
                 except (subprocess.TimeoutExpired, TimeoutError):
@@ -477,15 +517,14 @@ def _run_live_provider_smoke(
                     implementation_ready = result.status is ExecutionStatus.SUCCEEDED and file_ok
                     if not implementation_ready and failure_reason is None:
                         failure_reason = result.failure_reason
-            if should_stop():
-                return LiveProviderSmokeResult(
-                    "FAIL", adapter.name, ExecutionStatus.FAILED, candidate_sha,
-                    file_ok, implementation_checked, False, implementation_ready,
-                    False, False, "provider_smoke_cancelled",
-                )
+            if (interrupted := interruption()) is not None:
+                return interrupted
             if "review" in adapter.capabilities:
                 if candidate_sha is None:
                     candidate_sha = _manual_review_candidate(project)
+                    if (interrupted := interruption()) is not None:
+                        return interrupted
+                review_checked = True
                 try:
                     response = adapter.review_candidate(
                         "Review candidate for StageMesh provider acceptance. Reply with one JSON verdict: "
@@ -549,7 +588,6 @@ def record_live_provider_acceptance(store: Store, result: LiveProviderSmokeResul
 
 
 def _temporary_check_expired(payload: dict[str, Any]) -> bool:
-    checked_at = payload.get("checked_at")
     reason = payload.get("failure_reason")
     if not isinstance(reason, str):
         return False
@@ -558,14 +596,13 @@ def _temporary_check_expired(payload: dict[str, Any]) -> bool:
         PROVIDER_TIMEOUT: DEFAULT_FAILURE_COOLDOWN_SECONDS,
         "transient_provider_failure": DEFAULT_FAILURE_COOLDOWN_SECONDS,
     }.get(reason)
+    now = time.time()
+    checked_at = valid_acceptance_time(payload.get("checked_at"), now)
     return (
         payload.get("status") == "FAIL"
         and delay is not None
-        and isinstance(checked_at, (int, float))
-        and not isinstance(checked_at, bool)
-        and math.isfinite(checked_at)
-        and checked_at > 0
-        and time.time() >= checked_at + delay
+        and checked_at is not None
+        and now >= checked_at + delay
     )
 
 
@@ -583,15 +620,22 @@ def refresh_expired_quota_checks(
     The existing bounded smoke runs in a disposable repository, not the client checkout.
     An OS lock coalesces checks from concurrent starters; fresh failures renew the backoff.
     """
-    from .provider_cooldown import active_cooldowns, cleared_at
+    from .provider_cooldown import active_cooldowns, cleared_at, retry_deadline
     from .provider_pool import PROVIDER_FAILURE_EVENT
 
-    def due(name: str) -> bool:
+    def due(adapter: Any) -> bool:
+        name = adapter.name
         payload = _latest_live_acceptance_payload(store, name)
-        cooling = active_cooldowns(store, DEFAULT_FAILURE_COOLDOWN_SECONDS)
-        if payload is None or not _temporary_check_expired(payload) or any(
-            item["provider"] == name for item in cooling
+        if payload is None or not _temporary_check_expired(payload):
+            return False
+        # The smoke checkout has no record of the real project's operator pause.
+        if (
+            is_provider_paused(store, name)
+            or getattr(adapter, "denied", None)
+            or _smoke_capacity(adapter) != CapacityKind.AVAILABLE
         ):
+            return False
+        if any(item["provider"] == name for item in active_cooldowns(store, DEFAULT_FAILURE_COOLDOWN_SECONDS)):
             return False
         # Task-scoped timeout routing stays unchanged, but a provider smoke must
         # not bypass a newer timeout's backoff on any task or stage.
@@ -605,9 +649,7 @@ def refresh_expired_quota_checks(
                 continue
             if not isinstance(failure, dict) or failure.get("provider") != name or failure.get("reason") != PROVIDER_TIMEOUT:
                 continue
-            retry_at = failure.get("retry_at")
-            if not isinstance(retry_at, (int, float)) or not math.isfinite(retry_at):
-                retry_at = float(row["created_at"]) + DEFAULT_FAILURE_COOLDOWN_SECONDS
+            retry_at = retry_deadline(failure, float(row["created_at"]), DEFAULT_FAILURE_COOLDOWN_SECONDS)
             if time.time() < retry_at:
                 return False
         return True
@@ -615,7 +657,7 @@ def refresh_expired_quota_checks(
     for adapter in adapters:
         if should_stop() or (deadline is not None and clock() >= deadline):
             return
-        if not due(adapter.name):
+        if not due(adapter):
             continue
         key = hashlib.sha256(adapter.name.encode("utf-8")).hexdigest()
         lock = IntegrationLock(project / ".stagemesh" / "provider-checks" / f"{key}.lock", timeout_seconds=0)
@@ -623,7 +665,7 @@ def refresh_expired_quota_checks(
             with lock.hold(adapter.name):
                 if should_stop() or (deadline is not None and clock() >= deadline):
                     return
-                if not due(adapter.name):
+                if not due(adapter):
                     continue
                 timeout = provider_smoke_timeout_seconds()
                 if deadline is not None:
@@ -635,6 +677,7 @@ def refresh_expired_quota_checks(
                     result = run_live_provider_smoke(
                         adapter, timeout_seconds=timeout,
                         should_stop=lambda: should_stop() or (deadline is not None and clock() >= deadline),
+                        is_paused=lambda name=adapter.name: is_provider_paused(store, name),
                     )
                 except Exception:  # noqa: BLE001 - fail closed without persisting provider output or secrets
                     result = LiveProviderSmokeResult(
@@ -644,7 +687,12 @@ def refresh_expired_quota_checks(
                     )
                 if result.failure_reason == "provider_smoke_cancelled":
                     return  # interruption is not new provider readiness evidence
-                record_live_provider_acceptance(store, result)
+                if result.failure_reason == "provider_smoke_paused":
+                    continue
+                with store.conn.atomic():
+                    if is_provider_paused(store, adapter.name):
+                        continue
+                    record_live_provider_acceptance(store, result)
                 print(f"[stagemesh] {adapter.name}: provider recheck {result.status}", file=sys.stderr, flush=True)
         except IntegrationLockTimeout:
             continue  # another starter owns the probe; never duplicate it or assume a pass

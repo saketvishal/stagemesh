@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -72,10 +73,10 @@ class Rig:
             return self.finish_done(task_id)
         return action(self, task_id) if callable(action) else action
 
-    def finish_done(self, task_id: str, *, review_failed_first: bool = False) -> RunResult:
+    def finish_done(self, task_id: str, *, review_failed_first: bool = False, sha: str | None = None) -> RunResult:
         store = self.worker_store()
         try:
-            sha = (task_id.replace("-", "") + "1" * 40)[:40]
+            sha = sha or (task_id.replace("-", "") + "1" * 40)[:40]
             store.add_candidate(task_id, sha, "codex", True)
             store.add_evidence(task_id, sha, EvidenceKind.VALIDATION, EvidenceStatus.PASSED)
             if review_failed_first:  # a product finding: the normal loop remediates it inside the same run
@@ -586,6 +587,64 @@ def test_local_mode_is_explicit_moves_main_reports_it_and_opens_no_pr(tmp_path: 
     assert "integration mode: local" in text and "local main MOVED" in text and "integrated into the local integration branch" in text
     with pytest.raises(ValueError):
         run_wave(store, ["T-1"], hooks, integration_mode="sideways")
+
+
+@pytest.mark.parametrize("unproven", [None, "missing_candidate", "side_parent", "tip_not_candidate", "shared_candidate"])
+def test_local_batch_reports_only_the_verified_first_parent_chain(tmp_path: Path, unproven: str | None) -> None:
+    from stagemesh.survivor_wave import git_repo_state
+
+    store, project = make_store(tmp_path, ["T-1", "T-2"])
+    main_ref = _main_ref(project)
+    earlier_finished = threading.Event()
+    candidates = {}
+
+    def integrate_earlier(rig, task_id):
+        if unproven == "side_parent":
+            side_ref = "refs/heads/side"
+            _git(project, "branch", "side", main_ref)
+            candidates[task_id] = _commit_on(project, side_ref, task_id)
+        else:
+            candidates[task_id] = _commit_on(project, main_ref, task_id)
+        result = rig.finish_done(task_id, sha=candidates[task_id])
+        earlier_finished.set()
+        return result
+
+    def integrate_later(rig, task_id):
+        assert earlier_finished.wait(5)
+        if unproven == "side_parent":
+            parent = _git(project, "rev-parse", main_ref)
+            tree = _git(project, "rev-parse", f"{parent}^{{tree}}")
+            candidates[task_id] = _git(
+                project, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+                "commit-tree", "-p", parent, "-p", candidates["T-2"], "-m", task_id, tree,
+            )
+            _git(project, "update-ref", main_ref, candidates[task_id], parent)
+        else:
+            candidates[task_id] = _commit_on(project, main_ref, task_id)
+        if unproven == "missing_candidate":
+            with closing(rig.worker_store()) as worker:
+                worker.advance_task(task_id, Stage.DONE)
+            return RunResult("DONE")
+        if unproven == "tip_not_candidate":
+            _commit_on(project, main_ref, "unrelated target advance")
+        sha = candidates["T-2"] if unproven == "shared_candidate" else candidates[task_id]
+        return rig.finish_done(task_id, sha=sha)
+
+    rig = Rig(project, {"T-1": integrate_later, "T-2": integrate_earlier})
+    hooks = rig.hooks()
+    hooks.repo_state = git_repo_state(store, project, main_ref)
+    report = run_wave(store, ["T-1", "T-2"], hooks, concurrency=2, integration_mode="local")
+
+    assert report.ok and [task.task_id for task in report.tasks] == ["T-1", "T-2"]
+    assert all(task.outcome == "done" for task in report.tasks)
+    if unproven is None:
+        batch, = report.batch_results
+        assert batch["task_ids"] == ["T-2", "T-1"]
+        assert batch["combined_sha"] == candidates["T-1"] == report.repo_after.main_sha
+        assert batch["intermediate_shas"] == [candidates["T-2"]]
+        assert report.duplicate_runs_avoided == 1
+    else:
+        assert report.batch_results == [] and report.duplicate_runs_avoided == 0
 
 
 def test_cli_defaults_to_pr_mode_and_passes_the_staging_ref_to_the_child_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

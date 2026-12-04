@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import subprocess
@@ -10,6 +9,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]  # the StageMesh source checkout this script builds from
+# The Python running bootstrap need not have StageMesh installed. Use this checkout's config writer.
+sys.path.insert(0, str(ROOT / "src"))
+from stagemesh.config import ConfigValidationError  # noqa: E402
+from stagemesh.config_edit import edit_config  # noqa: E402
+
 # The runtime is a standalone, non-editable install shared by every project: <runtime home>/venv. Projects only get a shim to it.
 # `--editable` keeps the old development layout (an editable install in <project>/.stagemesh/tooling/venv).
 RUNTIME_HOME_ENV = "STAGEMESH_RUNTIME_HOME"
@@ -228,18 +232,22 @@ def _configure_providers(selected: list[str] | None, *, agy_unattended: bool = F
     if selected is None:
         return
     path = PROJECT / ".stagemesh" / "config.json"
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    providers = data.setdefault("providers", {})
-    for name in selected:
-        command = AGY_UNATTENDED_COMMAND if name == "agy" and agy_unattended else DEFAULT_COMMANDS[name]
-        provider = providers.setdefault(name, {"command": command, "capabilities": ["IMPLEMENT", "REVIEW"]})
-        if name == "agy" and agy_unattended and isinstance(provider, dict):
-            provider["command"] = command
-    pools = data.setdefault("routing", {}).setdefault("pools", {})
-    pools["IMPLEMENT"] = selected
-    pools["REVIEW"] = [name for name in ("claude", "grok", "agy", "codex") if name in selected]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    with edit_config(path) as edit:
+        providers = edit.data.setdefault("providers", {})
+        routing = edit.data.setdefault("routing", {})
+        if not isinstance(providers, dict) or not isinstance(routing, dict):
+            raise ConfigValidationError("providers and routing must be objects")
+        pools = routing.setdefault("pools", {})
+        if not isinstance(pools, dict):
+            raise ConfigValidationError("routing.pools must be an object")
+        for name in selected:
+            command = AGY_UNATTENDED_COMMAND if name == "agy" and agy_unattended else DEFAULT_COMMANDS[name]
+            provider = providers.setdefault(name, {"command": command, "capabilities": ["IMPLEMENT", "REVIEW"]})
+            if name == "agy" and agy_unattended and isinstance(provider, dict):
+                provider["command"] = command
+        pools["IMPLEMENT"] = selected
+        pools["REVIEW"] = [name for name in ("claude", "grok", "agy", "codex") if name in selected]
+        edit.write()
     print(f"providers: {', '.join(selected)}")
     print(f"config: {path}")
 
@@ -248,22 +256,23 @@ def _configure_queue_source() -> None:
     path = PROJECT / ".stagemesh" / "config.json"
     if not path.exists():
         return
-    data = json.loads(path.read_text(encoding="utf-8"))
-    sources = data.get("task_sources")
-    if not isinstance(sources, list):
-        return
-    changed = False
-    for source in sources:
-        if not isinstance(source, dict) or source.get("type") != "github":
-            continue
-        if source.get("labels") == ["status:QUEUED"]:
-            source["labels"] = list(DEFAULT_QUEUE_LABELS)
-            changed = True
-        if "excluded_labels" not in source:
-            source["excluded_labels"] = list(DEFAULT_EXCLUDED_QUEUE_LABELS)
-            changed = True
+    with edit_config(path) as edit:
+        sources = edit.data.get("task_sources")
+        if not isinstance(sources, list):
+            return
+        changed = False
+        for source in sources:
+            if not isinstance(source, dict) or source.get("type") != "github":
+                continue
+            if source.get("labels") == ["status:QUEUED"]:
+                source["labels"] = list(DEFAULT_QUEUE_LABELS)
+                changed = True
+            if "excluded_labels" not in source:
+                source["excluded_labels"] = list(DEFAULT_EXCLUDED_QUEUE_LABELS)
+                changed = True
+        if changed:
+            edit.write()
     if changed:
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         print("queue source: stagemesh:ready excluding blocked/remediating labels")
 
 
@@ -325,9 +334,12 @@ def main(argv: list[str] | None = None) -> int:
         shim.write_text(f"#!/usr/bin/env sh\nunset PYTHONPATH PYTHONHOME\nexec \"{installed}\" \"$@\"\n", encoding="utf-8")
         shim.chmod(0o755)
     dispatcher = _install_user_dispatcher()
-    _configure_providers(_selected_providers(args.providers), agy_unattended=args.agy_unattended)
-    if not args.no_queue_config:
-        _configure_queue_source()
+    try:
+        _configure_providers(_selected_providers(args.providers), agy_unattended=args.agy_unattended)
+        if not args.no_queue_config:
+            _configure_queue_source()
+    except ConfigValidationError as exc:
+        raise SystemExit(f"config error: {exc}") from None
     print(shim)
     print(f"runtime: {VENV} ({'editable, development' if args.editable else 'standalone, installed'}) version {installed_version}")
     print(f"dispatcher: {dispatcher}")

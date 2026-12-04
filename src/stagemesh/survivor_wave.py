@@ -433,6 +433,32 @@ def ordered_candidate_records(records: list[TaskRecord], is_ancestor: Callable[[
     return ordered
 
 
+def _local_batch_order(
+    project: Path | None, before: RepoState | None, after: RepoState | None, records: list[TaskRecord],
+) -> list[TaskRecord]:
+    """Prove the completed candidates belong to this wave's local first-parent chain."""
+    if project is None or before is None or after is None or before.main_ref != after.main_ref:
+        return []
+    base, tip = before.main_sha, after.main_sha
+    if not base or not tip or not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, tip)):
+        return []
+    try:
+        result = _git(project, "rev-list", "--first-parent", "--reverse", "--boundary", f"{base}..{tip}")
+    except OSError:
+        return []
+    chain = result.stdout.splitlines()
+    if result.returncode or not chain or chain[0] != f"-{base}" or chain[-1] != tip:
+        return []
+    positions = {sha: index for index, sha in enumerate(chain[1:])}
+    if any(record.integration != "PASSED" or record.integrated_candidate not in positions for record in records):
+        return []
+    try:
+        ordered = ordered_candidate_records(records, lambda older, newer: positions[older] < positions[newer])
+    except RuntimeError:
+        return []
+    return ordered if ordered[-1].integrated_candidate == tip else []
+
+
 def load_wave_contract(store: Store, project: Path | None, task_id: str) -> ChangeContract:
     record = store.task_contract(task_id)
     try:
@@ -558,19 +584,23 @@ def run_wave(
     prepared: set[str] = set()
     phases: dict[str, str] = {}
     owners: set[str] = set()
+    landing_owner: str | None = None
     steps: dict[str, int] = {}
     waiting: dict[str, str] = {}
     last_capacity: dict[str, Any] = {}
     report.capacity = {"coding_limit": concurrency, "verification_limit": verification_concurrency,
                        "peak_coding": 0, "peak_verification": 0} if staged else {}
 
-    def task_state(task_id: str) -> tuple[Any, ...]:
-        task = store.get_task(task_id)
-        candidate = store.latest_candidate(task_id)
-        return (task["stage"], task["status"], candidate["sha"] if candidate else None)
+    def task_stage(task_id: str) -> str:
+        return store.get_task(task_id)["stage"]
 
-    def phase(task_id: str) -> str:
-        return "coding" if task_state(task_id)[0] == Stage.IMPLEMENT else "verification"
+    def phase(stage: str | None) -> str:
+        return "coding" if stage in (None, Stage.IMPLEMENT) else "verification"
+
+    def landing_wait(task_id: str, stage: str | None) -> str | None:
+        if stage == Stage.INTEGRATE and landing_owner is not None and landing_owner != task_id:
+            return f"waiting for local integration of task {landing_owner}"
+        return None
 
     def capacity_notice() -> None:
         nonlocal last_capacity
@@ -581,7 +611,7 @@ def run_wave(
             report.capacity["peak_" + name] = max(report.capacity["peak_" + name], count)
         reason = "coding capacity occupied"
         if counts["coding"] < concurrency:
-            reason = "scope/resource conflicts" if any(phase(t) == "coding" for t in pending) else "no ready coding task"
+            reason = "scope/resource conflicts" if any(task_stage(t) == Stage.IMPLEMENT for t in pending) else "no ready coding task"
         if stop:
             reason = report.stop_reason or "admission stopped"
         elif report.time_limit_reached:
@@ -642,7 +672,11 @@ def run_wave(
                     break
                 chosen_idx: int | None = None
                 for idx, candidate_id in enumerate(pending):
-                    bucket = phase(candidate_id) if staged else "coding"
+                    stage = task_stage(candidate_id) if staged else None
+                    if reason := landing_wait(candidate_id, stage):
+                        waiting[candidate_id] = reason
+                        continue
+                    bucket = phase(stage)
                     limit = concurrency if bucket == "coding" else verification_concurrency
                     if staged and sum(phases[t] == bucket for t in running.values()) >= limit:
                         waiting[candidate_id] = f"{bucket} capacity occupied"
@@ -683,16 +717,25 @@ def run_wave(
                     pending.insert(0, task_id)
                     report.time_limit_reached = True
                     break
+                stage = task_stage(task_id) if staged else None
+                bucket = phase(stage)
                 if staged:
-                    bucket = phase(task_id)
+                    if reason := landing_wait(task_id, stage):
+                        waiting[task_id] = reason
+                        pending.append(task_id)
+                        continue
                     limit = concurrency if bucket == "coding" else verification_concurrency
                     if sum(phases[t] == bucket for t in running.values()) >= limit:
                         waiting[task_id] = f"{bucket} capacity occupied after baseline preparation"
                         pending.append(task_id)
                         continue
                 started_at.setdefault(task_id, clock())
-                phases[task_id] = phase(task_id) if staged else "coding"
+                phases[task_id] = bucket
                 owners.add(task_id)
+                if local and stage == Stage.INTEGRATE:
+                    # A target refresh must validate and review the new candidate.
+                    # Keep another task in this wave from advancing the ref in between.
+                    landing_owner = task_id
                 steps[task_id] = steps.get(task_id, 0) + 1
                 running[pool.submit(hooks.run_task, task_id, 1 if staged else max_steps)] = task_id
             capacity_notice()
@@ -740,9 +783,17 @@ def run_wave(
                     main_now = hooks.main_sha()
                     if main_now is not None and main_now != main_before:
                         halt(f"local main moved in PR mode ({main_before[:7]} -> {main_now[:7]}) after task {task_id}")
-                if (staged and not stop and result.stop_reason == "MAX_STEPS" and steps[task_id] < max_steps
-                        and record.final_status == TaskStatus.OPEN):
-                    pending.append(task_id)
+                continues = (staged and not stop and result.stop_reason == "MAX_STEPS" and steps[task_id] < max_steps
+                             and record.final_status == TaskStatus.OPEN)
+                if task_id == landing_owner and (
+                    not continues or record.final_stage not in (Stage.VALIDATE, Stage.REVIEW, Stage.INTEGRATE)
+                ):
+                    landing_owner = None
+                if continues:
+                    if task_id == landing_owner:
+                        pending.insert(0, task_id)
+                    else:
+                        pending.append(task_id)
                 else:
                     owners.discard(task_id)
             discover()
@@ -915,19 +966,20 @@ def run_wave(
                 except Exception:  # noqa: BLE001 - the PR exists; only its state is unknown
                     record.pr_state = None
                 record.pr_state = record.pr_state or "OPEN"
-    if local and len(done_records) > 1:
-        duplicate_runs = len(done_records) - 1
+    report.orphan_events_after = orphan_event_count(store)
+    report.repo_after = _safe_state(hooks)
+    local_batch = _local_batch_order(project, report.repo_before, report.repo_after, done_records) if local and len(done_records) > 1 else []
+    if local_batch:
+        duplicate_runs = len(local_batch) - 1
         report.duplicate_runs_avoided += duplicate_runs
         report.batch_results.append({
             "batch_id": f"batch-{int(report.started_at)}",
-            "task_ids": [r.task_id for r in done_records],
-            "combined_sha": done_records[-1].integrated_candidate,
-            "intermediate_shas": [r.integrated_candidate for r in done_records[:-1]],
+            "task_ids": [r.task_id for r in local_batch],
+            "combined_sha": local_batch[-1].integrated_candidate,
+            "intermediate_shas": [r.integrated_candidate for r in local_batch[:-1]],
             "duplicate_runs_avoided": duplicate_runs,
             "status": "locally_integrated",
         })
-    report.orphan_events_after = orphan_event_count(store)
-    report.repo_after = _safe_state(hooks)
     for state, count in ((report.repo_before, report.orphan_events_before), (report.repo_after, report.orphan_events_after)):
         if state is not None:
             state.orphan_events = count

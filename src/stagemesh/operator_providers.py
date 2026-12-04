@@ -9,8 +9,6 @@ credentials, billing guesses, or free-form failure text.
 from __future__ import annotations
 
 import json
-import math
-import re
 import shutil
 import time
 from datetime import UTC, datetime
@@ -28,23 +26,16 @@ from .provider_cooldown import (
     DEFAULT_QUOTA_COOLDOWN_SECONDS,
     active_cooldowns,
 )
+from .provider_models import safe_model_id
 from .provider_pause import is_provider_paused
+from .provider_readiness_time import valid_acceptance_time
 from .providers import RuntimeCommandAdapter, adapters_from_config
-from .redaction import SECRET_MARKERS, redact_output
 
 PROVIDERS_CONTRACT = "stagemesh.provider-status/1"
 PROVIDER_LIMIT = 100
 OBSERVED_PROVIDER_SCAN_LIMIT = 500
 ACCEPTANCE_SCAN_LIMIT = 5000
 _CAPABILITY_STAGES = {"code": "IMPLEMENT", "review": "REVIEW"}
-_CREDENTIAL_PREFIXES = (
-    "aiza", "akia", "asia", "dckr_pat_", "eyj", "gho_", "ghp_", "ghr_", "ghs_", "ghu_",
-    "github_pat_", "glpat-", "hf_", "npm_", "pypi-", "sk-", "xai-", "xoxa-", "xoxb-",
-    "xoxp-", "xoxr-", "xoxs-", "ya29.",
-)
-_CREDENTIAL_PREFIX = re.compile(
-    r"(?:^|[._:/+\-])(?:" + "|".join(map(re.escape, _CREDENTIAL_PREFIXES)) + ")",
-)
 
 
 def _command_discovery(adapter: RuntimeCommandAdapter) -> str:
@@ -81,25 +72,6 @@ def _model_catalog(adapter: RuntimeCommandAdapter | None, operator_models: tuple
     }
 
 
-def _displayable_model_pin(command: tuple[str, ...], operator_models: tuple[str, ...]) -> str | None:
-    model = pinned_model(command)
-    if model is None or len(model) > 128 or ":/" in model or model[1:2] == ":":
-        return None
-    parts = model.split("/")
-    # A namespaced model looks like a relative path without a matching declaration.
-    if len(parts) > 1 and (model not in operator_models or {"", ".", ".."}.intersection(parts)):
-        return None
-    lower = model.lower()
-    if (
-        lower.startswith("file:")
-        or any(marker in lower for marker in SECRET_MARKERS)
-        or redact_output(model) != model
-        or _CREDENTIAL_PREFIX.search(lower)
-    ):
-        return None
-    return model
-
-
 def _configured_model_pins(
     adapter: RuntimeCommandAdapter | None, operator_models: tuple[str, ...],
 ) -> dict[str, str | None]:
@@ -108,7 +80,7 @@ def _configured_model_pins(
     # Mirror command_for's stage selection without resolving an executable.
     stage_commands = {"code": adapter.implement_command, "review": adapter.review_command}
     return {
-        stage: _displayable_model_pin(stage_commands[capability] or adapter.command, operator_models)
+        stage: safe_model_id(pinned_model(stage_commands[capability] or adapter.command), operator_models)
         for capability, stage in _CAPABILITY_STAGES.items()
         if capability in adapter.capabilities
     }
@@ -225,28 +197,24 @@ def _acceptance_state(
             "age_seconds": None,
             "ttl_seconds": ttl_seconds,
         }
-    checked_at = payload.get("checked_at")
-    valid_checked_at = (
-        isinstance(checked_at, (int, float))
-        and not isinstance(checked_at, bool)
-        and math.isfinite(checked_at)
-    )
-    age = max(0.0, now - float(checked_at)) if valid_checked_at else None
+    checked_at = valid_acceptance_time(payload.get("checked_at"), now)
+    age = now - checked_at if checked_at is not None else None
     prefix = "implementation" if capability == "code" else "review"
     ready = payload.get(f"{prefix}_checked") is True and payload.get(f"{prefix}_ready") is True
     if ready:
         state = "PASSING" if age is not None and age <= ttl_seconds else "STALE"
     else:
+        reason = payload.get("failure_reason")
         delay = {
             "quota_rate_limit": DEFAULT_QUOTA_COOLDOWN_SECONDS,
             "provider_timeout": DEFAULT_FAILURE_COOLDOWN_SECONDS,
             "transient_provider_failure": DEFAULT_FAILURE_COOLDOWN_SECONDS,
-        }.get(payload.get("failure_reason"))
+        }.get(reason) if isinstance(reason, str) else None
         retry_due = delay is not None and age is not None and age >= delay
         state = "RETRY_DUE" if retry_due else "FAILED"
     return {
         "state": state,
-        "checked_at": float(checked_at) if valid_checked_at else None,
+        "checked_at": checked_at,
         "age_seconds": age,
         "ttl_seconds": ttl_seconds,
     }

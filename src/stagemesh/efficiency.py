@@ -145,7 +145,17 @@ _RECEIPT_AMOUNT_LENGTH = 2 * _PROVIDER_AMOUNT_LENGTH + 20
 _IDENTITY = re.compile(r"^[^\x00-\x1f\x7f]{1,160}$")
 
 
-def _count(source: dict[str, Any], names: tuple[str, ...]) -> int | None:
+def _provider_reported_field(source: dict[str, Any], field: str) -> bool:
+    """Historical receipts predate provenance. Explicit maps must substantiate each field."""
+    if "provenance" not in source:
+        return True
+    provenance = source["provenance"]
+    return isinstance(provenance, dict) and provenance.get(field) == "PROVIDER_REPORTED"
+
+
+def _reported_count(source: dict[str, Any], field: str, names: tuple[str, ...]) -> int | None:
+    if not _provider_reported_field(source, field):
+        return None
     for name in names:
         value = source.get(name)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
@@ -161,8 +171,28 @@ def _bounded_identity(source: dict[str, Any], *names: str) -> str | None:
     return None
 
 
+def _reported_identity(source: dict[str, Any], envelope: dict[str, Any], field: str, *names: str) -> str | None:
+    if not _provider_reported_field(source, field):
+        return None
+    inner = _bounded_identity(source, *names)
+    outer = _bounded_identity(envelope, *names) if _provider_reported_field(envelope, field) else None
+    if inner is not None and "provenance" in source:
+        if outer is not None and "provenance" in envelope and outer != inner:
+            return None
+        return inner
+    return outer or inner
+
+
+def _cost_is_reported(source: dict[str, Any], cost: object) -> bool:
+    return _provider_reported_field(source, "cost") and (
+        not isinstance(cost, dict) or cost.get("reported", True) is True
+    )
+
+
 def _reported_cost(source: dict[str, Any]) -> tuple[str | None, str | None]:
     raw_cost = source.get("cost")
+    if not _cost_is_reported(source, raw_cost):
+        return None, None
     if isinstance(raw_cost, dict):
         raw_amount = raw_cost.get("amount")
         raw_currency = raw_cost.get("currency")
@@ -186,22 +216,31 @@ def _reported_cost(source: dict[str, Any]) -> tuple[str | None, str | None]:
 
 
 def _usage_from(obj: Any, envelope: Any = None) -> Usage | None:
-    if not isinstance(obj, dict):
-        return None
     outer = envelope if isinstance(envelope, dict) else {}
+    explicit_envelope = "usage" in outer and "provenance" in outer
+    if not isinstance(obj, dict):
+        return Usage() if explicit_envelope else None
+    # The usage map classifies the receipt fields. Envelope provenance also gates envelope identity aliases.
+    reported_tokens = obj if obj.get("reported", True) is True else {}
     amount, currency = _reported_cost(obj)
     usage = Usage(
-        _count(obj, _INPUT_KEYS),
-        _count(obj, _OUTPUT_KEYS),
-        _count(obj, _CACHED_KEYS),
-        _count(obj, _REQUEST_KEYS),
+        _reported_count(reported_tokens, "input", _INPUT_KEYS),
+        _reported_count(reported_tokens, "output", _OUTPUT_KEYS),
+        _reported_count(reported_tokens, "cached_input", _CACHED_KEYS),
+        _reported_count(obj, "requests", _REQUEST_KEYS),
         amount,
         currency,
-        _bounded_identity(outer, "model", "model_id") or _bounded_identity(obj, "model", "model_id"),
-        _bounded_identity(outer, "runtime", "runtime_name") or _bounded_identity(obj, "runtime", "runtime_name"),
-        _bounded_identity(outer, "execution_id", "run_id") or _bounded_identity(obj, "execution_id", "run_id"),
+        _reported_identity(obj, outer, "model", "model", "model_id"),
+        _reported_identity(obj, outer, "runtime", "runtime", "runtime_name"),
+        _reported_identity(obj, outer, "provider_execution_id", "execution_id", "run_id"),
     )
-    return usage if usage.telemetry_reported else None
+    cost = obj.get("cost")
+    explicit = (
+        "reported" in obj or "provenance" in obj or explicit_envelope
+        or (isinstance(cost, dict) and "reported" in cost)
+    )
+    # Keep an explicit unreported final result authoritative over earlier totals.
+    return usage if usage.telemetry_reported or explicit else None
 
 
 def _consistent_identity(items: list[Usage], name: str) -> str | None:
@@ -440,17 +479,21 @@ def usage_totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
     for call in calls:
         usage = _recorded_usage(call)
         if usage.get("reported") is True:
-            reported_fields = [name for name in totals if type(usage.get(name)) is int and usage[name] >= 0]
-            token_reported += bool(reported_fields)
-            for name in reported_fields:
+            any_count_reported = False
+            for name in totals:
+                count = _reported_count(usage, name, (name,))
+                if count is None:
+                    continue
                 field_reported[name] += 1
-                totals[name] = (totals[name] or 0) + usage[name]
-        requests = usage.get("requests")
-        if isinstance(requests, int) and not isinstance(requests, bool) and requests >= 0:
+                totals[name] = (totals[name] or 0) + count
+                any_count_reported = True
+            token_reported += any_count_reported
+        requests = _reported_count(usage, "requests", ("requests",))
+        if requests is not None:
             request_reported += 1
             request_total = (request_total or 0) + requests
         cost = usage.get("cost")
-        if isinstance(cost, dict):
+        if isinstance(cost, dict) and _cost_is_reported(usage, cost):
             currency = cost.get("currency")
             amount = cost.get("amount")
             rendered_amount = str(amount)
@@ -611,8 +654,7 @@ def _receipt_label(value: object) -> str | None:
 
 def _receipt_model(call: dict[str, Any]) -> str | None:
     usage = _recorded_usage(call)
-    provenance = usage.get("provenance", {})
-    if not isinstance(provenance, dict) or provenance.get("model", "PROVIDER_REPORTED") != "PROVIDER_REPORTED":
+    if not _provider_reported_field(usage, "model"):
         return None
     identity = usage.get("identity")
     return _receipt_label(identity.get("model")) if isinstance(identity, dict) else None

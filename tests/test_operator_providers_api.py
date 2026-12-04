@@ -266,6 +266,51 @@ def test_provider_status_withholds_unverified_or_unsafe_pin(
     assert arguments.split()[-1] not in json.dumps(body)
 
 
+@pytest.mark.parametrize("checked_at", [10**400, "future", True, -1], ids=["overflow", "future", "boolean", "negative"])
+def test_provider_status_withholds_invalid_readiness_times(project: tuple[Path, Path], checked_at: object) -> None:
+    root, db = project
+    (root / ".stagemesh" / "config.json").write_text(
+        json.dumps({"providers": {"smoke": "smoke-cli"}}), encoding="utf-8",
+    )
+    if checked_at == "future":
+        checked_at = time.time() + 300
+    store = Store(db)
+    store.add_audit_event("provider.live_acceptance", {
+        "provider": "smoke", "status": "PASS", "checked_at": checked_at,
+        "implementation_checked": True, "implementation_ready": True,
+    })
+    store.close()
+    before = db.read_bytes()
+
+    status, body, _ = request(root, db)
+
+    assert status == 200
+    evidence = body["providers"][0]["live_acceptance"]["IMPLEMENT"]
+    assert evidence["state"] == "STALE"
+    assert evidence["age_seconds"] is None and evidence["checked_at"] is None
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure_reason", [[], {}])
+def test_provider_status_keeps_invalid_failure_reason_unverified(
+    project: tuple[Path, Path], failure_reason: object,
+) -> None:
+    root, db = project
+    (root / ".stagemesh" / "config.json").write_text(
+        json.dumps({"providers": {"smoke": "smoke-cli"}}), encoding="utf-8",
+    )
+    store = Store(db)
+    store.add_audit_event("provider.live_acceptance", {
+        "provider": "smoke", "status": "FAIL", "checked_at": time.time(), "failure_reason": failure_reason,
+    })
+    store.close()
+
+    status, body, _ = request(root, db)
+
+    assert status == 200
+    assert body["providers"][0]["live_acceptance"]["IMPLEMENT"]["state"] == "FAILED"
+
+
 def test_provider_status_bounds_rows_and_reports_truncation(
     project: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
