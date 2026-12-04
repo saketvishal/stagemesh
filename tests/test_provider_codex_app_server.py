@@ -393,7 +393,9 @@ def test_owned_turn_revalidates_before_thread_before_input_and_before_acceptance
     assert _transcript(transcript) == frames
 
 
-@pytest.mark.parametrize("outcome", ["qualified", "binding_failure", "operator_stop"])
+@pytest.mark.parametrize("outcome", [
+    "qualified", "binding_failure", "authority_changed", "command_changed", "interrupted_launch", "operator_stop",
+])
 def test_owned_app_server_persists_proof_before_prompt_and_reaps_child(tmp_path, route, monkeypatch, outcome):
     from contextlib import closing
 
@@ -433,11 +435,30 @@ def test_owned_app_server_persists_proof_before_prompt_and_reaps_child(tmp_path,
         def verify_startup() -> None:
             assert len(operations._history(store)) == 1
             assert prestart == receipts._receipt(store, receipts.READINESS_EVENT, intent.intent_digest)
+            if outcome == "authority_changed":
+                raise operations.OperationRefusal("synthetic startup authority changed")
 
+        selected = (*command, "changed") if outcome == "command_changed" else command
         launch = owned_identity_child(
-            store, intent, command, cwd=tmp_path, environ=os.environ,
+            store, intent, selected, cwd=tmp_path, environ=os.environ,
             expected_executable=str(Path(sys.executable).resolve()), revalidate_startup=verify_startup,
         )
+        if outcome in {"authority_changed", "command_changed"}:
+            reason = "startup authority changed" if outcome == "authority_changed" else "launch_unverified"
+            with pytest.raises(operations.OperationRefusal, match=reason), launch:
+                pytest.fail("no child may start after a pre-start refusal")
+            assert _transcript(transcript) == []
+            assert operations._history(store)[-1]["status"] == "NOT_STARTED"
+            assert operations.recovery_problem(store, task_id="1") is None
+            return
+        if outcome == "interrupted_launch":
+            receipts.claim_identity_launch(store, intent)
+            with pytest.raises(operations.OperationRefusal, match="operation_unknown"), launch:
+                pytest.fail("no child may start when a prior owner could already have launched")
+            assert _transcript(transcript) == []
+            assert operations._history(store)[-1]["event"] == "intent"
+            assert operations.recovery_problem(store, task_id="1") == "operation_unknown"
+            return
         if outcome == "binding_failure":
             def refuse_binding(*_args, **_kwargs):
                 raise operations.OperationRefusal("synthetic durable process binding failure")
@@ -490,6 +511,39 @@ def test_owned_app_server_persists_proof_before_prompt_and_reaps_child(tmp_path,
         assert len([item for item in _transcript(transcript) if item["method"] == "turn/start"]) == 1
         operations.finish_attempt(store, intent, ExecutionStatus.FAILED, result="fixture_did_not_publish_candidate")
         assert operations.recovery_problem(store, task_id="1") is None
+
+
+def test_owned_app_server_cleanup_does_not_settle_a_blocked_pipe(monkeypatch):
+    from concurrent.futures import Future
+    from threading import Event
+
+    from stagemesh import execution
+
+    release = Event()
+
+    class BlockedPipe:
+        def close(self):
+            release.wait(timeout=1.0)
+
+    class Child:
+        stdin = None
+        stdout = BlockedPipe()
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout):
+            return 0
+
+    child = Child()
+    tree = Future()
+    tree.set_result(True)
+    monkeypatch.setitem(execution._PROVIDER_TERMINATIONS, child, tree)
+    monkeypatch.setattr(execution, "STOP_CLEANUP_SECONDS", 0.03)
+    try:
+        assert execution._close_identity_child(child) is False
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize(

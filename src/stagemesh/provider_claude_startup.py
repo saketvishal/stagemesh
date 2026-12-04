@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import socket
+import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -71,7 +72,7 @@ def assemble_claude_review_package(
 ) -> ClaudeReviewPackage:
     """Freeze the exact text a tool-free reviewer can inspect, or refuse the route."""
     from .browser_evidence import browser_review_requirement
-    from .contracts import bound_contract_from_record
+    from .contracts import bound_contract_from_record, invariant_gates
     from .domain import EvidenceStatus
     from .provider_identity_receipts import _current_intent
     from .validation import contract_with_current_profile_gates, current_validation_status
@@ -96,7 +97,7 @@ def assemble_claude_review_package(
     if current_validation_status(store, project, inputs.task_id, candidate, bound) != EvidenceStatus.PASSED:
         raise ClaudeEvidenceRefused("Claude review has no current exact validation result")
     effective_contract, policy = contract_with_current_profile_gates(store, project, inputs.task_id, bound)
-    required_gates = {gate.name for gate in effective_contract.gates}
+    required_gates = {gate.name for gate in (*effective_contract.gates, *invariant_gates(effective_contract))}
     receipt = _validation_package(store, inputs.task_id, candidate, bound, policy, required_gates)
     patch = _text_candidate_diff(project, bound.baseline_sha, candidate)
     payload = {
@@ -168,24 +169,30 @@ def _executed_package_gates(payload: dict[str, object], required_gates: set[str]
 
 
 def _text_candidate_diff(project: Path, baseline: str, candidate: str) -> str:
-    from .git import GitError, GitWorkspace
-
     if not all(operations._hex(sha, (40, 64)) for sha in (baseline, candidate)):
         raise ClaudeEvidenceRefused("Claude review package has invalid Git identities")
+    command = ["git", "-c", "core.longpaths=true", "diff", "--no-ext-diff", "--no-textconv",
+               "--no-color", "--no-renames", "--submodule=short"]
+
+    def capture(option: str) -> str:
+        result = subprocess.run(
+            [*command, option, baseline, candidate, "--"], cwd=project, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=20, check=True,
+        )
+        if len(result.stdout) > _MAX_REVIEW_PACKAGE_BYTES:
+            raise ClaudeEvidenceRefused("Claude tool-free review package is oversized")
+        return result.stdout.decode("utf-8", errors="strict")
+
     try:
-        git = GitWorkspace(project)
-        mode = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short")
-        paths = git.run(*mode, "--numstat", baseline, candidate, "--", encoding="utf-8").stdout
+        paths = capture("--numstat")
         if not paths or any(row.startswith("-\t") for row in paths.splitlines()):
             raise ClaudeEvidenceRefused("Claude tool-free review requires a complete text diff")
-        patch = git.run(*mode, "--full-index", baseline, candidate, "--", encoding="utf-8").stdout
-        if not isinstance(patch, str):
-            raise ClaudeEvidenceRefused("Claude review candidate diff is unavailable")
+        patch = capture("--full-index")
         if any(row.startswith(("+Subproject commit ", "-Subproject commit ")) for row in patch.splitlines()):
             raise ClaudeEvidenceRefused("Claude tool-free review cannot inspect a submodule change")
         return patch
-    except (GitError, OSError, UnicodeError) as exc:
-        raise ClaudeEvidenceRefused("Claude review candidate diff is unavailable") from exc
+    except (subprocess.SubprocessError, OSError, UnicodeError):
+        raise ClaudeEvidenceRefused("Claude review candidate diff is unavailable") from None
 
 
 @dataclass(frozen=True)

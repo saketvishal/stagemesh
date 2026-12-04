@@ -337,13 +337,18 @@ def owned_identity_child(
     from . import provider_operations as operations
     from .review_identity import command_digest
 
-    reserved, related = receipts._current_intent(store, intent)
-    ready = receipts._receipt(store, receipts.READINESS_EVENT, intent.intent_digest)
-    if (related or ready is None or not Path(expected_executable).is_absolute()
-            or ready.get("command_digest") != command_digest(command)
-            or reserved["command"]["command_digest"] != ready["command_digest"]):
-        raise operations.OperationRefusal("provider_qualification_launch_unverified")
-    revalidate_startup()
+    ready = receipts.claim_identity_launch(store, intent)
+    try:
+        reserved, related = receipts._current_intent(store, intent)
+        if (related or not Path(expected_executable).is_absolute()
+                or ready.get("command_digest") != command_digest(command)
+                or reserved["command"]["command_digest"] != ready["command_digest"]
+                or ready != receipts._receipt(store, receipts.READINESS_EVENT, intent.intent_digest)):
+            raise operations.OperationRefusal("provider_qualification_launch_unverified")
+        revalidate_startup()
+    except operations.OperationRefusal:
+        operations.cancel_unstarted(store, intent, result="provider_unavailable")
+        raise
     try:
         child = subprocess.Popen(
             command, cwd=cwd, env=environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -408,12 +413,28 @@ def _close_identity_child(child: subprocess.Popen[bytes]) -> bool:
             tree_stopped = proof.result(timeout=STOP_CLEANUP_SECONDS)
     with suppress(OSError, subprocess.TimeoutExpired):
         child.wait(timeout=STOP_CLEANUP_SECONDS)
-    if child.poll() is not None:
-        for stream in (child.stdin, child.stdout):
-            if stream is not None:
-                with suppress(OSError):
+    if child.poll() is None:
+        return False
+    pipes_closed: Future[bool] = Future()
+
+    def close_pipes() -> None:
+        confirmed = False
+        try:
+            for stream in (child.stdin, child.stdout):
+                if stream is not None:
                     stream.close()
-    return tree_stopped and child.poll() is not None
+            confirmed = True
+        except (OSError, ValueError):
+            pass
+        finally:
+            pipes_closed.set_result(confirmed)
+
+    # Buffered close may wait on a reader while another process retains the pipe.
+    threading.Thread(target=close_pipes, daemon=True).start()
+    if tree_stopped:
+        with suppress(TimeoutError):
+            return pipes_closed.result(timeout=STOP_CLEANUP_SECONDS)
+    return False
 
 
 def _communicate_bounded(

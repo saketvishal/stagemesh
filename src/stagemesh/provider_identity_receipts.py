@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 
 from . import provider_operations as operations
@@ -12,6 +13,7 @@ from .persistence import Store
 
 READINESS_EVENT = "provider.command_readiness"
 QUALIFICATION_EVENT = "provider.canonical_qualification"
+_OWNED_LAUNCH_EVENT = "provider.identity_launch_owned"
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,26 @@ def record_command_readiness(
         return _persist(
             store, READINESS_EVENT, _binding(reserved, command_fingerprint, startup_digest, readiness_digest),
         )
+
+
+def claim_identity_launch(store: Store, intent: operations.DispatchIntent) -> operations.JsonObject:
+    """Acquire the only opportunity to launch this intent. An interrupted claim stays unresolved."""
+    with store.conn.atomic():
+        history = operations._history(store)
+        reserved = operations._intent(history, intent)
+        if (any(row.get("intent_digest") == intent.intent_digest for row in history)
+                or _receipt(store, _OWNED_LAUNCH_EVENT, intent.intent_digest) is not None):
+            raise operations.OperationRefusal("operation_unknown")
+        ready = _receipt(store, READINESS_EVENT, intent.intent_digest)
+        if ready is None:
+            raise operations.OperationRefusal("provider_qualification_launch_unverified")
+        _persist(store, _OWNED_LAUNCH_EVENT, {
+            "version": 1,
+            "task_id": reserved["task_id"],
+            "intent_digest": intent.intent_digest,
+            "readiness_receipt": ready["receipt_digest"],
+        })
+        return ready
 
 
 def _owned_process(
@@ -233,7 +255,8 @@ def require_qualified_child(
     command_fingerprint: str, startup_digest: str, readiness_digest: str,
 ) -> operations.JsonObject:
     """Verify the same owned child and current authority immediately before a task boundary."""
-    with store.conn.atomic():
+    # Review result publication already owns the ledger transaction.
+    with nullcontext() if store.conn._atomic else store.conn.atomic():
         payload = _qualification(
             store, intent, child, expected, observed, command_fingerprint=command_fingerprint,
             startup_digest=startup_digest, readiness_digest=readiness_digest,

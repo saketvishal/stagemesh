@@ -92,6 +92,7 @@ def test_owned_review_publication_binds_exact_response_and_independent_account(t
             def revalidate() -> None:
                 if not valid:
                     raise provider_operations.OperationRefusal("provider_qualification_review_turn_invalid")
+                assert identity.require_qualified_child(store, intent, child, reviewer, reviewer, **metadata) == qualification
 
             if evidence != "missing":
                 provider_review_operations.note_exact_review_turn(

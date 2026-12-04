@@ -41,7 +41,7 @@ def raw(payload: dict) -> bytes:
 
 @pytest.mark.parametrize("variation", [
     "exact", "evidence_changed", "missing", "wrong_candidate", "binary", "oversized",
-    "wrong_validation_binding", "required_gate_missing",
+    "wrong_validation_binding", "required_gate_missing", "invariant_gate_missing", "crlf",
 ])
 def test_tool_free_package_uses_only_the_exact_candidate_and_current_validation(tmp_path, monkeypatch, variation):
     from contextlib import closing
@@ -59,11 +59,17 @@ def test_tool_free_package_uses_only_the_exact_candidate_and_current_validation(
     contract_path = project / ".stagemesh" / "contracts" / "T-1.json"
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
     contract["required_tests"] = [{"name": "smoke", "command": ["python", "-V"]}]
+    if variation == "invariant_gate_missing":
+        contract["invariants"] = ["command: python -V"]
     contract_path.write_text(json.dumps(contract), encoding="utf-8")
     git = GitWorkspace(project)
     baseline = git.run("rev-parse", "HEAD").stdout.strip()
     path = project / "README.md"
-    path.write_bytes(b"binary\0candidate" if variation == "binary" else b"exact candidate content\n")
+    if variation == "crlf":
+        git.run("config", "core.autocrlf", "false")
+        path.write_bytes(b"exact candidate content\r\n")
+    else:
+        path.write_bytes(b"binary\0candidate" if variation == "binary" else b"exact candidate content\n")
     candidate = git.commit_all("synthetic candidate")
     path.write_text("worktree drift must not be read\n", encoding="utf-8")
     bound = bind_contract(project, "T-1", baseline_sha=baseline, candidate_sha=candidate)
@@ -97,6 +103,7 @@ def test_tool_free_package_uses_only_the_exact_candidate_and_current_validation(
             "oversized": "empty or oversized",
             "wrong_validation_binding": "lacks complete validation evidence",
             "required_gate_missing": "lacks required gate evidence",
+            "invariant_gate_missing": "lacks required gate evidence",
         }.get(variation)
         if refusal is not None:
             with pytest.raises(claude.ClaudeEvidenceRefused, match=refusal):
@@ -108,6 +115,8 @@ def test_tool_free_package_uses_only_the_exact_candidate_and_current_validation(
         assert package.digest == hashlib.sha256(package.text.encode("utf-8")).hexdigest()
         assert "exact candidate content" in package.text and "worktree drift" not in package.text
         assert "exact candidate content" not in repr(package)
+        if variation == "crlf":
+            assert "+exact candidate content\r\n" in json.loads(package.text)["diff"]
         if variation == "evidence_changed":
             store.add_evidence("T-1", candidate, EvidenceKind.VALIDATION, EvidenceStatus.PASSED, validation)
             changed = claude.assemble_claude_review_package(store, project, intent, prompt)
