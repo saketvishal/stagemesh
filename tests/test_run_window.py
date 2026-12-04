@@ -1818,7 +1818,7 @@ def test_provider_refresh_can_block_after_initial_planning_advisory(
         rw.Check("providers", False, "implementation pool became unavailable", fix="stagemesh capacity"),
     ])
 
-    def check(_store, _config, *, strict_live, options, base_ref):
+    def check(_store, _config, *, strict_live):
         return next(outcomes)
 
     def adapters(_config, *, unattended):

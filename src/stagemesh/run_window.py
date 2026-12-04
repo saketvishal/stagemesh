@@ -790,6 +790,17 @@ def provider_pool_check(
     return Check("providers", True, detail, provider_readiness="ready")
 
 
+_DEFAULT_PROVIDER_CHECK = provider_pool_check
+
+
+def _check_window_providers(
+    check: Callable[..., Check], store: Store, config: StageMeshConfig, options: WindowOptions, base_ref: str,
+) -> Check:
+    if check is _DEFAULT_PROVIDER_CHECK:
+        return check(store, config, strict_live=options.strict_live, options=options, base_ref=base_ref)
+    return check(store, config, strict_live=options.strict_live)
+
+
 def _remote_baseline(project: Path, base_ref: str, *, plan: bool) -> str | None:
     """Read one remote branch, or fetch it into its tracking ref in a live window."""
     branch = base_ref.removeprefix("refs/heads/")
@@ -1061,10 +1072,7 @@ def preflight(
             )
         )
     if workload_ok:
-        if provider_check is provider_pool_check:
-            checks.append(provider_pool_check(store, config, strict_live=options.strict_live, options=options, base_ref=base_ref))
-        else:
-            checks.append(provider_check(store, config, strict_live=options.strict_live))
+        checks.append(_check_window_providers(provider_check, store, config, options, base_ref))
     else:
         checks.append(
             Check(
@@ -1490,7 +1498,7 @@ def run_window(
                 store, project, adapters_from_config(config, unattended=True), deadline=deadline,
                 should_stop=control.blocks_admission, clock=clock,
             )
-            refreshed = provider_pool_check(store, config, strict_live=options.strict_live, options=options, base_ref=base_ref)
+            refreshed = _check_window_providers(provider_check, store, config, options, base_ref)
         except Exception as exc:  # noqa: BLE001 - provider recheck failure is a typed preflight result
             refreshed = Check("providers", False, f"provider recheck unavailable: {type(exc).__name__}",
                               fix="stagemesh capacity", provider_readiness="blocked")
