@@ -129,6 +129,21 @@ def progress_excerpt(*streams: str | None, limit: int = PROGRESS_LINES) -> list[
     return lines[-limit:]
 
 
+def pytest_runner_unavailable(command: list[str], returncode: int, stdout: str, stderr: str) -> bool:
+    """Identify Python's own missing pytest entry point before any tests ran."""
+    if returncode != 1 or stdout.strip() or command[1:3] != ["-m", "pytest"]:
+        return False
+    executable = Path(command[0])
+    if not executable.is_absolute() or not re.fullmatch(
+        r"python(?:3(?:\.[0-9]+)?)?(?:\.exe)?", executable.name, re.IGNORECASE,
+    ):
+        return False
+    prefix, marker, suffix = stderr.rstrip("\r\n").partition(": No module named pytest")
+    # Match the resolved launcher and whole diagnostic, not a project's import
+    # error, assertion, or a pytest traceback that merely mentions the module.
+    return bool(marker) and not suffix and os.path.normcase(prefix) == os.path.normcase(command[0])
+
+
 def classify_timeout(stdout: str | None, stderr: str | None) -> dict[str, Any]:
     """Explain a gate timeout from what it printed; the explanation never goes beyond that output."""
     text = f"{stdout or ''}\n{stderr or ''}"

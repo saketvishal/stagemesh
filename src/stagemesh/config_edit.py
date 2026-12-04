@@ -33,11 +33,35 @@ def _regular_file(path: Path) -> os.stat_result | None:
     return info
 
 
-def _snapshot(path: Path) -> tuple[bytes | None, int]:
+@dataclass(frozen=True)
+class ConfigSnapshot:
+    original: bytes | None
+    mode: int
+    identity: tuple[int, ...]
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _snapshot(path: Path) -> ConfigSnapshot:
     info = _regular_file(path)
     if info is None:
-        return None, 0o600
-    return path.read_bytes(), stat.S_IMODE(info.st_mode)
+        return ConfigSnapshot(None, 0o600, ())
+    identity = _file_identity(info)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = _file_identity(os.fstat(stream.fileno()))
+        # Windows reports different ctime meanings through path and handle stat.
+        if opened[:-1] != identity[:-1]:
+            raise ConfigConflictError("config changed while it was read")
+        raw = stream.read()
+        if _file_identity(os.fstat(stream.fileno())) != opened:
+            raise ConfigConflictError("config changed while it was read")
+    current = _regular_file(path)
+    if current is None or _file_identity(current) != identity:
+        raise ConfigConflictError("config changed while it was read")
+    return ConfigSnapshot(raw, stat.S_IMODE(info.st_mode), identity)
 
 
 def _decode_config(raw: bytes | None) -> dict[str, object]:
@@ -52,39 +76,61 @@ def _decode_config(raw: bytes | None) -> dict[str, object]:
     return loaded
 
 
+def read_config_snapshot(path: Path) -> tuple[ConfigSnapshot, dict[str, object]]:
+    """Read the guarded config for preview without creating its directory or lock."""
+    try:
+        info = path.parent.lstat()
+    except FileNotFoundError:
+        return ConfigSnapshot(None, 0o600, ()), {}
+    if _linked(info):
+        raise ConfigValidationError("config directory must be a real directory without links")
+    snapshot = _snapshot(path)
+    return snapshot, _decode_config(snapshot.original)
+
+
 @dataclass(frozen=True)
 class _ConfigEdit:
     path: Path
     data: dict[str, object]
-    original: bytes | None
-    mode: int
+    snapshot: ConfigSnapshot
 
     def _check_original(self) -> None:
-        if _snapshot(self.path) != (self.original, self.mode):
+        if _snapshot(self.path) != self.snapshot:
+            raise ConfigConflictError("config changed during the edit; retry with the current config")
+
+    def _check_original_identity(self) -> None:
+        info = _regular_file(self.path)
+        identity = _file_identity(info) if info is not None else ()
+        if identity != self.snapshot.identity:
             raise ConfigConflictError("config changed during the edit; retry with the current config")
 
     def write(
         self,
         *,
         validate: Callable[[Path], object] | None = None,
+        before_replace: Callable[[], None] | None = None,
         backup: bool = False,
         sort_keys: bool = False,
     ) -> tuple[bool, Path | None]:
         rendered = (json.dumps(self.data, indent=2, sort_keys=sort_keys) + "\n").encode("utf-8")
         self._check_original()
-        if rendered == self.original:
+        if rendered == self.snapshot.original:
             return False, None
         backup_path = None
         with _stage_bytes(self.path, rendered) as temporary:
             try:
                 if validate is not None:
                     validate(temporary)
-                if backup and self.original is not None:
-                    backup_path = _write_backup(self.path, self.original)
-                temporary.chmod(self.mode)
+                if backup and self.snapshot.original is not None:
+                    backup_path = _write_backup(self.path, self.snapshot.original)
+                temporary.chmod(self.snapshot.mode)
                 self._check_original()
+                if before_replace is not None:
+                    before_replace()
+                    # The guard can take time to hash the executable. Recheck the config immediately before publishing.
+                    self._check_original_identity()
                 os.replace(temporary, self.path)
-            except (OSError, ConfigValidationError):
+            except (OSError, ValueError):
                 if backup_path is not None:
                     backup_path.unlink()
                 raise
@@ -138,8 +184,8 @@ def edit_config(path: Path) -> Iterator[_ConfigEdit]:
         # Keep a stable sidecar across replacements and process exits.
         with IntegrationLock(lock_path, timeout_seconds=0).hold("config edit"):
             _regular_file(lock_path)
-            original, mode = _snapshot(path)
-            yield _ConfigEdit(path, _decode_config(original), original, mode)
+            snapshot = _snapshot(path)
+            yield _ConfigEdit(path, _decode_config(snapshot.original), snapshot)
     except IntegrationLockTimeout as exc:
         raise ConfigConflictError("config is being updated by another command; retry") from exc
     except OSError as exc:

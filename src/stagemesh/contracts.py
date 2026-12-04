@@ -912,7 +912,7 @@ def _gate_temporary_directory() -> Iterator[str]:
 
 
 def run_gate(project: Path, gate: GateCommand) -> GateResult:
-    from .gate_execution import bounded_output, classify_timeout, resolve_gate_executable
+    from .gate_execution import bounded_output, classify_timeout, pytest_runner_unavailable, resolve_gate_executable
     from .validation_slot import validation_slot
 
     run_dir = project / gate.cwd if gate.cwd else project
@@ -982,13 +982,22 @@ def run_gate(project: Path, gate: GateCommand) -> GateResult:
             **provenance,
             policy_hash=policy_hash,
         )
+    stdout, stderr = _gate_output_text(result.stdout), _gate_output_text(result.stderr)
+    missing_pytest = pytest_runner_unavailable(command, result.returncode, stdout, stderr)
     return GateResult(
         gate.name,
         "PASSED" if result.returncode == 0 else "FAILED",
         declared,
         result.returncode,
-        _gate_output_text(result.stdout),
-        _gate_output_text(result.stderr),
+        stdout,
+        stderr,
+        failure_kind="environment" if missing_pytest else None,
+        diagnosis={
+            "timeout_class": None,
+            "attribution": "environment",
+            "explanation": "pytest is unavailable in the configured Python environment; the gate did not start",
+            "progress": [],
+        } if missing_pytest else None,
         duration_seconds=round(time.monotonic() - started, 3),
         wait_seconds=waited, execution_seconds=ran,
         **provenance,

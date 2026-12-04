@@ -645,6 +645,24 @@ responses report `INVALID_SNAPSHOT` and `AMBIGUOUS_SNAPSHOT`, respectively,
 without returning partial IDs. Both inspectors accept at most 32 KiB and
 100 model rows.
 
+To preview replacing a Codex pin, run `stagemesh --project PATH provider
+pin-model --provider codex --stage REVIEW --model MODEL`. Use the same command
+with `--save REVISION` and the emitted revision to confirm the edit. The project
+must already authorize Codex and configure it with a separate default command
+and an explicit `review_command` or `implement_command`. This command supports
+the headless `codex exec` form with one direct `--model` or `-m` option and the
+standard standalone Codex flags used for unattended execution. Saved edits
+preserve routing and back up the prior project config. The pin applies when
+StageMesh selects Codex under the project's existing routing and review rules.
+A review command shared with other roles also applies to those roles when they
+load the project config.
+The returned model IDs are operator-specified and unverified. The preview
+creates no runtime files. Changes to the config file or resolved Codex executable
+require a fresh preview before saving. An explicit executable path must resolve
+to its own callable file for a pin edit. The save lock serializes StageMesh
+config writers. The final config identity check detects external edits through
+the last check before publication.
+
 ## Human-action queue snapshot
 
 `GET /api/v1/attention` uses `stagemesh.attention-queue/1`. It accepts no query

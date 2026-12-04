@@ -199,7 +199,9 @@ class OperatorControl:
 
     def confirm(self, store: Store, token: object) -> dict[str, Any]:
         payload = self._verify(token)
-        with self._confirm_lock:
+        # The current actions only mutate Store state. Commit the action and its receipt together.
+        with self._confirm_lock, store.conn.atomic():
+            self._require_unexpired(payload["expires_at"])
             return self._confirm_verified(store, token, payload)
 
     def _confirm_verified(
@@ -306,9 +308,12 @@ class OperatorControl:
         issued_at = payload.get("issued_at")
         if type(issued_at) is not int or type(expires_at) is not int or expires_at <= issued_at:
             raise OperatorControlError("invalid_intent", "operator intent time bounds are invalid")
+        self._require_unexpired(expires_at)
+        return payload
+
+    def _require_unexpired(self, expires_at: int) -> None:
         if self._now() > expires_at:
             raise OperatorControlError("expired_intent", "operator intent has expired", status=409)
-        return payload
 
 
 def _request(value: object, *, fields: set[str]) -> dict[str, Any]:
