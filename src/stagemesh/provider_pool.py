@@ -297,6 +297,30 @@ def _failure_cooldown_seconds(reason: str, configured: float) -> float:
     return configured
 
 
+def approved_implementation_work(
+    store: Store, project: Path, task_id: str, *, baseline_sha: str | None = None,
+) -> bool:
+    """Check whether the existing approval permits work before independent review."""
+    from .spec_planning import BOUNDARY_PICKUP, check_accountable_approval
+    from .workload_preflight import WorkloadPreflightError, require_frozen_workload_selection
+
+    task = store.get_task(task_id)
+    if task is None or task["stage"] not in {"PLAN", IMPLEMENT, "VALIDATE"}:
+        return False
+    candidate = store.latest_candidate(task_id) if task["stage"] == "VALIDATE" else None
+    if task["stage"] == "VALIDATE" and candidate is None:
+        return False
+    try:
+        require_frozen_workload_selection(project, store, task_id)
+    except WorkloadPreflightError:
+        return False
+    decision = check_accountable_approval(
+        store, project, task_id, BOUNDARY_PICKUP, baseline_sha=baseline_sha,
+        candidate_sha=str(candidate["sha"]) if candidate is not None else None, record_refusal=False,
+    )
+    return decision is not None and decision.allowed
+
+
 class ProviderPool:
     def __init__(
         self,
@@ -806,7 +830,9 @@ class ProviderPool:
             )
         return ordered, reasons
 
-    def preflight(self, store: Store, task_id: str | None = None) -> tuple[bool, str, list[Verdict], list[Verdict]]:
+    def preflight(
+        self, store: Store, task_id: str | None = None, *, implementation_only: bool = False,
+    ) -> tuple[bool, str, list[Verdict], list[Verdict]]:
         """Can this configuration possibly implement AND independently review? Returns (ok, diagnostic, impl, review)."""
         impl = self.evaluate(store, IMPLEMENT, task_id)
         review = self.evaluate(store, REVIEW, task_id)
@@ -814,7 +840,7 @@ class ProviderPool:
         reviewers = [self.adapters[v.provider] for v in review if v.eligible]
         if not implementers:
             return False, f"no implementation provider is available. IMPLEMENT pool: {describe_verdicts(impl)}", impl, review
-        if self.require_independent and not any(
+        if not implementation_only and self.require_independent and not any(
             _distinct(r, i) for i in implementers for r in reviewers
         ):
             def names(items: list[RuntimeCommandAdapter]) -> str:
@@ -886,7 +912,10 @@ class ProviderPool:
         review = self.evaluate(store, REVIEW, task_id, implementer if stage == REVIEW else None,
                                candidate_sha=str(candidate["sha"]) if candidate is not None else None)
         if stage in {IMPLEMENT, "PLAN"}:
-            return self.preflight(store, task_id)
+            return self.preflight(
+                store, task_id, implementation_only=task_id is not None and self.project is not None
+                and approved_implementation_work(store, self.project, task_id),
+            )
         if stage == REVIEW:
             reviewers = [self.adapters[v.provider] for v in review if v.eligible]
             if self.require_independent and implementer:

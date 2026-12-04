@@ -1347,7 +1347,10 @@ def _build_coordinator(
             and pool.next_retry_at(store, task_stage or IMPLEMENT, target.task_id if target else "", implementer) is not None
         )
         if not ok and not temporary_queue_wait and not retained_only:
-            print(diagnostic, file=sys.stderr)
+            if task_stage == REVIEW and getattr(args, "json", False):
+                print(json.dumps({"stop_reason": "WAITING_FOR_REVIEW", "message": diagnostic}))
+            else:
+                print(diagnostic, file=sys.stderr)
             raise _SetupError(2)
         executor = PooledExecutor(pool)
         impl_eligible = [adapter_by_name[v.provider] for v in impl_verdicts if v.eligible]
@@ -2020,10 +2023,9 @@ def _runtime_provider_selection(
         stage: tuple(name for name in effective[stage] if name in selected)
         for stage in (IMPLEMENT, REVIEW)
     }
-    empty = [stage for stage in (IMPLEMENT, REVIEW) if not pools[stage]]
-    if empty:
+    if not pools[IMPLEMENT]:
         raise ConfigValidationError(
-            "--providers leaves no capable provider in the " + "/".join(empty) + " pool"
+            "--providers leaves no capable provider in the IMPLEMENT pool"
         )
     return replace(config, provider_pools=pools), requested
 
@@ -2251,6 +2253,7 @@ def command_run_window(args: argparse.Namespace) -> int:
                     retained_only = allow_retained_stages(store, project, options, checks)
                     picked, skipped = planned_selection(
                         store, options, project, config=config, base_ref=base_ref, retained_stage_only=retained_only,
+                        implementation_only=any(check.approved_implementation_only for check in checks),
                     )
                 except RuntimeError as exc:
                     checks.append(Check("staging", False, str(exc)))

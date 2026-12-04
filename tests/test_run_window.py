@@ -1728,6 +1728,87 @@ def test_governed_window_with_no_independent_pair_starts_no_task(tmp_path: Path,
     assert rw.provider_pool_check(store, cli_module.load_config(project), strict_live=False).ok
 
 
+@pytest.mark.parametrize("selected, builder_failed", [(None, False), (["1"], False), (["2"], False), (["1"], True)])
+def test_one_provider_window_restricts_pickup_to_approved_implementation(tmp_path, monkeypatch, capsys, selected, builder_failed):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from stagemesh import spec_planning
+
+    store, project, rig, hooks, options, config, kwargs = window(tmp_path, ["1", "2"], integration_mode="local")
+    path = project / ".stagemesh" / "config.json"
+    path.write_text(json.dumps({
+        "providers": {"builder": {"command": f'"{sys.executable}" -c "pass"', "capabilities": ["IMPLEMENT"]}},
+        "authorization": {"unattended_providers": ["builder"]},
+        "routing": {"require_independent_review": True},
+    }), encoding="utf-8")
+    config, providers = cli_module._runtime_provider_selection(cli_module.load_config(project), "builder")
+    assert providers == ("builder",)
+    assert config.provider_pools["REVIEW"] == ()
+    options = replace(options, tasks=selected)
+    if builder_failed:
+        store.add_audit_event("provider.failure", {
+            "provider": "builder", "stage": "IMPLEMENT", "task_id": "1", "reason": "authentication_failure",
+        })
+
+    def approval(_store, _project, task_id, boundary, *, baseline_sha, candidate_sha, record_refusal):
+        assert boundary == spec_planning.BOUNDARY_PICKUP and not record_refusal
+        return SimpleNamespace(allowed=task_id == "1")
+
+    monkeypatch.setattr(spec_planning, "check_accountable_approval", approval)
+    kwargs["provider_check"] = rw.provider_pool_check
+    try:
+        check = rw.provider_pool_check(store, config, strict_live=False, options=options)
+        report = rw.run_window(store, project, config, options, hooks, base_ref="refs/heads/main", **kwargs)
+        if selected == ["2"] or builder_failed:
+            assert not check.ok and report.refused and rig.runs == []
+            result = cli_module.main([
+                "--project", str(project), "run-window", "--tasks", selected[0], "--providers", "builder",
+                "--integration", "local", "--no-pr", "--no-advance-baselines", "--plan", "--json",
+            ])
+            preview = json.loads(capsys.readouterr().out)
+            assert result == 2 and not preview["ok"] and preview["would_run"] == [], preview
+            assert selected[0] in preview["left_alone"]
+        else:
+            assert check.ok and check.provider_readiness == "implementation_only"
+            assert not report.refused and rig.runs == ["1"]
+            picked, skipped = rw.planned_selection(store, options, project, config=config, implementation_only=True)
+            assert "2" not in picked
+            if selected is None:
+                assert "already-approved" in skipped["2"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("problem", ["baseline advanced", "workload changed"])
+def test_one_provider_window_rechecks_the_selected_authority(tmp_path, monkeypatch, problem):
+    from types import SimpleNamespace
+
+    from stagemesh import spec_planning, workload_preflight
+
+    store, project, _, _, options, config, _ = window(tmp_path, ["1"], integration_mode="local")
+    old_baseline, current_baseline = "a" * 40, "b" * 40
+    monkeypatch.setattr(rw, "should_advance_baseline_to", lambda *_: problem == "baseline advanced")
+    monkeypatch.setattr(GitFacts, "resolve", lambda *_: current_baseline)
+    monkeypatch.setattr(store, "task_baseline", lambda _: old_baseline)
+
+    def approval(_store, _project, task_id, _boundary, *, baseline_sha, **_):
+        assert problem == "baseline advanced" and task_id == "1"
+        return SimpleNamespace(allowed=baseline_sha == old_baseline)
+
+    def check_workload(*_):
+        if problem == "workload changed":
+            raise workload_preflight.WorkloadPreflightError("workload_selection_changed", "changed workload")
+
+    monkeypatch.setattr(spec_planning, "check_accountable_approval", approval)
+    monkeypatch.setattr(workload_preflight, "require_frozen_workload_selection", check_workload)
+    try:
+        picked, skipped = rw.planned_selection(store, options, project, config=config, implementation_only=True)
+        assert picked == [] and "already-approved" in skipped["1"]
+    finally:
+        store.close()
+
+
 def test_provider_refresh_can_block_after_initial_planning_advisory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1737,7 +1818,7 @@ def test_provider_refresh_can_block_after_initial_planning_advisory(
         rw.Check("providers", False, "implementation pool became unavailable", fix="stagemesh capacity"),
     ])
 
-    def check(_store, _config, *, strict_live):
+    def check(_store, _config, *, strict_live, options, base_ref):
         return next(outcomes)
 
     def adapters(_config, *, unattended):
