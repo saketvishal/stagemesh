@@ -65,10 +65,13 @@ class SerializedIntegrator(Integrator):
         lock: IntegrationLock,
         max_rebases: int = 2,
         on_event: Callable[[str, str, dict[str, object]], None] | None = None,
+        *,
+        retain_exact_candidate: bool = False,
     ):
         super().__init__(integration_ref, require_independent_review)
         self.lock = lock
         self.max_rebases = max_rebases
+        self.retain_exact_candidate = retain_exact_candidate
         self.on_event = on_event
         self._typed_failure: tuple[str, str] | None = None
         self.last_refresh_failure: str | None = None  # why the latest refresh() did not apply (names the conflicting files)
@@ -78,10 +81,11 @@ class SerializedIntegrator(Integrator):
             if objective_delivery_problem(store, task_id, candidate_sha, project, boundary="integration"):
                 return EvidenceStatus.UNKNOWN
             self._typed_failure = None
-            if self.integration_ref is not None and self._reattribute(store, task_id, candidate_sha, project):
-                return None  # sent back to VALIDATE with the same tree under the owner's identity
-            if self.integration_ref is not None and self._diverged(project, candidate_sha) is not None and self._rebase(store, task_id, candidate_sha, project):
-                return None  # sent back to VALIDATE with a rebased candidate
+            if not self.retain_exact_candidate and self.integration_ref is not None:
+                if self._reattribute(store, task_id, candidate_sha, project):
+                    return None  # sent back to VALIDATE with the same tree under the owner's identity
+                if self._diverged(project, candidate_sha) is not None and self._rebase(store, task_id, candidate_sha, project):
+                    return None  # sent back to VALIDATE with a rebased candidate
             try:
                 return super().integrate(store, task_id, candidate_sha, project)
             finally:
@@ -93,6 +97,8 @@ class SerializedIntegrator(Integrator):
 
     def refresh_before_verification(self, store: Store, task_id: str, candidate_sha: str, project: Path) -> bool:
         """Avoid verifying an already stale SHA; retain the normal refresh budget."""
+        if self.retain_exact_candidate:
+            return False
         with self.lock.hold(task_id):
             self._typed_failure = None
             try:

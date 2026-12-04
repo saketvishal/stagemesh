@@ -37,6 +37,32 @@ class ClaudeIdentityUnavailable(RuntimeError):
     """The current CLI launch could not produce usable identity evidence."""
 
 
+def claude_candidate_diff(checkout: Path, baseline: str, candidate: str) -> str:
+    """Read a complete text diff while preserving its original line endings."""
+    command = ["git", "-c", "core.longpaths=true", "diff", "--no-ext-diff", "--no-textconv",
+               "--no-color", "--no-renames", "--submodule=short"]
+
+    def capture(option: str) -> str:
+        result = subprocess.run(
+            [*command, option, baseline, candidate, "--"], cwd=checkout, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=15, check=True,
+        )
+        if len(result.stdout) > _MAX_REVIEW_PACKAGE:
+            raise ClaudeIdentityUnavailable("claude_turn_package_oversized")
+        return result.stdout.decode("utf-8", errors="strict")
+
+    try:
+        paths = capture("--numstat")
+        if not paths or any(row.startswith("-\t") for row in paths.splitlines()):
+            raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
+        patch = capture("--full-index")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable") from exc
+    if not patch.strip() or any(line.startswith(("+Subproject commit ", "-Subproject commit ")) for line in patch.splitlines()):
+        raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
+    return patch
+
+
 @dataclass(frozen=True, repr=False)
 class ClaudeStartup:
     home: Path

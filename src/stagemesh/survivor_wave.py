@@ -239,6 +239,7 @@ class WaveHooks:
     leftover: Callable[[str], tuple[int, int]] = lambda task_id: (0, 0)
     retarget: Callable[[str], WaveHooks] | None = None
     on_capacity: Callable[[dict[str, Any]], None] | None = None
+    run_retained_stage: Callable[[str, int], RunResult] | None = None
 
 
 def _safe_state(hooks: WaveHooks) -> RepoState | None:
@@ -1103,7 +1104,7 @@ def format_report(report: WaveReport) -> str:
 def subprocess_task_runner(
     project: Path, *, python: str | None = None, integration_ref: str | None = None,
     live_acceptance: str | None = None, scope_id: str | None = None,
-    providers: tuple[str, ...] = (), unattended: bool = False,
+    providers: tuple[str, ...] = (), unattended: bool = False, retained_stage_only: bool = False,
 ) -> Callable[[str, int], RunResult]:
     """Run `continue --task N --json` in a child process, so each task gets its own connection and process identity.
 
@@ -1114,6 +1115,8 @@ def subprocess_task_runner(
 
     def run(task_id: str, max_steps: int) -> RunResult:
         argv = [interpreter, "-c", bootstrap, "--project", str(project), "continue", "--task", task_id, "--max-steps", str(max_steps), "--json"]
+        if retained_stage_only:
+            argv.append("--retained-stage-only")
         if integration_ref:
             argv += ["--integration-ref", integration_ref]
         if scope_id is not None:

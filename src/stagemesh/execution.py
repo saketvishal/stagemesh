@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -388,6 +389,22 @@ def communicate_bounded(
 
 
 STOP_CLEANUP_SECONDS = 5.0
+
+
+def dispose_unbound_provider(proc: subprocess.Popen[str]) -> None:
+    """Best-effort cleanup before any provider I/O, preserving ledger uncertainty."""
+    if proc.poll() is None:
+        try:
+            kill_process_tree(proc)
+        except (OSError, subprocess.SubprocessError):
+            with suppress(OSError):
+                proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=STOP_CLEANUP_SECONDS)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            with suppress(OSError):
+                stream.close()
 
 
 def _communicate_bounded(

@@ -121,17 +121,17 @@ def contract_with_current_profile_gates(
     }
 
 
-def current_validation_status(
+def current_validation_outcome(
     store: Store, project: Path, task_id: str, candidate_sha: str, bound: BoundChangeContract
-) -> EvidenceStatus | None:
-    """Latest validation outcome covering the frozen contract and current additive profile policy."""
+) -> tuple[EvidenceStatus | None, bool]:
+    """Latest exact validation outcome and whether its failure was held for ordinary remediation."""
     _contract, policy = contract_with_current_profile_gates(store, project, task_id, bound)
     rows = store.conn.execute(
         "SELECT status, payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? "
         "ORDER BY created_at DESC, rowid DESC",
         (task_id, candidate_sha, EvidenceKind.VALIDATION),
     ).fetchall()
-    for row in rows:
+    for index, row in enumerate(rows):
         try:
             payload = json.loads(row["payload"])
         except (TypeError, ValueError):
@@ -143,10 +143,22 @@ def current_validation_status(
             if not isinstance(recorded, dict) or recorded.get("digest") != policy["digest"]:
                 continue
         try:
-            return EvidenceStatus(str(row["status"]))
+            status = EvidenceStatus(str(row["status"]))
         except ValueError:
             continue
-    return None
+        retained = (
+            index == 0 and status is EvidenceStatus.FAILED and payload.get("retained_deterministic_failure") is True
+            and (policy is not None or payload.get("current_profile_validation") is None)
+            and all(payload.get(key) == value for key, value in bound.evidence_payload().items())
+        )
+        return status, retained
+    return None, False
+
+
+def current_validation_status(
+    store: Store, project: Path, task_id: str, candidate_sha: str, bound: BoundChangeContract,
+) -> EvidenceStatus | None:
+    return current_validation_outcome(store, project, task_id, candidate_sha, bound)[0]
 
 
 def record_e2e_evidence_in_validation(
@@ -201,6 +213,7 @@ class Validator:
         *, e2e_evidence: E2EEvidenceManifest | None = None,
         artifact_root: Path | None = None,
         prerequisite_manifest: dict[str, Any] | None = None,
+        retain_failure: bool = False,
     ) -> EvidenceStatus:
         execution_id = store.start_execution(
             task_id=task_id,
@@ -610,6 +623,8 @@ class Validator:
             status = EvidenceStatus.FAILED
             payload = {"validator": "contract", **(bound.evidence_payload() if bound else {}),
                        "findings": [{"code": "invalid_contract", "message": str(exc)}]}
+        if retain_failure and status is EvidenceStatus.FAILED:
+            payload["retained_deterministic_failure"] = True
         store.add_evidence(task_id, candidate_sha, EvidenceKind.VALIDATION, status, payload)
         if status is EvidenceStatus.FAILED:
             for item in payload.get("findings", []):

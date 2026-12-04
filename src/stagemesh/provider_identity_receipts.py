@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import provider_operations as operations
+from .contracts import ContractError, bound_contract_from_record, invariant_gates
 from .domain import EvidenceKind, EvidenceStatus
 from .provider_claude_startup import ClaudeVerifiedReview
 from .provider_readiness_time import valid_acceptance_time
@@ -268,7 +269,8 @@ def require_current_canonical_qualification(
     with store.conn.atomic():
         history = operations._history(store)
         reserved = operations._intent(history, intent)
-        if current_inputs is None or reserved["inputs"] != operations._raw_inputs(current_inputs):
+        frozen = operations._input(reserved["inputs"])
+        if current_inputs is None or operations._raw_inputs(frozen) != operations._raw_inputs(current_inputs):
             raise operations.OperationRefusal("provider_canonical_authority_changed")
         scoped = [row for row in history if row.get("intent_digest") == intent.intent_digest]
         if len(scoped) != 1 or scoped[0]["event"] != "process":
@@ -276,6 +278,69 @@ def require_current_canonical_qualification(
         _require_bound_readiness(store, reserved, time.time())
         identity = _verified_origin_identity(store, history, intent.execution_id)
         _require_canonical_review_independence(store, history, reserved, identity)
+
+
+@dataclass(frozen=True)
+class ClaudeValidationSnapshot:
+    digest: str
+    executed_checks: tuple[str, ...]
+
+
+def claude_validation_snapshot(store: Store, project: Path, inputs: operations.OperationInputs) -> ClaudeValidationSnapshot:
+    """Bind tool-free review to the latest exact validation under the current policy."""
+    from .browser_evidence import browser_review_requirement
+    from .validation import contract_with_current_profile_gates
+
+    task, candidate = inputs.task_id, inputs.candidate_sha
+    failure = "claude_turn_evidence_changed"
+    record = store.contract_binding(task, candidate) if candidate is not None else None
+    if record is None or candidate is None:
+        raise operations.OperationRefusal(failure)
+    try:
+        bound = bound_contract_from_record(dict(record))
+    except (ContractError, KeyError, TypeError) as exc:
+        raise operations.OperationRefusal(failure) from exc
+    if (bound.digest != inputs.contract_digest or bound.baseline_sha != inputs.baseline_sha
+            or bound.candidate_sha != candidate or browser_review_requirement(store, project, task, candidate) is not None):
+        raise operations.OperationRefusal(failure)
+    effective, policy = contract_with_current_profile_gates(store, project, task, bound)
+    required = {gate.name for gate in (*effective.gates, *invariant_gates(effective))}
+    rows = store.conn.execute(
+        "SELECT id, status, payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? "
+        "ORDER BY created_at DESC, rowid DESC", (task, candidate, EvidenceKind.VALIDATION),
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"], object_pairs_hook=operations._unique)
+        except (TypeError, ValueError) as exc:
+            raise operations.OperationRefusal(failure) from exc
+        if not isinstance(payload, dict) or payload.get("contract_hash") != bound.digest:
+            continue
+        recorded_policy = payload.get("current_profile_validation")
+        if policy is not None and (not isinstance(recorded_policy, dict) or recorded_policy.get("digest") != policy["digest"]):
+            continue
+        if (row["status"] != EvidenceStatus.PASSED
+                or any(payload.get(key) != value for key, value in bound.evidence_payload().items())):
+            break
+        executed = _claude_executed_checks(payload, required)
+        if executed is None:
+            break
+        digest = str(operations._digest({"id": row["id"], "payload": payload}))
+        return ClaudeValidationSnapshot(digest, executed)
+    raise operations.OperationRefusal(failure)
+
+
+def _claude_executed_checks(payload: operations.JsonObject, required: set[str]) -> tuple[str, ...] | None:
+    checks = payload.get("validation_checks")
+    executed = checks.get("executed") if isinstance(checks, dict) and checks.get("missing") == [] else None
+    gates = payload.get("gates")
+    if (not isinstance(executed, list) or not all(isinstance(name, str) and name for name in executed)
+            or not isinstance(gates, list)):
+        return None
+    passed = {gate["name"] for gate in gates if isinstance(gate, dict) and isinstance(gate.get("name"), str)
+              and gate.get("status") == EvidenceStatus.PASSED and type(gate.get("returncode")) is int
+              and gate["returncode"] == 0}
+    return tuple(executed) if required.issubset(executed) and required.issubset(passed) else None
 
 
 def _claude_review_binding(store: Store, intent: operations.DispatchIntent) -> operations.JsonObject:
@@ -374,9 +439,7 @@ def require_bound_approval_result(
             or record.get("result_digest") != result_digest):
         raise operations.OperationRefusal("provider_review_terminal_unverified")
     package = _require_bound_review_package(store, intent, package_digest)
-    evidence = store.bound_evidence_payloads(frozen.task_id, str(expected["candidate_sha"]), EvidenceKind.VALIDATION,
-                                             frozen.contract_digest, EvidenceStatus.PASSED)
-    if not evidence or operations._digest(evidence) != package["validation_digest"]:
+    if claude_validation_snapshot(store, project, frozen).digest != package["validation_digest"]:
         raise operations.OperationRefusal("claude_turn_evidence_changed")
     expected.update(package_digest=package_digest, proof_digest=proof_digest, result_digest=result_digest,
                     package_receipt_digest=package["receipt_digest"])

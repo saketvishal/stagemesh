@@ -13,26 +13,32 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
 from .audit import record_audit
 from .config import AdverseReviewPolicy
+from .config_edit import config_file_identity, config_replacement_witness
 from .domain import TaskStatus
 from .objective_roots import objective_root_reason
 from .operator import execution_runtime_row
 from .operator_actions import OperatorActionError, release_unknown_execution
 from .persistence import Store
+from .provider_model_pin import PinPublication, PinPublicationRefused, update_model_pin
 from .queue_control import QUEUE_CONTROL_EVENT, latest_queue_control
 from .recovery import resume_task
 from .scheduling import _source_refusal_reason
 
 CONTROL_CONTRACT = "stagemesh.operator-control/1"
 CONTROL_RECEIPT_EVENT = "operator.control.receipt"
+_PIN_PUBLICATION_EVENT = "operator.control.model_pin_publication"
+_PIN_ACTION = "provider_pin_model"
 CONTROL_TTL_SECONDS = 120
 MAX_CONTROL_BODY_BYTES = 8 * 1024
 ALLOWED_ACTIONS = frozenset(
@@ -50,6 +56,10 @@ class OperatorControlError(ValueError):
         self.status = status
 
 
+class _ControlPublicationError(OperatorControlError, PinPublicationRefused):
+    """Preserve operator refusal codes across the common config publisher."""
+
+
 @dataclass(frozen=True)
 class OperatorIntent:
     token: str
@@ -63,6 +73,7 @@ class OperatorIntent:
     state_digest: str
     target: str
     preconditions: tuple[str, ...]
+    model_pin: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +89,7 @@ class OperatorIntent:
             "state_digest": self.state_digest,
             "target": self.target,
             "preconditions": list(self.preconditions),
+            **({"model_pin": self.model_pin} if self.model_pin is not None else {}),
         }
 
 
@@ -92,6 +104,7 @@ class OperatorControl:
         now: Callable[[], float] = time.time,
         ttl_seconds: int = CONTROL_TTL_SECONDS,
         adverse_policy: AdverseReviewPolicy | None = None,
+        project: Path | None = None,
     ):
         if not isinstance(project_id, str) or not _IDENTIFIER.fullmatch(project_id):
             raise ValueError("operator control project_id must be a bounded identifier")
@@ -104,7 +117,12 @@ class OperatorControl:
         self._now = now
         self.ttl_seconds = ttl_seconds
         self.adverse_policy = adverse_policy
+        self.project = project.resolve() if project is not None else None
         self._confirm_lock = Lock()
+
+    @property
+    def _actions(self) -> frozenset[str]:
+        return ALLOWED_ACTIONS if self.project is None else ALLOWED_ACTIONS | {_PIN_ACTION}
 
     @property
     def csrf_token(self) -> str:
@@ -115,7 +133,7 @@ class OperatorControl:
             "contract": CONTROL_CONTRACT,
             "enabled": True,
             "project_id": self.project_id,
-            "actions": sorted(ALLOWED_ACTIONS),
+            "actions": sorted(self._actions),
             "ttl_seconds": self.ttl_seconds,
             "csrf_token": self.csrf_token,
         }
@@ -123,11 +141,13 @@ class OperatorControl:
     def plan(self, store: Store, request: object) -> OperatorIntent:
         payload = _request(
             request,
-            fields={"action", "task_id", "execution_id", "reason", "idempotency_key"},
+            fields={"action", "task_id", "execution_id", "reason", "idempotency_key", "stage", "model"},
         )
         action = payload.get("action")
-        if action not in ALLOWED_ACTIONS:
+        if not isinstance(action, str) or action not in self._actions:
             raise OperatorControlError("action_not_allowed", "operator action is not allowed")
+        if action != _PIN_ACTION and {"stage", "model"} & payload.keys():
+            raise OperatorControlError("invalid_request", "operator control request fields are invalid")
         idempotency_key = payload.get("idempotency_key")
         if not isinstance(idempotency_key, str) or not _IDENTIFIER.fullmatch(idempotency_key):
             raise OperatorControlError(
@@ -136,7 +156,12 @@ class OperatorControl:
         task_id = payload.get("task_id")
         execution_id = payload.get("execution_id")
         reason = payload.get("reason")
-        if action == "task_retry":
+        model_pin = None
+        if action == _PIN_ACTION:
+            if {"task_id", "execution_id", "reason"} & payload.keys():
+                raise OperatorControlError("invalid_request", "a model pin requires only its stage and proposed model")
+            state_digest, model_pin = self._pin_preview(payload.get("stage"), payload.get("model"))
+        elif action == "task_retry":
             if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
                 raise OperatorControlError("invalid_task_id", "task_retry requires a bounded task_id")
             if execution_id is not None or reason is not None:
@@ -160,9 +185,10 @@ class OperatorControl:
             raise OperatorControlError(
                 "unexpected_target", "queue actions do not accept task_id, execution_id, or reason"
             )
-        _require_queue_transition(store, str(action))
         issued = int(self._now())
-        state_digest = _state_digest(store, str(action), task_id, execution_id)
+        if model_pin is None:
+            _require_queue_transition(store, action)
+            state_digest = _state_digest(store, action, task_id, execution_id)
         signed = {
             "version": 1,
             "project_id": self.project_id,
@@ -175,6 +201,7 @@ class OperatorControl:
             "expires_at": issued + self.ttl_seconds,
             "state_digest": state_digest,
             "nonce": secrets.token_hex(16),
+            **({"model_pin": model_pin} if model_pin is not None else {}),
         }
         token = self._sign(signed)
         return OperatorIntent(
@@ -188,21 +215,27 @@ class OperatorControl:
             expires_at=issued + self.ttl_seconds,
             state_digest=state_digest,
             target=(
-                f"execution:{execution_id}"
+                f"provider:codex:{model_pin['stage']}"
+                if model_pin is not None
+                else f"execution:{execution_id}"
                 if execution_id is not None
                 else f"task:{task_id}"
                 if task_id is not None
                 else f"queue:{self.project_id}"
             ),
-            preconditions=_preconditions(str(action)),
+            preconditions=_preconditions(action),
+            model_pin=model_pin,
         )
 
     def confirm(self, store: Store, token: object) -> dict[str, Any]:
         payload = self._verify(token)
-        # The current actions only mutate Store state. Commit the action and its receipt together.
-        with self._confirm_lock, store.conn.atomic():
-            self._require_unexpired(payload["expires_at"])
-            return self._confirm_verified(store, token, payload)
+        with self._confirm_lock:
+            if payload["action"] == _PIN_ACTION:
+                return self._confirm_pin(store, token, payload)
+            # Store-only actions commit their mutation and receipt together.
+            with store.conn.atomic():
+                self._require_unexpired(payload["expires_at"])
+                return self._confirm_verified(store, token, payload)
 
     def _confirm_verified(
         self,
@@ -214,13 +247,9 @@ class OperatorControl:
         fingerprint = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
         prior = _receipt(store, idempotency_key)
         if prior is not None:
-            if prior.get("intent_fingerprint") != fingerprint:
-                raise OperatorControlError(
-                    "idempotency_conflict",
-                    "idempotency_key is already bound to a different intent",
-                    status=409,
-                )
-            return {**prior, "replayed": True}
+            return _replay_receipt(prior, fingerprint)
+        if _pin_publication(store, idempotency_key) is not None:
+            raise _idempotency_conflict()
         action = str(payload["action"])
         task_id = payload.get("task_id")
         execution_id = payload.get("execution_id")
@@ -237,21 +266,90 @@ class OperatorControl:
             reason,
             self.adverse_policy,
         )
-        receipt = {
+        receipt = self._receipt_payload(payload, fingerprint, result)
+        record_audit(store, CONTROL_RECEIPT_EVENT, receipt)
+        return receipt
+
+    def _receipt_payload(
+        self, payload: dict[str, Any], fingerprint: str, result: dict[str, object],
+    ) -> dict[str, Any]:
+        return {
             "contract": CONTROL_CONTRACT,
             "status": "ACCEPTED",
             "project_id": self.project_id,
-            "action": action,
-            "task_id": task_id,
-            "execution_id": execution_id,
-            "reason": reason,
-            "idempotency_key": idempotency_key,
+            "action": payload["action"],
+            "task_id": payload["task_id"],
+            "execution_id": payload["execution_id"],
+            "reason": payload["reason"],
+            "idempotency_key": payload["idempotency_key"],
             "intent_fingerprint": fingerprint,
             "result": result,
             "recorded_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
             "replayed": False,
         }
-        record_audit(store, CONTROL_RECEIPT_EVENT, receipt)
+
+    def _pin_preview(self, stage: object, model: object) -> tuple[str, dict[str, object]]:
+        if self.project is None or not isinstance(stage, str) or not isinstance(model, str):
+            raise OperatorControlError("invalid_model_pin", "a model pin requires a valid stage and proposed model")
+        code, preview = update_model_pin(self.project, "codex", stage, model, None)
+        if code:
+            raise OperatorControlError("model_pin_refused", "the proposed Codex stage pin is unavailable", status=409)
+        revision = preview.pop("revision")
+        preview.pop("status")
+        return str(revision), preview
+
+    def _confirm_pin(self, store: Store, token: object, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.project is not None
+        key = payload["idempotency_key"]
+        expires = payload["expires_at"]
+        fingerprint = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+        self._require_unexpired(expires)
+        prior = _receipt(store, key)
+        if prior is not None:
+            return _replay_receipt(prior, fingerprint)
+        pending = _pin_publication(store, key)
+        if pending is not None:
+            return _replay_receipt(self._recover_pin(pending, key), fingerprint)
+        pin = payload["model_pin"]
+        result = {**pin, "revision": payload["state_digest"], "status": "SAVED"}
+        receipt = self._receipt_payload(payload, fingerprint, result)
+        marker = _PinPublicationGuard(store, key, receipt, lambda: self._require_unexpired(expires))
+        code, saved = update_model_pin(
+            self.project, "codex", pin["stage"], pin["new_model_id"], payload["state_digest"],
+            publication=PinPublication(
+                marker.prepare, marker.check_staged, marker.check_staged_identity,
+                marker.verify_witness, marker.require_unexpired,
+            ),
+        )
+        if code:
+            raise OperatorControlError("stale_intent", "the exact Codex stage pin changed after preview", status=409)
+        if saved != result:
+            # The same pin is a read-only no-op. It has no staged replacement to witness.
+            if saved != {**result, "status": "UNCHANGED"}:
+                raise _unverifiable_pin()
+            self._require_unexpired(expires)
+            receipt = {**receipt, "result": saved}
+        with store.conn.atomic():
+            prior = _receipt(store, key)
+            if prior is not None:
+                return _replay_receipt(prior, fingerprint)
+            if marker.record is None and _pin_publication(store, key) is not None:
+                raise _idempotency_conflict()
+            record_audit(store, CONTROL_RECEIPT_EVENT, receipt)
+        return receipt
+
+    def _recover_pin(self, pending: dict[str, Any], key: str) -> dict[str, Any]:
+        if self.project is None:
+            raise _unverifiable_pin()
+        try:
+            witness = config_replacement_witness(self.project / ".stagemesh" / "config.json")
+        except (OSError, ValueError):
+            raise _unverifiable_pin() from None
+        receipt = pending.get("receipt")
+        if witness is None or pending.get("witness") != list(witness) or not isinstance(receipt, dict):
+            raise _unverifiable_pin()
+        if receipt.get("project_id") != self.project_id or receipt.get("idempotency_key") != key or receipt.get("action") != _PIN_ACTION:
+            raise _unverifiable_pin()
         return receipt
 
     def receipt(self, store: Store, idempotency_key: object) -> dict[str, Any] | None:
@@ -259,7 +357,16 @@ class OperatorControl:
             raise OperatorControlError(
                 "invalid_idempotency_key", "idempotency_key must be a bounded identifier"
             )
-        return _receipt(store, idempotency_key)
+        prior = _receipt(store, idempotency_key)
+        if prior is not None or self.project is None:
+            return prior
+        publication = _pin_publication(store, idempotency_key)
+        if publication is None:
+            return None
+        try:
+            return self._recover_pin(publication, idempotency_key)
+        except OperatorControlError:
+            return None
 
     def _sign(self, payload: dict[str, Any]) -> str:
         body = _b64(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
@@ -290,11 +397,16 @@ class OperatorControl:
             "state_digest",
             "nonce",
         }
-        if not isinstance(payload, dict) or set(payload) != expected_fields:
+        if not isinstance(payload, dict):
+            raise OperatorControlError("invalid_intent", "operator intent fields are invalid")
+        if payload.get("action") == _PIN_ACTION:
+            expected_fields.add("model_pin")
+        if set(payload) != expected_fields:
             raise OperatorControlError("invalid_intent", "operator intent fields are invalid")
         if payload.get("version") != 1 or payload.get("project_id") != self.project_id:
             raise OperatorControlError("invalid_intent", "operator intent identity does not match")
-        if payload.get("action") not in ALLOWED_ACTIONS:
+        action = payload.get("action")
+        if not isinstance(action, str) or action not in self._actions:
             raise OperatorControlError("invalid_intent", "operator intent action is invalid")
         if not isinstance(payload.get("idempotency_key"), str) or not _IDENTIFIER.fullmatch(
             payload["idempotency_key"]
@@ -313,7 +425,7 @@ class OperatorControl:
 
     def _require_unexpired(self, expires_at: int) -> None:
         if self._now() > expires_at:
-            raise OperatorControlError("expired_intent", "operator intent has expired", status=409)
+            raise _ControlPublicationError("expired_intent", "operator intent has expired", status=409)
 
 
 def _request(value: object, *, fields: set[str]) -> dict[str, Any]:
@@ -323,6 +435,12 @@ def _request(value: object, *, fields: set[str]) -> dict[str, Any]:
 
 
 def _preconditions(action: str) -> tuple[str, ...]:
+    if action == _PIN_ACTION:
+        return (
+            "Codex and its explicit stage command are still authorized",
+            "the exact configuration and executable identities still match the preview",
+            "the confirmation is still active at publication",
+        )
     if action == "task_retry":
         return (
             "task is BLOCKED",
@@ -546,13 +664,7 @@ def _require_unknown_release_eligible(
 
 
 def _receipt(store: Store, idempotency_key: str) -> dict[str, Any] | None:
-    rows = store.conn.execute(
-        "SELECT payload FROM audit_events WHERE event_type=? "
-        "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.idempotency_key') END=? "
-        "ORDER BY created_at DESC,rowid DESC LIMIT 2",
-        (CONTROL_RECEIPT_EVENT, idempotency_key),
-    ).fetchall()
-    for row in rows:
+    for row in _control_records(store, CONTROL_RECEIPT_EVENT, idempotency_key):
         try:
             payload = json.loads(row["payload"])
         except (TypeError, ValueError):
@@ -560,6 +672,104 @@ def _receipt(store: Store, idempotency_key: str) -> dict[str, Any] | None:
         if isinstance(payload, dict) and payload.get("idempotency_key") == idempotency_key:
             return payload
     return None
+
+
+def _control_records(store: Store, event: str, idempotency_key: str) -> list[sqlite3.Row]:
+    return store.conn.execute(
+        "SELECT payload FROM audit_events WHERE event_type=? "
+        "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.idempotency_key') END=? "
+        "ORDER BY created_at DESC,rowid DESC LIMIT 2",
+        (event, idempotency_key),
+    ).fetchall()
+
+
+def _pin_publication(store: Store, key: str) -> dict[str, Any] | None:
+    rows = _control_records(store, _PIN_PUBLICATION_EVENT, key)
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise _unverifiable_pin()
+    record = json.loads(rows[0]["payload"])
+    if not isinstance(record, dict) or record.keys() != {"idempotency_key", "witness", "receipt", "digest"}:
+        raise _unverifiable_pin()
+    payload = {field: record[field] for field in ("idempotency_key", "witness", "receipt")}
+    if record["digest"] != _pin_marker_digest(payload):
+        raise _unverifiable_pin()
+    return record
+
+
+def _pin_marker_digest(marker: dict[str, Any]) -> str:
+    encoded = json.dumps(marker, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _unverifiable_pin() -> OperatorControlError:
+    return _ControlPublicationError("publication_unverifiable", "the model pin publication could not be verified", status=409)
+
+
+def _idempotency_conflict() -> OperatorControlError:
+    return _ControlPublicationError(
+        "idempotency_conflict", "idempotency_key is already bound to a different intent", status=409,
+    )
+
+
+def _replay_receipt(receipt: dict[str, Any], fingerprint: str) -> dict[str, Any]:
+    if receipt.get("intent_fingerprint") != fingerprint:
+        raise _idempotency_conflict()
+    return {**receipt, "replayed": True}
+
+
+@dataclass
+class _PinPublicationGuard:
+    store: Store
+    key: str
+    receipt: dict[str, Any]
+    require_unexpired: Callable[[], None]
+    record: dict[str, Any] | None = None
+    staged: Path | None = None
+    staged_identity: tuple[int, ...] = ()
+
+    def prepare(self, staged: Path, expected_digest: str) -> None:
+        identity = config_file_identity(staged)
+        witness = config_replacement_witness(staged)
+        if witness is None or witness != (list(identity[:-1]), expected_digest):
+            raise _unverifiable_pin()
+        record = {"idempotency_key": self.key, "witness": list(witness), "receipt": self.receipt}
+        record["digest"] = _pin_marker_digest(record)
+        try:
+            with self.store.conn.atomic():
+                self.require_unexpired()
+                if _receipt(self.store, self.key) is not None or _pin_publication(self.store, self.key) is not None:
+                    raise _idempotency_conflict()
+                record_audit(self.store, _PIN_PUBLICATION_EVENT, record)
+        except sqlite3.Error as exc:
+            raise _unverifiable_pin() from exc
+        self.record, self.staged, self.staged_identity = record, staged, identity
+
+    def check_staged(self) -> None:
+        if self.staged is None:
+            raise _unverifiable_pin()
+        self.verify_witness(self.staged)
+
+    def check_staged_identity(self) -> None:
+        try:
+            identity = config_file_identity(self.staged) if self.staged is not None else ()
+        except (OSError, ValueError) as exc:
+            raise _unverifiable_pin() from exc
+        if not identity or identity != self.staged_identity:
+            raise _unverifiable_pin()
+
+    def verify_witness(self, path: Path) -> None:
+        try:
+            if self.record is None or _pin_publication(self.store, self.key) != self.record:
+                raise _unverifiable_pin()
+            witness = config_replacement_witness(path)
+            if witness is None or list(witness) != self.record["witness"]:
+                raise _unverifiable_pin()
+        except PinPublicationRefused:
+            raise
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise _unverifiable_pin() from exc
 
 
 def _b64(value: bytes) -> str:

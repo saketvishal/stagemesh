@@ -8,6 +8,7 @@ import shlex
 import shutil
 import stat
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +40,19 @@ _StageIdentity = tuple[tuple[str, ...], str, _CommandFiles]
 
 class _PinError(ValueError):
     pass
+
+
+class PinPublicationRefused(ValueError):
+    """A caller-owned publication guard refused the save."""
+
+
+@dataclass(frozen=True)
+class PinPublication:
+    prepare: Callable[[Path, str], None]
+    verify_staged: Callable[[], None]
+    verify_staged_identity: Callable[[], None]
+    verify_installed: Callable[[Path], None]
+    require_unexpired: Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -185,14 +199,14 @@ def _plan(
     return _PinPlan(entry, key, updated, proposed, proposed_identity, previous, model, revision)
 
 
-def _save(project: Path, path: Path, stage: str, model: str, revision: str) -> dict[str, object]:
+def _save(
+    project: Path, path: Path, stage: str, model: str, revision: str,
+    publication: PinPublication | None,
+) -> dict[str, object]:
     with edit_config(path) as edit:
         plan = _plan(project, path, edit.snapshot, edit.data, stage, model)
         if revision != plan.revision:
             raise ConfigConflictError("revision does not match the pin preview")
-        if plan.old_model == plan.new_model:
-            return plan.receipt(stage, "UNCHANGED")
-        plan.entry[plan.key] = shlex.join(plan.command)
         _, capability = _STAGE_COMMANDS[stage]
 
         def require_identity(adapter: RuntimeCommandAdapter) -> None:
@@ -211,22 +225,54 @@ def _save(project: Path, path: Path, stage: str, model: str, revision: str) -> d
             if not matches:
                 raise ConfigConflictError("provider command changed during save")
 
+        def verify_config_and_command() -> None:
+            if publication is not None:
+                publication.verify_staged()
+                edit._check_original_identity()
+            require_final_identity()
+
+        def require_publication_ready() -> None:
+            if publication is not None:
+                publication.verify_staged()
+                edit._check_original_identity()
+            require_final_identity()
+            if publication is not None:
+                publication.verify_staged_identity()
+
         def validate(candidate: Path) -> None:
             _direct_executable(plan.command[0])
             _, adapter = _codex_adapter(project, candidate, capability)
             require_identity(adapter)
 
+        if plan.old_model == plan.new_model:
+            require_final_identity()
+            edit._check_original()
+            require_final_identity()
+            edit._check_original_identity()
+            if publication is not None:
+                publication.require_unexpired()
+            return plan.receipt(stage, "UNCHANGED")
+
+        plan.entry[plan.key] = shlex.join(plan.command)
         edit.write(
             validate=validate,
             before_replace=lambda: require_identity(plan.proposed_adapter),
-            final_check=require_final_identity,
+            prepare_replace=publication.prepare if publication is not None else None,
+            final_check=verify_config_and_command,
+            before_publication=require_publication_ready if publication is not None else None,
+            publication_deadline=publication.require_unexpired if publication is not None else None,
             backup=True,
         )
+        if publication is not None:
+            # Verify the installed file while the config writer lock is still held.
+            # A mismatch leaves the backup available and does not record SAVED.
+            publication.verify_installed(edit.path)
     return plan.receipt(stage, "SAVED")
 
 
 def update_model_pin(
     project: Path, provider: str, stage: str, model: str, revision: str | None,
+    *, publication: PinPublication | None = None,
 ) -> tuple[int, dict[str, object]]:
     if provider != "codex":
         return 2, {"status": "UNSUPPORTED_PROVIDER"}
@@ -238,7 +284,7 @@ def update_model_pin(
         if not path.exists():
             return 2, {"status": "PROVIDER_NOT_CONFIGURED"}
         if revision is not None:
-            return 0, _save(project, path, stage, model, revision)
+            return 0, _save(project, path, stage, model, revision, publication)
         snapshot, data = read_config_snapshot(path)
         plan = _plan(project, path, snapshot, data, stage, model)
         if read_config_snapshot(path)[0] != snapshot:
@@ -248,5 +294,7 @@ def update_model_pin(
         return 2, {"status": "CONFIG_CONFLICT"}
     except _PinError as exc:
         return 2, {"status": str(exc)}
+    except PinPublicationRefused:
+        raise
     except (OSError, ValueError, OverflowError, RecursionError):
         return 2, {"status": "INVALID_CONFIGURATION"}

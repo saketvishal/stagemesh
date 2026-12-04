@@ -33,7 +33,7 @@ from .contracts import (
     parse_contract,
     task_contract_path,
 )
-from .coordinator import Coordinator, TargetSelection, TargetSelectionError
+from .coordinator import Coordinator, TargetSelection, TargetSelectionError, retained_stage_identity
 from .delivery_state import task_delivery
 from .diagnosis import format_findings
 from .domain import EvidenceKind, ExecutionKind, Stage, TaskStatus
@@ -370,9 +370,35 @@ def _ensure_contract(
         )
 
 
+def _verify_retained_planning_receipts(
+    store: Store, project: Path, task_id: str, config: StageMeshConfig, contract_hash: str, baseline: str,
+) -> None:
+    """Check the configured legacy execution provenance without producing new artifacts."""
+    from .planning_execution import CHALLENGER_RECEIPT, PLANNER_RECEIPT, _verified_planning_receipt
+    from .spec_planning import PlanningSpecError, freeze_planning_challenge, freeze_planning_spec
+
+    if config.planner_provider is None:
+        return
+    try:
+        spec = freeze_planning_spec(load_planning_artifacts(project, task_id)[0])
+        _verified_planning_receipt(
+            store, config, None, PLANNER_RECEIPT, task_id, spec.digest,
+            config.planner_provider, baseline, contract_hash,
+        )
+        if config.require_plan_challenge and config.challenger_provider is not None:
+            challenge = freeze_planning_challenge(load_planning_challenge(project, task_id))
+            _verified_planning_receipt(
+                store, config, None, CHALLENGER_RECEIPT, task_id, challenge.digest,
+                config.challenger_provider, baseline, contract_hash, spec_hash=spec.digest,
+            )
+    except PlanningSpecError as exc:
+        raise PlanningExecutionError("planning_execution_unverified", str(exc)) from exc
+
+
 def _enforce_planning_gate(
     store: Store, project: Path, task_id: str, enabled: bool | None,
     *, runtime_config: StageMeshConfig | None = None, live_acceptance: str | None = None,
+    execute_planning: bool = True,
 ) -> None:
     """Opt-in: refuse to start implementation without an approved, identity-current planning spec."""
     _enforce_workload_selection(store, project, task_id)
@@ -433,16 +459,19 @@ def _enforce_planning_gate(
             return
     _enforce_workload_selection(store, project, task_id)
     try:
-        ensure_executed_planning(
-            store,
-            project,
-            task_id,
-            contract_hash,
-            contract_json,
-            baseline,
-            runtime_config if runtime_config is not None else config,
-            live_acceptance=live_acceptance,
-        )
+        if execute_planning:
+            ensure_executed_planning(
+                store,
+                project,
+                task_id,
+                contract_hash,
+                contract_json,
+                baseline,
+                runtime_config if runtime_config is not None else config,
+                live_acceptance=live_acceptance,
+            )
+        elif not accountable:
+            _verify_retained_planning_receipts(store, project, task_id, config, contract_hash, baseline)
     except PlanningExecutionError as exc:
         if exc.code in {"workload_selection_missing", "workload_selection_changed"}:
             raise RunReadyRefusal(exc.code, str(exc), task_id=task_id) from exc
@@ -1089,11 +1118,16 @@ def run_ready(
     planning_live_acceptance: str | None = None,
     adverse_policy: AdverseReviewPolicy | None = None,
     adverse_override: dict[str, str] | None = None,
+    retained_stage_only: bool = False,
 ) -> RunSummary:
     """Drive exactly one task through the existing coordinator until DONE, BLOCKED or a safe stop."""
     if max_steps < 1:
         return RunSummary(False, "REFUSED:invalid_max_steps", message="--max-steps must be at least 1")
     recovered: list[dict[str, Any]] = []
+    retained_stage = retained_stage_identity(store, task_id) if retained_stage_only and task_id else None
+    if retained_stage_only and retained_stage is None:
+        return RunSummary(False, "REFUSED:retained_stage_unavailable", task_id=task_id,
+                          message="no eligible retained deterministic stage for the exact candidate")
     selection_info: dict[str, Any] = {}
     plan_info: dict[str, Any] = {"occurred": False, "reused_existing": False, "events": []}
 
@@ -1110,21 +1144,25 @@ def run_ready(
         except ScopeError as exc:
             raise RunReadyRefusal("scope_source_unavailable", str(exc)) from exc
         label = policy.required_label if policy is not None else None
-        recovered.extend(auto_rebaseline_blocked_stale_baselines(store, project, task_id=task_id, required_label=label))
-        recovered.extend(auto_rebind_blocked_missing_validation_gates(store, project, task_id=task_id, required_label=label))
-        recovered.extend(auto_revalidate_blocked_validation_gates(store, project, task_id=task_id, required_label=label))
-        recovered.extend(auto_reintegrate_blocked_runtime_failures(store, project, task_id=task_id, required_label=label))
-        recovered.extend(auto_retry_blocked_provider_failures(store, project, task_id=task_id, exclude=no_auto_retry, required_label=label))
-        selection = choose_task(store, project, task_id, policy or TaskSelectionConfig(), auto_plan, chooser)
+        if not retained_stage_only:
+            recovered.extend(auto_rebaseline_blocked_stale_baselines(store, project, task_id=task_id, required_label=label))
+            recovered.extend(auto_rebind_blocked_missing_validation_gates(store, project, task_id=task_id, required_label=label))
+            recovered.extend(auto_revalidate_blocked_validation_gates(store, project, task_id=task_id, required_label=label))
+            recovered.extend(auto_reintegrate_blocked_runtime_failures(store, project, task_id=task_id, required_label=label))
+            recovered.extend(auto_retry_blocked_provider_failures(store, project, task_id=task_id, exclude=no_auto_retry, required_label=label))
+        selection = choose_task(store, project, task_id, policy or TaskSelectionConfig(), auto_plan and not retained_stage_only, chooser)
         selection_info.update(selection.to_dict())
         _log_selection(selection, on_start)
         selected = selection.task_id
         from .workload_preflight import WorkloadPreflightError, freeze_workload_selection
 
         try:
-            freeze_workload_selection(
-                project, store, selected, selection.workload_identity
-            )
+            if retained_stage_only:
+                require_frozen_workload_selection(project, store, selected)
+            else:
+                freeze_workload_selection(
+                    project, store, selected, selection.workload_identity
+                )
         except WorkloadPreflightError as exc:
             raise RunReadyRefusal(
                 exc.code, str(exc), task_id=selected
@@ -1154,10 +1192,12 @@ def run_ready(
                 f"task {selected} conflicts with the active or inherited label scope; nothing was started",
                 task_id=selected,
             )
-        _ensure_contract(store, project, selected, auto_plan, plan_info, note)
+        if not retained_stage_only:
+            _ensure_contract(store, project, selected, auto_plan, plan_info, note)
         _enforce_planning_gate(
             store, project, selected, planning_gate,
             runtime_config=planning_runtime_config, live_acceptance=planning_live_acceptance,
+            execute_planning=not retained_stage_only,
         )
         if any(row["task_id"] == selected for row in store.running_executions()):
             raise RunReadyRefusal(
@@ -1188,6 +1228,8 @@ def run_ready(
         _enforce_workload_selection(store, project, selected)
         coordinator = make_coordinator(TargetSelection(selected))
         coordinator.required_label = policy.required_label if policy is not None else None
+        if retained_stage is not None:
+            coordinator.retained_stage = retained_stage
         coordinator.validate_target()
     except WorkloadPreflightError as exc:
         summary.started, summary.stop_reason, summary.message = False, f"REFUSED:{exc.code}", str(exc)
@@ -1205,13 +1247,16 @@ def run_ready(
         coordinator,
         selected,
         summary,
-        max_steps=max_steps,
+        max_steps=1 if retained_stage_only else max_steps,
         on_step=on_step,
         on_start=on_start,
         worktree_root_path=worktree_root_path,
         adverse_policy=adverse_policy,
         adverse_override=adverse_override,
     )
+    if retained_stage_only and summary.stop_reason == "MAX_STEPS" and retained_stage_identity(store, selected) is None:
+        summary.stop_reason = "WAITING_FOR_CAPACITY"
+        summary.message = "exact candidate and stage evidence retained until ordinary provider admission"
     return summary
 
 

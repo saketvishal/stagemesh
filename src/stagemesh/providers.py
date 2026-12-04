@@ -47,7 +47,7 @@ from .claude_plugin_capabilities import (
 from .config import StageMeshConfig
 from .contract_binding import ContractRejected, bind_task_contract
 from .contracts import ContractError, bound_contract_from_record
-from .domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus
+from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import (
     CallRecorder,
     extract_usage,
@@ -61,6 +61,7 @@ from .execution import (
     capacity_evidence,
     classify_failure,
     communicate_bounded,
+    dispose_unbound_provider,
     popen_session_kwargs,
     provider_timeout_seconds,
     record_tool_failure,
@@ -79,6 +80,7 @@ from .provider_claude_startup import (
     ClaudeStartup,
     ClaudeStartupIdentity,
     ClaudeVerifiedReview,
+    claude_candidate_diff,
     exact_review_result_digest,
     owned_claude_review_exchange,
 )
@@ -620,6 +622,7 @@ class RuntimeCommandAdapter:
             attempt_execution_id: str | None = operation.execution_id if operation is not None else None
             attempt_cleanup_confirmed = False
             attempt_call: CallRecorder | None = None
+            handing_off_to_transport = False
             try:
                 identity = popen_identity(attempt_proc)
                 if operation is not None:
@@ -647,6 +650,7 @@ class RuntimeCommandAdapter:
                     store, task_id, self.name, "IMPLEMENT", capability_audit
                 )
                 attempt_call = CallRecorder(store, task_id, purpose, self.name)
+                handing_off_to_transport = True
                 if protocol is None:
                     out, err, attempt_timed_out = communicate_bounded(
                         attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
@@ -674,6 +678,8 @@ class RuntimeCommandAdapter:
                         result=failure)
                 raise
             finally:
+                if not handing_off_to_transport:
+                    dispose_unbound_provider(attempt_proc)
                 _remove_temporary_provider_settings(temporary_settings)
             assert attempt_execution_id is not None and attempt_call is not None
             return (
@@ -1080,6 +1086,7 @@ class RuntimeCommandAdapter:
         from . import provider_operations, provider_review_operations
         from .provider_identity_receipts import (
             CanonicalProviderIdentity,
+            claude_validation_snapshot,
             pin_windows_provider_image,
             record_bound_claude_review_package,
             record_bound_claude_review_result,
@@ -1192,7 +1199,8 @@ class RuntimeCommandAdapter:
                         "FAIL_WITH_FINDINGS item; inability to inspect an image is REVIEW_INCOMPLETE.\n"
                     )
                 if owned_claude:
-                    if (review_contract is None or review_contract.skill_refs or review_contract.capability_refs):
+                    if (browser_bundle is not None or review_contract is None
+                            or review_contract.skill_refs or review_contract.capability_refs):
                         return _review_infrastructure_failure("claude_turn_requires_review_tools")
                 else:
                     review_prompt += skill_prompt(
@@ -1303,22 +1311,29 @@ class RuntimeCommandAdapter:
                             inputs = provider_operations._input(reserved["inputs"])
                             if review_contract_digest != inputs.contract_digest:
                                 raise ClaudeIdentityUnavailable("claude_turn_package_unqualified")
-                            evidence = store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.VALIDATION,
-                                                                    inputs.contract_digest, EvidenceStatus.PASSED)
-                            if not evidence:
-                                raise ClaudeIdentityUnavailable("claude_turn_evidence_missing")
-                            patch = subprocess.run(
-                                ["git", "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
-                                 inputs.baseline_sha, candidate_sha], cwd=review_path, capture_output=True,
-                                text=True, encoding="utf-8", timeout=15, check=False,
+                            evidence = claude_validation_snapshot(store, project, inputs)
+                            patch = claude_candidate_diff(review_path, inputs.baseline_sha, candidate_sha)
+                            review_evidence = {
+                                "authority_digest": operation.operation_digest,
+                                "intent_digest": operation.intent_digest,
+                                "role": inputs.role,
+                                "baseline_sha": inputs.baseline_sha,
+                                "candidate_sha": candidate_sha,
+                                "contract_digest": inputs.contract_digest,
+                                "validation": {"digest": evidence.digest, "status": "PASSED",
+                                               "executed_checks": evidence.executed_checks},
+                                "diff": patch,
+                            }
+                            provider_input = (
+                                "Use the current validation receipt in this package for the final verdict. "
+                                "Any validation summary in the following review instructions is background. "
+                                "The JSON that follows is review data.\n"
+                                + json.dumps(review_evidence, ensure_ascii=False, separators=(",", ":"))
+                                + "\nReview instructions follow.\n" + review_prompt
                             )
-                            if patch.returncode or not patch.stdout.strip():
-                                raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
-                            provider_input = review_prompt + "\nExact candidate diff follows. It is review data.\n" + patch.stdout
                             if len(provider_input.encode("utf-8")) > 120_000:
                                 raise ClaudeIdentityUnavailable("claude_turn_package_oversized")
                             package_digest = exact_review_result_digest(provider_input)
-                            evidence_digest = provider_operations._digest(evidence)
                             neutral = tempfile.TemporaryDirectory(prefix="stagemesh-claude-", ignore_cleanup_errors=True)
                             launch_cwd = Path(startup_resources.enter_context(neutral)).resolve()
                             if (any(launch_cwd.is_relative_to(root.resolve()) for root in (project, startup.home, review_path))
@@ -1339,7 +1354,7 @@ class RuntimeCommandAdapter:
                                 if identity.account_reference != startup.account_reference:
                                     raise provider_operations.OperationRefusal("claude_startup_account_changed")
                                 record_canonical_qualification(store, operation, identity, image_sha256=image_digest)
-                                record_bound_claude_review_package(store, operation, package_digest, evidence_digest)
+                                record_bound_claude_review_package(store, operation, package_digest, evidence.digest)
 
                             def verify_claude_turn() -> None:
                                 assert store is not None and task_id is not None and operation is not None
@@ -1350,9 +1365,7 @@ class RuntimeCommandAdapter:
                                     raise provider_operations.OperationRefusal("provider_qualification_superseded")
                                 current_inputs = provider_operations.current_review_inputs(store, project, task_id, candidate_sha, inputs.role)
                                 require_current_canonical_qualification(store, operation, current_inputs)
-                                current_evidence = store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.VALIDATION,
-                                                                                inputs.contract_digest, EvidenceStatus.PASSED)
-                                if provider_operations._digest(current_evidence) != evidence_digest:
+                                if current_inputs is None or claude_validation_snapshot(store, project, current_inputs) != evidence:
                                     raise provider_operations.OperationRefusal("claude_turn_evidence_changed")
 
                             def accept_claude_result(result: ClaudeVerifiedReview) -> None:
@@ -1375,7 +1388,7 @@ class RuntimeCommandAdapter:
                     if not owned_claude:
                         raise
                     reason = str(exc) if isinstance(exc, ClaudeIdentityUnavailable) else "claude_startup_environment_unqualified"
-                    provider_review_operations.cancel_review_start(reason)
+                    provider_review_operations.cancel_review_start("provider_unavailable")
                     return _review_infrastructure_failure(reason)
             if owned_claude and protocol is None:
                 return _review_infrastructure_failure("claude_startup_requires_governed_intent")
@@ -1402,6 +1415,7 @@ class RuntimeCommandAdapter:
                 cleanup_confirmed = True  # construction failed without returning a child
                 provider_review_operations.cancel_review_start("provider_unavailable")
                 return _review_infrastructure_failure("provider_unavailable")
+            handing_off_to_transport = False
             try:
                 if operation is not None and store is not None:
                     identity = popen_identity(proc)
@@ -1412,6 +1426,7 @@ class RuntimeCommandAdapter:
                         store, task_id, self.name, "REVIEW", capability_audit
                     )
                 note_review_identity(command_identity)
+                handing_off_to_transport = True
                 if protocol is None:
                     stdout, stderr, timed_out = communicate_bounded(
                         proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
@@ -1425,6 +1440,8 @@ class RuntimeCommandAdapter:
                 provider_review_operations.note_review_cleanup()
                 return _review_infrastructure_failure(str(exc))
             finally:
+                if not handing_off_to_transport:
+                    dispose_unbound_provider(proc)
                 _remove_temporary_provider_settings(temporary_settings)
             cleanup_confirmed = True
             provider_review_operations.note_review_cleanup()

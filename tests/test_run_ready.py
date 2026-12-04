@@ -119,6 +119,199 @@ def _run(project: Path, *argv: str) -> tuple[int, dict]:
     return code, json.loads(out.getvalue())
 
 
+@pytest.mark.parametrize("gate_passes", [True, False])
+def test_retained_stage_child_runs_only_bound_gate_and_holds_exact_failure(tmp_path, monkeypatch, gate_passes):
+    from dataclasses import replace
+
+    from stagemesh.contracts import bound_contract_from_record
+    from stagemesh.domain import EvidenceKind
+    from stagemesh.survivor_wave import subprocess_task_runner
+    from stagemesh.validation import current_validation_outcome
+
+    project = _project(tmp_path, ["1"])
+    provider_marker = tmp_path / "provider-launched"
+    provider = tmp_path / "provider.py"
+    provider.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(provider_marker)!r}).touch()\n",
+        encoding="utf-8",
+    )
+    (project / ".stagemesh/config.json").write_text(json.dumps({
+        "providers": {
+            "builder": {"command": f'"{sys.executable}" "{provider}" builder', "capabilities": ["IMPLEMENT"]},
+            "reviewer": {"command": f'"{sys.executable}" "{provider}" reviewer', "capabilities": ["REVIEW"]},
+        },
+        "authorization": {"unattended_providers": ["builder", "reviewer"]},
+        "routing": {"require_independent_review": True},
+        "diagnosis": {"provider": "builder", "dispatch": "every_failure"},
+    }), encoding="utf-8")
+    gate_log = tmp_path / "gate.log"
+    oracle = [
+        sys.executable, "-c", f"from pathlib import Path; "
+        f"Path({str(gate_log)!r}).open('a').write('gate\\n'); "
+        f"raise SystemExit({0 if gate_passes else 1})",
+    ]
+    contract = {**FAKE_CONTRACT, "required_tests": [{"name": "oracle", "command": oracle}]}
+    (project / ".stagemesh/contracts/1.json").write_text(json.dumps(contract), encoding="utf-8")
+    _, seeded = _run(project, "--task", "1", "--max-steps", "2")
+    assert seeded["stop_reason"] == "MAX_STEPS"
+    db_path = project / ".stagemesh/stagemesh.sqlite3"
+    with contextlib.closing(Store(db_path)) as store:
+        task = store.get_task("1")
+        assert task["stage"] == Stage.VALIDATE
+        candidate = store.latest_candidate("1")["sha"]
+        bind_task_contract(store, project, "1", store.task_baseline("1"))
+        for provider_name, role in (("builder", "IMPLEMENT"), ("reviewer", "REVIEW")):
+            store.add_audit_event("provider.failure", {
+                "provider": provider_name, "stage": role, "reason": "quota_rate_limit", "retry_at": time.time() + 3600,
+            })
+    monkeypatch.setenv("PYTHONPATH", str(Path(cli_module.__file__).resolve().parents[1]))
+    restricted_child = subprocess_task_runner(project, unattended=True, retained_stage_only=True)
+    first = restricted_child("1", 12)
+    assert first.stop_reason == "WAITING_FOR_CAPACITY", first
+    with contextlib.closing(Store(db_path)) as reopened:
+        task = reopened.get_task("1")
+        assert task["stage"] == (Stage.REVIEW if gate_passes else Stage.VALIDATE)
+        assert task["status"] == TaskStatus.OPEN
+        assert reopened.latest_candidate("1")["sha"] == candidate
+        bound = reopened.contract_binding("1", candidate)
+        assert reopened.has_bound_evidence(
+            "1", candidate, EvidenceKind.VALIDATION, bound["digest"],
+            EvidenceStatus.PASSED if gate_passes else EvidenceStatus.FAILED,
+        )
+        assert not reopened.task_remediation_count("1", Stage.VALIDATE)
+        assert not list(reopened.task_audit_events("task.recovery_round", "1"))
+        assert not list(reopened.running_executions())
+        if not gate_passes:
+            binding = bound_contract_from_record(dict(bound))
+            assert current_validation_outcome(reopened, project, "1", candidate, binding) == (EvidenceStatus.FAILED, True)
+            for stale_binding in (replace(binding, baseline_sha="b" * 40), replace(binding, version=binding.version + 1)):
+                assert not current_validation_outcome(reopened, project, "1", candidate, stale_binding)[1]
+    second = restricted_child("1", 12)
+    assert second.stop_reason == "REFUSED:retained_stage_unavailable", second
+    assert gate_log.read_text(encoding="utf-8") == "gate\n"
+    assert not provider_marker.exists()
+
+    if not gate_passes:
+        _, ordinary = _run(project, "--task", "1", "--max-steps", "1")
+        assert ordinary["stop_reason"] == "MAX_STEPS"
+        with contextlib.closing(Store(db_path)) as reopened:
+            assert reopened.task_remediation_count("1", Stage.VALIDATE) == 1
+            assert reopened.get_task("1")["stage"] == Stage.IMPLEMENT
+        assert gate_log.read_text(encoding="utf-8") == "gate\n"
+    assert not provider_marker.exists()
+
+
+def test_retained_child_integrates_exact_already_verified_candidate(tmp_path, monkeypatch):
+    from stagemesh.domain import EvidenceKind
+    from stagemesh.survivor_wave import subprocess_task_runner
+
+    project = _project(tmp_path, ["1"], config={"routing": {"require_independent_review": False}})
+    _, seeded = _run(project, "--task", "1", "--max-steps", "4")
+    assert seeded["final"]["stage"] == Stage.INTEGRATE
+    db_path = project / ".stagemesh/stagemesh.sqlite3"
+    with contextlib.closing(Store(db_path)) as store:
+        candidate = store.latest_candidate("1")["sha"]
+        bound = store.contract_binding("1", candidate)
+        assert store.has_bound_evidence("1", candidate, EvidenceKind.VALIDATION, bound["digest"])
+        assert store.has_bound_evidence("1", candidate, EvidenceKind.REVIEW, bound["digest"])
+    monkeypatch.setenv("PYTHONPATH", str(Path(cli_module.__file__).resolve().parents[1]))
+    result = subprocess_task_runner(project, unattended=True, retained_stage_only=True)("1", 12)
+    assert result.stop_reason == "DONE", result
+    with contextlib.closing(Store(db_path)) as reopened:
+        assert reopened.has_bound_evidence("1", candidate, EvidenceKind.INTEGRATION, bound["digest"])
+        assert reopened.get_task("1")["status"] == TaskStatus.DONE
+    assert GitWorkspace(project).head() == candidate
+
+
+@pytest.mark.parametrize("stage", [Stage.VALIDATE, Stage.INTEGRATE])
+def test_retained_child_never_rebases_candidate_after_target_advance(tmp_path, monkeypatch, stage):
+    from stagemesh.domain import EvidenceKind
+    from stagemesh.survivor_wave import subprocess_task_runner
+
+    project = _project(tmp_path, ["1"], config={"routing": {"require_independent_review": False}})
+    steps = "2" if stage is Stage.VALIDATE else "4"
+    _, seeded = _run(project, "--task", "1", "--max-steps", steps)
+    assert seeded["final"]["stage"] == stage
+    db_path = project / ".stagemesh/stagemesh.sqlite3"
+    with contextlib.closing(Store(db_path)) as store:
+        bind_task_contract(store, project, "1", store.task_baseline("1"))
+        candidate = store.latest_candidate("1")["sha"]
+    workspace = GitWorkspace(project)
+    (project / "unrelated.txt").write_text("another task landed\n", encoding="utf-8")
+    workspace.run("add", "unrelated.txt")
+    workspace.run("commit", "-m", "Advance integration target")
+    integration_tip = workspace.head()
+    monkeypatch.setenv("PYTHONPATH", str(Path(cli_module.__file__).resolve().parents[1]))
+
+    result = subprocess_task_runner(project, unattended=True, retained_stage_only=True)("1", 12)
+
+    assert result.stop_reason == "WAITING_FOR_CAPACITY", result
+    assert workspace.head() == integration_tip
+    with contextlib.closing(Store(db_path)) as reopened:
+        assert reopened.latest_candidate("1")["sha"] == candidate
+        bound = reopened.contract_binding("1", candidate)
+        assert not list(reopened.task_audit_events("integration.rebased", "1"))
+        if stage is Stage.VALIDATE:
+            assert reopened.get_task("1")["stage"] == Stage.REVIEW
+            assert reopened.has_bound_evidence("1", candidate, EvidenceKind.VALIDATION, bound["digest"])
+        else:
+            assert reopened.get_task("1")["stage"] == Stage.INTEGRATE
+            assert reopened.has_bound_evidence(
+                "1", candidate, EvidenceKind.INTEGRATION, bound["digest"], EvidenceStatus.FAILED,
+            )
+
+
+def test_retained_child_requires_configured_planner_receipt(tmp_path, monkeypatch):
+    from test_spec_planning import _payload
+
+    from stagemesh.spec_planning import freeze_planning_spec, planning_artifact_paths
+    from stagemesh.survivor_wave import subprocess_task_runner
+
+    project = _project(tmp_path, ["1"])
+    _run(project, "--task", "1", "--max-steps", "2")
+    with contextlib.closing(Store(project / ".stagemesh/stagemesh.sqlite3")) as store:
+        baseline = store.task_baseline("1")
+        contract_hash = bind_task_contract(store, project, "1", baseline).digest
+    spec = {**_payload(), "contract_hash": contract_hash, "baseline_sha": baseline}
+    spec_path, approval_path = planning_artifact_paths(project, "1")
+    spec_path.parent.mkdir(exist_ok=True)
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    approval_path.write_text(json.dumps({
+        "approved": True, "planning_spec_hash": freeze_planning_spec(spec).digest,
+    }), encoding="utf-8")
+    (project / ".stagemesh/config.json").write_text(json.dumps({
+        "providers": {"planner": {"command": f'"{sys.executable}" -c "pass"', "capabilities": ["REVIEW"]}},
+        "authorization": {"unattended_providers": ["planner"]},
+        "planning_gate": {"require_approved_spec": True, "planner_provider": "planner"},
+    }), encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(Path(cli_module.__file__).resolve().parents[1]))
+    result = subprocess_task_runner(project, unattended=True, retained_stage_only=True)("1", 12)
+    assert result.stop_reason == "REFUSED:planning_execution", result
+    assert "requires a matching successful execution receipt" in result.message
+
+
+@pytest.mark.parametrize("changes_stage", [True, False])
+def test_retained_child_refuses_stage_or_candidate_drift_before_dispatch(tmp_path, changes_stage):
+    project = _project(tmp_path, ["1"])
+    _run(project, "--task", "1", "--max-steps", "2")
+    with contextlib.closing(Store(project / ".stagemesh/stagemesh.sqlite3")) as store:
+        bind_task_contract(store, project, "1", store.task_baseline("1"))
+        assert store.get_task("1")["stage"] == Stage.VALIDATE
+
+        def make_coordinator(target):
+            if changes_stage:
+                store.advance_task("1", Stage.REVIEW)
+            else:
+                store.add_candidate("1", "b" * 40, "synthetic", True)
+            return cli_module.Coordinator(store, project, target=target)
+
+        result = run_ready(store, project, make_coordinator, task_id="1", retained_stage_only=True)
+        assert result.stop_reason == "REFUSED:stage_dispatch_ineligible"
+        assert result.steps == []
+        assert not list(store.running_executions())
+
+
 def _register_workload_task(store: Store, task_id: str, source_id: str) -> None:
     now = time.time()
     with store.conn:
