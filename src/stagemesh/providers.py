@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -46,7 +47,7 @@ from .claude_plugin_capabilities import (
 from .config import StageMeshConfig
 from .contract_binding import ContractRejected, bind_task_contract
 from .contracts import ContractError, bound_contract_from_record
-from .domain import ExecutionKind, ExecutionStatus
+from .domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus
 from .efficiency import (
     CallRecorder,
     extract_usage,
@@ -56,6 +57,7 @@ from .efficiency import (
 from .execution import (
     PROVIDER_TIMEOUT,
     ExecutionResult,
+    ProviderProtocolRefusal,
     capacity_evidence,
     classify_failure,
     communicate_bounded,
@@ -70,6 +72,22 @@ from .mcp_capabilities import McpCapabilityError, configure_mcp_command
 from .persistence import Store
 from .process_identity import owner_execution_fields, popen_identity
 from .provider_catalog import catalog_commands, catalog_definitions, write_capable_command
+from .provider_claude_startup import (
+    CLAUDE_OWNED_REVIEW_ARGS,
+    ClaudeIdentityUnavailable,
+    ClaudeLaunchTelemetry,
+    ClaudeStartup,
+    ClaudeStartupIdentity,
+    ClaudeVerifiedReview,
+    exact_review_result_digest,
+    owned_claude_review_exchange,
+)
+from .provider_codex_app_server import (
+    CodexIdentityUnavailable,
+    CodexStartup,
+    CodexSubscriptionIdentity,
+    owned_codex_exchange,
+)
 from .provider_events import (
     CAPABILITY_EVIDENCE_MISSING,
     CAPABILITY_POLICY_VIOLATION,
@@ -324,8 +342,19 @@ class RuntimeCommandAdapter:
 
     def _execute_owned(self, store: Store, task_id: str, claim_id: str | None, project: Path, lease: WorkspaceLease) -> ExecutionResult:
         from . import provider_operations
+        from .provider_identity_receipts import (
+            CanonicalProviderIdentity,
+            pin_windows_provider_image,
+            record_canonical_qualification,
+            require_current_canonical_qualification,
+        )
 
         run_path = lease.path
+        configured_command = self.command_for("code")
+        codex_app_server = self.name == "codex" and "app-server" in configured_command[1:]
+        if codex_app_server and (os.name != "nt" or configured_command[1:] != ("app-server", "--stdio")
+                                 or self.research is not None):
+            return ExecutionResult(ExecutionStatus.FAILED, failure_reason="codex_startup_command_unapproved")
         baseline_sha = record_task_baseline(store, task_id, run_path)
         try:
             bound = bind_task_contract(store, project, task_id, baseline_sha)
@@ -419,7 +448,6 @@ class RuntimeCommandAdapter:
                 "provider_invoked": False,
             },
         )
-        configured_command = self.command_for("code")
         evidence_mode = skill_evidence_mode(run_path)
         mcp_requested = any(item.get("kind") == "mcp" for item in capability_audit)
         plugin_requested = any(
@@ -448,6 +476,8 @@ class RuntimeCommandAdapter:
                     failure_reason=f"capability_unavailable: {exc}",
                 )
         event_stream = evidence_mode == OBSERVED_LOAD_REQUIRED or mcp_requested
+        if codex_app_server and (event_stream or plugin_requested):
+            return ExecutionResult(ExecutionStatus.FAILED, failure_reason="codex_startup_capability_unapproved")
         if event_stream:
             try:
                 validate_observable_attachments(capability_audit)
@@ -458,7 +488,8 @@ class RuntimeCommandAdapter:
                     failure_reason=f"{CAPABILITY_EVIDENCE_MISSING}: {exc}",
                 )
         command_identity = command_snapshot(self.name, configured_command, self.all_commands())
-        command, provider_input = _command_and_input(configured_command, task_prompt)
+        command, provider_input = ((list(configured_command), task_prompt) if codex_app_server
+                                   else _command_and_input(configured_command, task_prompt))
         lease.check("before_agent")
         refused = _authorization_refusal(
             self,
@@ -474,6 +505,10 @@ class RuntimeCommandAdapter:
             return ExecutionResult(ExecutionStatus.FAILED, failure_reason=budget_problem)
         _record_capability_attachments(store, task_id, self.name, "IMPLEMENT", capability_audit)
         def launch_attempt():  # type: ignore[no-untyped-def]
+            with ExitStack() as startup_resources:
+                return launch_with_resources(startup_resources)
+
+        def launch_with_resources(startup_resources: ExitStack):  # type: ignore[no-untyped-def]
             from .provider_acceptance import (
                 record_dispatch_qualification,
                 require_dispatch_readiness,
@@ -483,8 +518,14 @@ class RuntimeCommandAdapter:
             require_frozen_workload_selection(project, store, task_id)
             operation = None
             launch_command = command
+            launch_cwd = run_path
+            launch_env = None
+            launch_stderr = subprocess.PIPE
+            protocol = None
             try:
                 operation_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
+                if codex_app_server and operation_inputs is None:
+                    raise provider_operations.OperationRefusal("codex_startup_requires_governed_intent")
                 if operation_inputs is not None:
                     from .config import load_config
 
@@ -493,8 +534,48 @@ class RuntimeCommandAdapter:
                     operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
                 bound_execution_id = lease.bind_before_launch(operation.execution_id if operation is not None else None)
                 if operation is not None:
-                    proof = record_dispatch_qualification(store, operation, adapter=self, capability="code", ttl_seconds=ttl, launch_cwd=run_path)
+                    proof = record_dispatch_qualification(store, operation, adapter=self, capability="code",
+                                                          ttl_seconds=ttl, launch_cwd=run_path, command_only=codex_app_server)
                     launch_command = [proof["launch_executable"], *command[1:]]
+                    if codex_app_server:
+                        try:
+                            startup = CodexStartup.from_readiness(proof.get("codex_startup"), project=project, workspace=run_path)
+                            neutral = tempfile.TemporaryDirectory(prefix="stagemesh-codex-", ignore_cleanup_errors=True)
+                            launch_cwd = Path(startup_resources.enter_context(neutral)).resolve()
+                            if (any(launch_cwd.is_relative_to(root.resolve()) for root in (project, run_path, startup.home))
+                                    or any((parent / ".git").exists() for parent in launch_cwd.parents)):
+                                raise CodexIdentityUnavailable("codex_startup_directory_unverified")
+                            image, image_digest = startup_resources.enter_context(pin_windows_provider_image(Path(launch_command[0])))
+                        except CodexIdentityUnavailable as exc:
+                            raise provider_operations.OperationRefusal(str(exc)) from None
+                        except OSError:
+                            raise provider_operations.OperationRefusal("codex_startup_environment_unverified") from None
+                        if image_digest != proof["executable_sha256"]:
+                            raise provider_operations.OperationRefusal("provider_qualification_command_changed")
+                        launch_command = [str(image), *command[1:]]
+                        launch_env = startup.environment()
+                        launch_stderr = subprocess.DEVNULL
+
+                        def authorize(subject: CodexSubscriptionIdentity) -> None:
+                            identity = CanonicalProviderIdentity.from_verified_channel("openai", subject.actor, subject.account)
+                            if identity.account_reference != startup.account_reference:
+                                raise provider_operations.OperationRefusal("codex_startup_account_changed")
+                            assert operation is not None
+                            record_canonical_qualification(store, operation, identity, image_sha256=image_digest)
+
+                        def verify_turn() -> None:
+                            assert operation is not None
+                            startup.check_config()
+                            require_frozen_workload_selection(project, store, task_id)
+                            current = require_dispatch_readiness(store, self.name, "code", adapter=self, ttl_seconds=ttl, launch_cwd=run_path)
+                            if current["acceptance_digest"] != proof["acceptance_digest"]:
+                                raise provider_operations.OperationRefusal("provider_qualification_superseded")
+                            current_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
+                            require_current_canonical_qualification(store, operation, current_inputs)
+
+                        protocol = owned_codex_exchange(workspace=run_path, model=startup.model,
+                                                        permission_profile=startup.profile, authorize=authorize,
+                                                        check_turn=verify_turn)
             except WorkspaceMutation:
                 if operation is not None:
                     provider_operations.cancel_unstarted(store, operation, result=EXTERNAL_WORKSPACE_MUTATION)
@@ -511,14 +592,14 @@ class RuntimeCommandAdapter:
                 attempt_proc, temporary_settings = _launch_provider_process(
                     launch_command,
                     run_path,
-                    cwd=run_path,
+                    cwd=launch_cwd,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=provider_environment(run_path, provider_name=self.name),
+                    stderr=launch_stderr,
+                    env=provider_environment(run_path, provider_name=self.name) if launch_env is None else launch_env,
                     **popen_session_kwargs(),
                 )
             except ProviderValidationError:
@@ -566,12 +647,23 @@ class RuntimeCommandAdapter:
                     store, task_id, self.name, "IMPLEMENT", capability_audit
                 )
                 attempt_call = CallRecorder(store, task_id, purpose, self.name)
-                out, err, attempt_timed_out = communicate_bounded(
-                    attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
-                )
+                if protocol is None:
+                    out, err, attempt_timed_out = communicate_bounded(
+                        attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
+                    )
+                else:
+                    out, err, attempt_timed_out = communicate_bounded(
+                        attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds), exchange=protocol
+                    )
                 attempt_cleanup_confirmed = True
                 attempt_call.observe(out, err)
                 lease.after_agent()
+            except ProviderProtocolRefusal as exc:
+                assert attempt_execution_id is not None and attempt_call is not None
+                failure = str(exc)
+                attempt_call.finish("failed", failure)
+                provider_operations.finish_execution(store, attempt_execution_id, ExecutionStatus.FAILED, result=failure)
+                return None, ExecutionResult(ExecutionStatus.FAILED, failure_reason=failure)
             except Exception as exc:
                 failure = _execution_result(exc)
                 if attempt_call is not None:
@@ -985,8 +1077,21 @@ class RuntimeCommandAdapter:
         store: Store | None = None,
         task_id: str | None = None,
     ) -> str:
-        from .workload_preflight import require_frozen_workload_selection
         from . import provider_operations, provider_review_operations
+        from .provider_identity_receipts import (
+            CanonicalProviderIdentity,
+            pin_windows_provider_image,
+            record_bound_claude_review_package,
+            record_bound_claude_review_result,
+            record_canonical_qualification,
+            require_current_canonical_qualification,
+        )
+        from .workload_preflight import require_frozen_workload_selection
+
+        configured_command = self.command_for("review")
+        if self.name == "codex" and "app-server" in configured_command[1:]:
+            return _review_infrastructure_failure("codex_app_server_review_unqualified")
+        owned_claude = self.name == "claude" and configured_command[1:] == CLAUDE_OWNED_REVIEW_ARGS
 
         try:
             store, task_id = provider_review_operations.review_context(store, Path(project), task_id, candidate_sha)
@@ -1006,6 +1111,7 @@ class RuntimeCommandAdapter:
         provider_prompt_file: Path | None = None
         cleanup_confirmed = True  # no provider owns the checkout until Popen succeeds
         operation = None
+        startup_resources = ExitStack()
         try:
             setup_error = _prepare_review_checkout(Path(project), review_path, candidate_sha)
             if setup_error:
@@ -1014,12 +1120,14 @@ class RuntimeCommandAdapter:
             if before_head != candidate_sha:
                 return _review_infrastructure_failure("review workspace did not checkout exact candidate")
             review_contract = None
+            review_contract_digest = None
             browser_bundle = None
             if store is not None and task_id is not None:
                 record = store.contract_binding(task_id, candidate_sha) or store.task_contract(task_id)
                 if record is not None:
                     try:
-                        review_contract = bound_contract_from_record(dict(record)).contract
+                        binding = bound_contract_from_record(dict(record))
+                        review_contract, review_contract_digest = binding.contract, binding.digest
                     except ContractError as exc:
                         return _review_infrastructure_failure(f"invalid_contract: {exc}")
                 try:
@@ -1083,14 +1191,18 @@ class RuntimeCommandAdapter:
                         '"artifact_sha256s":["sha256"]}}. A visual defect must be a concrete '
                         "FAIL_WITH_FINDINGS item; inability to inspect an image is REVIEW_INCOMPLETE.\n"
                     )
-                review_prompt += skill_prompt(
-                    prompt,
-                    review_contract,
-                    stage="review",
-                    project=review_path,
-                    provider_name=self.name,
-                    capability_audit=capability_audit,
-                )
+                if owned_claude:
+                    if (review_contract is None or review_contract.skill_refs or review_contract.capability_refs):
+                        return _review_infrastructure_failure("claude_turn_requires_review_tools")
+                else:
+                    review_prompt += skill_prompt(
+                        prompt,
+                        review_contract,
+                        stage="review",
+                        project=review_path,
+                        provider_name=self.name,
+                        capability_audit=capability_audit,
+                    )
             except SkillPackError as exc:
                 return _review_infrastructure_failure(f"skill_pack_unavailable: {exc}")
             except CapabilityRegistryError as exc:
@@ -1111,7 +1223,6 @@ class RuntimeCommandAdapter:
                     "Exact candidate patch:\n```diff\n"
                     f"{patch}\n```\n"
                 )
-            configured_command = self.command_for("review")
             evidence_mode = skill_evidence_mode(review_path)
             mcp_requested = any(item.get("kind") == "mcp" for item in capability_audit)
             plugin_requested = any(
@@ -1138,6 +1249,9 @@ class RuntimeCommandAdapter:
                 except McpCapabilityError as exc:
                     return _review_infrastructure_failure(f"capability_unavailable: {exc}")
             event_stream = evidence_mode == OBSERVED_LOAD_REQUIRED or mcp_requested
+            if owned_claude and (event_stream or browser_bundle is not None or capability_audit
+                                 or review_contract is None or review_contract_digest is None):
+                return _review_infrastructure_failure("claude_turn_package_unqualified")
             if event_stream:
                 try:
                     validate_observable_attachments(capability_audit)
@@ -1150,12 +1264,9 @@ class RuntimeCommandAdapter:
             if self.name.casefold() == "grok":
                 provider_prompt_file = Path(temp_dir) / "grok-review-prompt.md"
                 provider_prompt_file.write_text(review_prompt, encoding="utf-8")
-            command, provider_input = _command_and_input(
-                configured_command,
-                review_prompt,
-                structured_review=True,
-                prompt_file=provider_prompt_file,
-            )
+            command, provider_input = ((list(configured_command), review_prompt) if owned_claude else _command_and_input(
+                configured_command, review_prompt, structured_review=True, prompt_file=provider_prompt_file,
+            ))
             refused = _authorization_refusal(
                 self,
                 project,
@@ -1168,16 +1279,91 @@ class RuntimeCommandAdapter:
             if store is not None and task_id is not None:
                 require_frozen_workload_selection(project, store, task_id)
                 _record_capability_attachments(store, task_id, self.name, "REVIEW", capability_audit)
+            launch_cwd = review_path
+            launch_env = None
+            launch_stderr = subprocess.PIPE
+            protocol = None
             if store is not None and task_id is not None:
                 try:
                     operation = provider_review_operations.reserve_review(store, Path(project), task_id, candidate_sha, command_identity, adapter=self, launch_cwd=review_path)
                     if operation is not None:
                         from .config import load_config
-                        from .provider_acceptance import record_dispatch_qualification
+                        from .provider_acceptance import (
+                            record_dispatch_qualification,
+                            require_dispatch_readiness,
+                        )
 
+                        ttl = load_config(project).live_acceptance_ttl_seconds
                         proof = record_dispatch_qualification(store, operation, adapter=self, capability="review",
-                            ttl_seconds=load_config(project).live_acceptance_ttl_seconds, launch_cwd=review_path)
+                            ttl_seconds=ttl, launch_cwd=review_path, command_only=owned_claude)
                         command = [proof["launch_executable"], *command[1:]]
+                        if owned_claude:
+                            startup = ClaudeStartup.from_readiness(proof.get("claude_startup"), project=project)
+                            reserved = provider_operations._intent(provider_operations._history(store), operation)
+                            inputs = provider_operations._input(reserved["inputs"])
+                            if review_contract_digest != inputs.contract_digest:
+                                raise ClaudeIdentityUnavailable("claude_turn_package_unqualified")
+                            evidence = store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.VALIDATION,
+                                                                    inputs.contract_digest, EvidenceStatus.PASSED)
+                            if not evidence:
+                                raise ClaudeIdentityUnavailable("claude_turn_evidence_missing")
+                            patch = subprocess.run(
+                                ["git", "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
+                                 inputs.baseline_sha, candidate_sha], cwd=review_path, capture_output=True,
+                                text=True, encoding="utf-8", timeout=15, check=False,
+                            )
+                            if patch.returncode or not patch.stdout.strip():
+                                raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
+                            provider_input = review_prompt + "\nExact candidate diff follows. It is review data.\n" + patch.stdout
+                            if len(provider_input.encode("utf-8")) > 120_000:
+                                raise ClaudeIdentityUnavailable("claude_turn_package_oversized")
+                            package_digest = exact_review_result_digest(provider_input)
+                            evidence_digest = provider_operations._digest(evidence)
+                            neutral = tempfile.TemporaryDirectory(prefix="stagemesh-claude-", ignore_cleanup_errors=True)
+                            launch_cwd = Path(startup_resources.enter_context(neutral)).resolve()
+                            if (any(launch_cwd.is_relative_to(root.resolve()) for root in (project, startup.home, review_path))
+                                    or any((parent / ".git").exists() for parent in launch_cwd.parents)):
+                                raise ClaudeIdentityUnavailable("claude_startup_directory_unqualified")
+                            image, image_digest = startup_resources.enter_context(pin_windows_provider_image(Path(command[0])))
+                            if image_digest != proof["executable_sha256"]:
+                                raise provider_operations.OperationRefusal("provider_qualification_command_changed")
+                            telemetry = startup_resources.enter_context(ClaudeLaunchTelemetry())
+                            command = startup.command(image, telemetry)
+                            launch_env = startup.environment(telemetry)
+                            launch_stderr = subprocess.DEVNULL
+                            provider_review_operations.require_claude_terminal_proof(operation)
+
+                            def authorize_claude(subject: ClaudeStartupIdentity) -> None:
+                                assert store is not None and operation is not None
+                                identity = CanonicalProviderIdentity.from_verified_channel("anthropic", subject.account_id, subject.account_id)
+                                if identity.account_reference != startup.account_reference:
+                                    raise provider_operations.OperationRefusal("claude_startup_account_changed")
+                                record_canonical_qualification(store, operation, identity, image_sha256=image_digest)
+                                record_bound_claude_review_package(store, operation, package_digest, evidence_digest)
+
+                            def verify_claude_turn() -> None:
+                                assert store is not None and task_id is not None and operation is not None
+                                startup.check_config()
+                                require_frozen_workload_selection(project, store, task_id)
+                                current = require_dispatch_readiness(store, self.name, "review", adapter=self, ttl_seconds=ttl, launch_cwd=review_path)
+                                if current["acceptance_digest"] != proof["acceptance_digest"]:
+                                    raise provider_operations.OperationRefusal("provider_qualification_superseded")
+                                current_inputs = provider_operations.current_review_inputs(store, project, task_id, candidate_sha, inputs.role)
+                                require_current_canonical_qualification(store, operation, current_inputs)
+                                current_evidence = store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.VALIDATION,
+                                                                                inputs.contract_digest, EvidenceStatus.PASSED)
+                                if provider_operations._digest(current_evidence) != evidence_digest:
+                                    raise provider_operations.OperationRefusal("claude_turn_evidence_changed")
+
+                            def accept_claude_result(result: ClaudeVerifiedReview) -> None:
+                                assert store is not None and operation is not None
+                                record_bound_claude_review_result(store, operation, result)
+
+                            protocol = owned_claude_review_exchange(
+                                telemetry, model=startup.model, intent_digest=operation.intent_digest,
+                                package_digest=package_digest, authorize=authorize_claude,
+                                check_turn=verify_claude_turn, accept=accept_claude_result,
+                            )
                 except provider_operations.OperationRefusal as exc:
                     if operation is not None:
                         store.add_audit_event("provider.dispatch_qualification_refused", {
@@ -1185,19 +1371,27 @@ class RuntimeCommandAdapter:
                         })
                         provider_review_operations.cancel_review_start("provider_unavailable")
                     return _review_infrastructure_failure(exc.code)
+                except (ClaudeIdentityUnavailable, OSError, ValueError, subprocess.SubprocessError) as exc:
+                    if not owned_claude:
+                        raise
+                    reason = str(exc) if isinstance(exc, ClaudeIdentityUnavailable) else "claude_startup_environment_unqualified"
+                    provider_review_operations.cancel_review_start(reason)
+                    return _review_infrastructure_failure(reason)
+            if owned_claude and protocol is None:
+                return _review_infrastructure_failure("claude_startup_requires_governed_intent")
             cleanup_confirmed = False  # an interrupted Popen attempt may already have created a child
             try:
                 proc, temporary_settings = _launch_provider_process(
                     command,
                     review_path,
-                    cwd=review_path,
+                    cwd=launch_cwd,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=_review_provider_environment(Path(project), review_path, self.name),
+                    stderr=launch_stderr,
+                    env=_review_provider_environment(Path(project), review_path, self.name) if launch_env is None else launch_env,
                     **popen_session_kwargs(),
                 )
             except ProviderValidationError:
@@ -1218,9 +1412,18 @@ class RuntimeCommandAdapter:
                         store, task_id, self.name, "REVIEW", capability_audit
                     )
                 note_review_identity(command_identity)
-                stdout, stderr, timed_out = communicate_bounded(
-                    proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
-                )
+                if protocol is None:
+                    stdout, stderr, timed_out = communicate_bounded(
+                        proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
+                    )
+                else:
+                    stdout, stderr, timed_out = communicate_bounded(
+                        proc, provider_input, provider_timeout_seconds(self.timeout_seconds), exchange=protocol
+                    )
+            except ProviderProtocolRefusal as exc:
+                cleanup_confirmed = True
+                provider_review_operations.note_review_cleanup()
+                return _review_infrastructure_failure(str(exc))
             finally:
                 _remove_temporary_provider_settings(temporary_settings)
             cleanup_confirmed = True
@@ -1322,7 +1525,7 @@ class RuntimeCommandAdapter:
                         "provider_event_response_missing"
                     )
                 return response
-            return _review_provider_response(stdout)
+            return stdout if owned_claude else _review_provider_response(stdout)
         except BaseException as exc:
             if isinstance(exc, OperatorStopRequested) and exc.cleanup_complete:
                 provider_review_operations.note_review_cleanup()
@@ -1340,6 +1543,7 @@ class RuntimeCommandAdapter:
                     ) from exc
             raise
         finally:
+            startup_resources.close()
             if provider_prompt_file is not None:
                 provider_prompt_file.unlink(missing_ok=True)
             if cleanup_confirmed:

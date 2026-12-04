@@ -1,5 +1,6 @@
 """Actual fake-command launches must follow committed operation reservations."""
 import json
+import os
 
 import pytest
 from test_provider_acceptance import _dispatch_receipt
@@ -679,6 +680,202 @@ def test_successful_implementation_records_exact_candidate_in_terminal_receipt(t
         terminal = [json.loads(row[0]) for row in rig.store.conn.execute("SELECT payload FROM audit_events WHERE event_type=?", (provider_operations.EVENT,))][-1]
         assert terminal['event'] == 'terminal' and terminal['status'] == 'SUCCEEDED'
         assert terminal['candidate_sha'] == candidate['sha']
+    finally:
+        rig.store.close()
+
+
+def test_confirmed_protocol_refusal_consumes_started_attempt_without_candidate(tmp_path, monkeypatch):
+    from stagemesh.execution import ProviderProtocolRefusal, communicate_bounded
+
+    rig = Rig(tmp_path, {'first': 'noop'})
+    bind_inputs(monkeypatch, rig)
+
+    def decline(proc, _prompt, timeout):
+        def exchange(child, _withheld_prompt, _owner):
+            child.communicate(input="")
+            raise ProviderProtocolRefusal("provider_canonical_authority_changed")
+
+        return communicate_bounded(proc, "", timeout, exchange=exchange)
+
+    monkeypatch.setattr(providers, "communicate_bounded", decline)
+    try:
+        rig.tick(2)
+        assert rig.store.latest_candidate(TASK) is None
+        terminals = [row for row in provider_operations._history(rig.store) if row['event'] == 'terminal']
+        assert len(terminals) == 1 and terminals[0]['status'] == 'FAILED'
+        assert terminals[0]['result'] == "provider_canonical_authority_changed"
+    finally:
+        rig.store.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the qualified app-server mode is native Windows")
+@pytest.mark.parametrize("defect", [None, "no_startup", "account_mismatch", "composed_review"])
+def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_path, monkeypatch, defect):
+    import hashlib
+    import subprocess
+    from pathlib import Path
+
+    from test_provider_pool import IMPLEMENT, REVIEW, _provider_executables
+
+    from stagemesh.provider_identity_receipts import COMMAND_READINESS, CanonicalProviderIdentity
+
+    modes = {"codex": "noop"}
+    if defect == "composed_review":
+        pytest.importorskip("claude_agent_sdk")
+        modes["claude"] = "noop"
+    pools = {IMPLEMENT: ("codex",), REVIEW: ("claude",)} if "claude" in modes else None
+    rig = Rig(tmp_path, modes, pools=pools)
+    binaries = _provider_executables(tmp_path / "synthetic", list(modes))
+    binary = Path(binaries["codex"])
+    binary = binary.rename(binary.with_name("codex.exe"))
+    adapter = providers.RuntimeCommandAdapter("codex", (str(binary), "app-server", "--stdio"))
+    rig.pool.adapters["codex"] = adapter
+    bind_inputs(monkeypatch, rig)
+    home = (tmp_path / "governed-home").resolve()
+    home.mkdir()
+    config = (
+        'model = "synthetic-model"\nmodel_provider = "openai"\ndefault_permissions = "stage-profile"\n'
+        '[windows]\nsandbox = "mxc"\n[analytics]\nenabled = false\n'
+        '[permissions.stage-profile.filesystem]\n":minimal" = "read"\n'
+        + json.dumps(str(home)) + ' = "deny"\n'
+        '[permissions.stage-profile.filesystem.":workspace_roots"]\n"." = "write"\n'
+        '[permissions.stage-profile.network]\nenabled = false\n'
+    ).encode()
+    (home / "config.toml").write_bytes(config)
+    if defect != "no_startup":
+        expected = CanonicalProviderIdentity.from_verified_channel("openai", "synthetic-actor", "synthetic-account")
+        _dispatch_receipt(rig.store, adapter, codex_startup={
+            "home": str(home), "config_sha256": hashlib.sha256(config).hexdigest(),
+            "account_reference": expected.account_reference, "model": "synthetic-model", "profile": "stage-profile",
+        })
+    server = tmp_path / "server.py"
+    server.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "for line in sys.stdin:\n"
+        "    frame = json.loads(line)\n"
+        "    method = frame['method']\n"
+        "    if method == 'initialized':\n        continue\n"
+        "    if method == 'initialize':\n        result = {}\n"
+        "    elif method == 'account/read':\n"
+        "        assert frame['params'] == {'refreshToken': False}\n"
+        "        result = {'account': {'type': 'chatgpt'}, 'requiresOpenaiAuth': True, 'userId': 'synthetic-actor',\n"
+        "                  'workspaceRouting': {'chatgptAccountId': sys.argv[1], 'backendOrigin': 'https://chatgpt.com',\n"
+        "                                       'accountRoutingOverride': 'NO_CONSTRAINT'}}\n"
+        "    elif method == 'config/read':\n"
+        "        result = {'config': {'model': 'synthetic-model', 'model_provider': 'openai'}}\n"
+        "    elif method == 'thread/start':\n"
+        "        assert sys.argv[1] == 'synthetic-account' and frame['params']['permissions'] == 'stage-profile'\n"
+        "        workspace = Path(frame['params']['cwd'])\n"
+        "        result = {'cwd': str(workspace), 'model': 'synthetic-model', 'modelProvider': 'openai',\n"
+        "                  'approvalPolicy': 'never', 'thread': {'id': 'thread-1'},\n"
+        "                  'sandbox': {'type': 'workspaceWrite', 'networkAccess': False},\n"
+        "                  'activePermissionProfile': {'id': 'stage-profile'}}\n"
+        "    elif method == 'turn/start':\n"
+        "        (workspace / 'docs' / 'a.md').write_text('synthetic candidate\\n', encoding='utf-8')\n"
+        "        result = {'turn': {'id': 'turn-1'}}\n"
+        "    else:\n        raise AssertionError(method)\n"
+        "    print(json.dumps({'id': frame['id'], 'result': result}), flush=True)\n"
+        "    if method == 'turn/start':\n"
+        "        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': 'thread-1', 'turn': {\n"
+        "                    'id': 'turn-1', 'status': 'completed',\n"
+        "                    'items': [{'type': 'agentMessage', 'text': 'synthetic result'}]}}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    launch = providers._launch_provider_process
+    starts = []
+
+    if defect == "composed_review":
+        import shutil
+        from test_provider_claude_startup import make_synthetic_claude_reviewer
+        from test_review_operation_dispatch import bind_review_inputs
+
+        from stagemesh.provider_claude_startup import CLAUDE_OWNED_REVIEW_ARGS, PINNED_CLAUDE_AGENT_SDK
+        from stagemesh.provider_identity_receipts import BOUND_REVIEW_RESULT
+
+        claude_binary = Path(binaries["claude"])
+        claude_binary = claude_binary.rename(claude_binary.with_name("claude.exe"))
+        claude = providers.RuntimeCommandAdapter("claude", (str(claude_binary), *CLAUDE_OWNED_REVIEW_ARGS),
+                                                frozenset({"review"}))
+        rig.pool.adapters["claude"] = claude
+        bind_review_inputs(monkeypatch, rig)
+        from stagemesh import provider_review_operations
+
+        monkeypatch.setattr(provider_operations, "current_review_inputs", provider_review_operations.current_review_inputs)
+        claude_server = make_synthetic_claude_reviewer(tmp_path)
+        claude_home = (tmp_path / "claude-home").resolve()
+        claude_home.mkdir()
+        settings = b'{"disableAllHooks":true}'
+        (claude_home / "settings.json").write_bytes(settings)
+        whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+        worker_sid = subprocess.check_output([str(whoami), "/user", "/fo", "csv", "/nh"]).strip().rsplit(b",", 1)[-1].strip(b'"')
+        expected_review = CanonicalProviderIdentity.from_verified_channel("anthropic", "review-account", "review-account")
+        _dispatch_receipt(rig.store, claude, claude_startup={
+            "home": str(claude_home), "config_sha256": hashlib.sha256(settings).hexdigest(),
+            "account_reference": expected_review.account_reference, "model": "synthetic-model",
+            "sdk_version": PINNED_CLAUDE_AGENT_SDK, "worker_sid_sha256": hashlib.sha256(worker_sid).hexdigest(),
+            "isolation": "dedicated_windows_worker", "subscription": "claude.ai:firstParty",
+        })
+        _dispatch_receipt(rig.store, adapter, codex_startup={
+            "home": str(home), "config_sha256": hashlib.sha256(config).hexdigest(),
+            "account_reference": expected.account_reference, "model": "synthetic-model", "profile": "stage-profile",
+        })
+
+        def clone_exact(source, review, candidate):
+            review.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=review, check=True, capture_output=True)
+            shutil.copytree(source / ".git" / "objects", review / ".git" / "objects", dirs_exist_ok=True)
+            subprocess.run(["git", "checkout", "--detach", candidate], cwd=review, check=True, capture_output=True)
+
+        monkeypatch.setattr(providers, "_prepare_review_checkout", clone_exact)
+        mkdtemp = providers.tempfile.mkdtemp
+
+        def short_review_dir(*args, **kwargs):
+            if kwargs.get("prefix") == "stagemesh-review-":
+                kwargs["dir"] = tmp_path
+            return mkdtemp(*args, **kwargs)
+
+        monkeypatch.setattr(providers.tempfile, "mkdtemp", short_review_dir)
+
+    def launch_synthetic(argv, workspace, **kwargs):
+        if defect == "composed_review" and argv[0] == str(claude_binary):
+            assert kwargs["env"]["CLAUDE_CONFIG_DIR"] == str(claude_home)
+            assert kwargs["cwd"] != workspace and not any(kwargs["cwd"].iterdir())
+            assert [argv[argv.index("--tools") + 1], argv[argv.index("--setting-sources") + 1]] == ["", ""]
+            assert len(list(rig.store.task_audit_events(COMMAND_READINESS, TASK))) == 2
+            starts.append(argv)
+            session = argv[argv.index("--session-id") + 1]
+            return launch([str(claude_binary), "-I", str(claude_server), session, "+synthetic candidate"], workspace, **kwargs)
+        assert argv == [str(binary), "app-server", "--stdio"]
+        assert kwargs["env"]["CODEX_HOME"] == str(home)
+        assert kwargs["cwd"] != workspace and not any(kwargs["cwd"].iterdir())
+        assert list(rig.store.task_audit_events(COMMAND_READINESS, TASK))
+        starts.append(argv)
+        account = "different-account" if defect == "account_mismatch" else "synthetic-account"
+        return launch([str(binary), "-I", str(server), account], workspace, **kwargs)
+
+    monkeypatch.setattr(providers, "_launch_provider_process", launch_synthetic)
+    try:
+        rig.tick(4 if defect == "composed_review" else 2)
+        terminals = [row for row in provider_operations._history(rig.store) if row["event"] == "terminal"]
+        if defect == "composed_review":
+            assert len(starts) == 2, rig.text()
+            assert [row["status"] for row in terminals] == ["SUCCEEDED", "SUCCEEDED"]
+            assert rig.review_payload()["review_verdict"] == "PASS"
+            proofs = [json.loads(row[0]) for row in rig.store.conn.execute(
+                "SELECT payload FROM audit_events WHERE event_type=?", (BOUND_REVIEW_RESULT,),
+            )]
+            assert len(proofs) == 1
+            assert proofs[0]["intent_digest"] == terminals[1]["intent_digest"]
+            assert proofs[0]["candidate_sha"] == rig.store.latest_candidate(TASK)["sha"]
+            return
+        assert len(starts) == (0 if defect == "no_startup" else 1)
+        assert len(terminals) == 1
+        if defect is None:
+            candidate = rig.store.latest_candidate(TASK)
+            assert candidate and terminals[0]["candidate_sha"] == candidate["sha"]
+        else:
+            assert rig.store.latest_candidate(TASK) is None
+            assert terminals[0]["status"] == ("NOT_STARTED" if defect == "no_startup" else "FAILED")
     finally:
         rig.store.close()
 

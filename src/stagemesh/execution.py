@@ -11,6 +11,8 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from typing import TypeVar, cast
 
 from .attribution import attribution_for_worker
 from .audit import record_audit
@@ -21,7 +23,12 @@ from .efficiency import provider_budget_refusal
 from .git import GitWorkspace
 from .git_identity import provider_environment
 from .persistence import Store
-from .process_identity import classify_process, owner_execution_fields, popen_identity, process_identity
+from .process_identity import (
+    classify_process,
+    owner_execution_fields,
+    popen_identity,
+    process_identity,
+)
 from .queue_control import OperatorStopRequested, QueueStopControl, current_provider_stop
 from .redaction import sanitize_provider_output
 from .remediation import (
@@ -285,7 +292,64 @@ def retain_provider_cleanup(store: Store, task_ids: set[str], identity: ProcessI
     return retained
 
 
-def communicate_bounded(proc: subprocess.Popen[str], input_text: str, timeout: float) -> tuple[str, str, bool]:
+_OwnerResult = TypeVar("_OwnerResult")
+
+
+class ProviderOwnerBoundary:
+    """Run protocol callbacks on the thread that owns the durable Store."""
+
+    def __init__(self, deadline: float) -> None:
+        self._pending: SimpleQueue[tuple[Callable[[], object], Future[object]]] = SimpleQueue()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._deadline = deadline
+
+    def require_turn_writable(self) -> None:
+        with self._lock:
+            if self._closed or time.monotonic() >= self._deadline:
+                raise OperatorStopRequested("provider protocol ownership closed")
+
+    def on_owner_thread(self, callback: Callable[[], _OwnerResult]) -> _OwnerResult:
+        future: Future[object] = Future()
+        with self._lock:
+            if self._closed:
+                raise OperatorStopRequested("provider protocol ownership closed")
+            self._pending.put((callback, future))
+        result = future.result()
+        self.require_turn_writable()
+        return cast(_OwnerResult, result)
+
+    def service(self, require_current: Callable[[], None]) -> None:
+        try:
+            callback, future = self._pending.get_nowait()
+        except Empty:
+            return
+        try:
+            require_current()
+            result = callback()
+            require_current()
+            future.set_result(result)
+        except BaseException as exc:  # noqa: BLE001 -- transfer failure to the owned protocol worker
+            future.set_exception(exc)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            while not self._pending.empty():
+                _callback, future = self._pending.get_nowait()
+                future.cancel()
+
+
+ProviderExchange = Callable[[subprocess.Popen[str], str, ProviderOwnerBoundary], tuple[str, str]]
+
+
+class ProviderProtocolRefusal(RuntimeError):
+    """A protocol rejected the turn. Only confirmed cleanup makes it terminal."""
+
+
+def communicate_bounded(
+    proc: subprocess.Popen[str], input_text: str, timeout: float, *, exchange: ProviderExchange | None = None,
+) -> tuple[str, str, bool]:
     """Run proc to completion, killing its process tree if it exceeds `timeout`. Returns (stdout, stderr, timed_out).
 
     Every provider subprocess goes through here, so an interrupted run can find and kill all of them
@@ -299,7 +363,13 @@ def communicate_bounded(proc: subprocess.Popen[str], input_text: str, timeout: f
         _ACTIVE_PROVIDER_PROCESSES.add(proc)
         _ACTIVE_PROVIDER_SCOPES[proc] = scope
     try:
-        return _communicate_bounded(proc, input_text, timeout, control)
+        if exchange is None:
+            return _communicate_bounded(proc, input_text, timeout, control)
+        boundary = ProviderOwnerBoundary(time.monotonic() + timeout)
+        try:
+            return _communicate_bounded(proc, input_text, timeout, control, exchange=exchange, boundary=boundary)
+        finally:
+            boundary.close()
     except OperatorStopRequested as exc:
         if not exc.cleanup_complete and isinstance(control, QueueStopControl) and control.task_id is not None:
             try:
@@ -322,24 +392,36 @@ STOP_CLEANUP_SECONDS = 5.0
 
 def _communicate_bounded(
     proc: subprocess.Popen[str], input_text: str, timeout: float, control: QueueStopControl | None = None,
+    *, exchange: ProviderExchange | None = None, boundary: ProviderOwnerBoundary | None = None,
 ) -> tuple[str, str, bool]:
     identity = popen_identity(proc)
+    deadline = boundary._deadline if boundary is not None else time.monotonic() + timeout
     done = threading.Event()
     outputs, failures = [], []
 
     def communicate():
         try:
-            outputs.append(proc.communicate(input=input_text))
+            if exchange is not None and boundary is not None:
+                outputs.append(exchange(proc, input_text, boundary))
+            else:
+                outputs.append(proc.communicate(input=input_text))
         except BaseException as exc:  # noqa: BLE001 -- transport failures cannot silently become a provider verdict
             failures.append(exc)
         finally:
             done.set()
 
+    def require_current() -> None:
+        assert boundary is not None
+        boundary.require_turn_writable()
+        latest = control.poll() if control is not None else None
+        if latest and latest["terminate_running"]:
+            boundary.close()
+            raise OperatorStopRequested(str(latest.get("reason") or "operator stop"))
+
     # Windows may block inside the stdin write before communicate's own timeout.
     # The caller enforces the deadline independently and retains ownership if I/O cannot be reaped.
     worker = threading.Thread(target=communicate, name=f"provider-io-{proc.pid}", daemon=True)
     worker.start()
-    deadline = time.monotonic() + timeout
     cleanup_deadline = None
     timed_out, termination_attempted, termination_confirmed = False, False, False
     identity_unverified_reported = False
@@ -364,7 +446,8 @@ def _communicate_bounded(
                     pass  # pending proof is uncertainty, never completion
                 root_running = proc.poll() is None
             cleanup_unconfirmed = (termination_attempted or external is not None) and not (termination_confirmed or external_confirmed)
-            if worker.is_alive() or failures or root_running or cleanup_unconfirmed:
+            refused = failures[0] if failures and isinstance(failures[0], ProviderProtocolRefusal) else None
+            if worker.is_alive() or (failures and refused is None) or root_running or cleanup_unconfirmed:
                 raise OperatorStopRequested(
                     "provider cleanup incomplete; execution ownership retained for recovery",
                     cleanup_complete=False, monitor_failed=monitor_failure is not None,
@@ -375,9 +458,16 @@ def _communicate_bounded(
                 )
             if stop and stop["terminate_running"]:
                 raise OperatorStopRequested(str(stop.get("reason") or "operator stop"))
+            if refused is not None:
+                raise refused
             stdout, stderr = outputs[0]
             return stdout, stderr, timed_out
         timed_out = timed_out or time.monotonic() >= deadline
+        if boundary is not None:
+            if timed_out or monitor_failure is not None or (stop and stop["terminate_running"]):
+                boundary.close()
+            else:
+                boundary.service(require_current)
         if timed_out or monitor_failure is not None or (stop and stop["terminate_running"]):
             if cleanup_deadline is None:
                 cleanup_deadline = time.monotonic() + STOP_CLEANUP_SECONDS

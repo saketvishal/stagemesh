@@ -5,20 +5,25 @@ is a valid stage result. Neither provider prose nor argv selects a logical role.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextvars import ContextVar, Token
-from dataclasses import dataclass
-from dataclasses import replace
 import json
 import time
 import uuid
+from collections.abc import Callable
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .domain import ExecutionStatus
 from .persistence import Store
 from .provider_operations import (
-    DispatchIntent, JsonObject, OperationRefusal, cancel_unstarted,
-    OperationInputs, current_review_inputs, finish_attempt, reserve_attempt,
+    DispatchIntent,
+    JsonObject,
+    OperationInputs,
+    OperationRefusal,
+    cancel_unstarted,
+    current_review_inputs,
+    finish_attempt,
+    reserve_attempt,
 )
 from .review_identity import require_independent_implementation_lineage
 
@@ -33,6 +38,7 @@ class ReviewDispatch:
     pending: DispatchIntent | None = None
     cleanup_confirmed: bool = False
     lifecycle_execution_id: str | None = None
+    requires_claude_terminal_proof: bool = False
 
 
 _current: ContextVar[ReviewDispatch | None] = ContextVar('review_dispatch_operation', default=None)
@@ -120,9 +126,19 @@ def cancel_review_start(result: str) -> None:
     if scope is not None and scope.pending is not None:
         cancel_unstarted(scope.store, scope.pending, result=result)
         scope.pending = None
+        scope.requires_claude_terminal_proof = False
 
 
-def finish_review(*, success: bool, reason: str | None = None, publish: Callable[[], None] | None = None) -> None:
+def require_claude_terminal_proof(intent: DispatchIntent) -> None:
+    """Mark the owned Claude handshake before any child is started."""
+    scope = _current.get()
+    if scope is None or scope.pending != intent:
+        raise OperationRefusal("operation_review_context_missing")
+    scope.requires_claude_terminal_proof = True
+
+
+def finish_review(*, success: bool, reason: str | None = None, publish: Callable[[], None] | None = None,
+                  result_digest: str | None = None) -> None:
     scope = _current.get()
     if scope is None or scope.pending is None:
         if publish is not None:
@@ -131,8 +147,21 @@ def finish_review(*, success: bool, reason: str | None = None, publish: Callable
     status = ExecutionStatus.SUCCEEDED if success else ExecutionStatus.FAILED
     if not scope.cleanup_confirmed:
         status = ExecutionStatus.UNKNOWN
-    finish_attempt(scope.store, scope.pending, status, result=reason if status != ExecutionStatus.UNKNOWN else 'review_cleanup_unconfirmed', publish=publish)
+    intent = scope.pending
+
+    def publish_bound_review() -> None:
+        if status == ExecutionStatus.SUCCEEDED:
+            from .provider_identity_receipts import require_bound_approval_result
+
+            require_bound_approval_result(scope.store, intent, project=scope.project, result_digest=result_digest,
+                                          handshake_required=scope.requires_claude_terminal_proof)
+        if publish is not None:
+            publish()
+
+    finish_attempt(scope.store, intent, status, result=reason if status != ExecutionStatus.UNKNOWN else 'review_cleanup_unconfirmed',
+                   publish=publish_bound_review if status == ExecutionStatus.SUCCEEDED else publish)
     scope.pending = None
+    scope.requires_claude_terminal_proof = False
 
 
 REPAIR_EVENT = 'provider.review_repair_authorized'

@@ -77,6 +77,11 @@ def test_unknown_tier_classification_fails_closed() -> None:
         validate_catalog([fake_test], allow_uncollected_catalog_entries=True)
 
 
+def test_governed_provider_handshake_tests_are_registered() -> None:
+    assert FILE_TIER_MAP["tests/test_provider_claude_startup.py"] == TestTier.INTEGRATION_PROCESS
+    assert FILE_TIER_MAP["tests/test_provider_codex_app_server.py"] == TestTier.NATIVE_PLATFORM
+
+
 def test_lane_subprocesses_use_interrupt_isolated_process_groups() -> None:
     kwargs = _popen_session_kwargs()
     if platform.system() == "Windows":
@@ -595,7 +600,7 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 246
+    assert len(FILE_TIER_MAP) == 248
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
     assert FILE_TIER_MAP["tests/test_workload_preflight.py"] is TestTier.INTEGRATION_PROCESS
 

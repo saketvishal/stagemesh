@@ -1034,6 +1034,7 @@ class Reviewer:
                     )
                 )
 
+            classified_result_digest: str | None = None
             try:
                 bound = contract_for_candidate(store, task_id, candidate_sha, project)
                 contract = bound.contract
@@ -1276,6 +1277,11 @@ class Reviewer:
                             verdict = ReviewVerdict(VERDICT_REVIEW_INCOMPLETE, reason="review_role_identity_unavailable", provider_failure=True)
                         if verdict.kind == VERDICT_REVIEW_INCOMPLETE:
                             provider_review_operations.finish_review(success=False, reason=verdict.reason)
+                            classified_result_digest = None
+                        elif isinstance(response, str):
+                            from .provider_claude_startup import exact_review_result_digest
+
+                            classified_result_digest = exact_review_result_digest(response)
                         if not getattr(adapter, "records_provider_calls", False):
                             record_provider_call(
                                 store, task_id=task_id, purpose="review", provider=str(final_provider), candidate_sha=candidate_sha,
@@ -1413,13 +1419,15 @@ class Reviewer:
                         review_evidence_id=failed_id,
                     )
                     finish_running(ExecutionStatus.FAILED, actor=reviewer_provider, result="findings")
-                provider_review_operations.finish_review(success=True, publish=publish_findings)
+                provider_review_operations.finish_review(success=True, publish=publish_findings,
+                                                         result_digest=classified_result_digest)
                 return EvidenceStatus.FAILED
             def publish_pass() -> None:
                 review_id = store.add_evidence(task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload)
                 _resolve_classified_prose_failures(store, task_id, candidate_sha, review_payload, review_id)
                 finish_running(ExecutionStatus.SUCCEEDED, actor=reviewer_provider)
-            provider_review_operations.finish_review(success=True, publish=publish_pass)
+            provider_review_operations.finish_review(success=True, publish=publish_pass,
+                                                     result_digest=classified_result_digest)
             return EvidenceStatus.PASSED
         except BaseException as exc:
             provider_review_operations.finish_review(success=False, reason="review_interrupted")

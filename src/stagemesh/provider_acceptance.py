@@ -112,6 +112,7 @@ class _ProviderCommandIdentity:
     executable: str
     launch_executable: str
     linux_script_interpreter: str | None
+    executable_sha256: str
 
 
 def provider_command_fingerprint(adapter: object, capability: str, *, launch_cwd: Path | None = None) -> str | None:
@@ -152,7 +153,8 @@ def _provider_command_identity(adapter: object, capability: str, launch_cwd: Pat
         identity["linux_script_interpreter"] = str(interpreter)
         identity["linux_script_interpreter_sha256"] = interpreter_digest
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return _ProviderCommandIdentity(fingerprint, resolved, launch_path, str(interpreter) if interpreter is not None else None)
+    return _ProviderCommandIdentity(fingerprint, resolved, launch_path, str(interpreter) if interpreter is not None else None,
+                                    executable_digest)
 
 
 def _linux_direct_script_interpreter(path: Path) -> Path | None:
@@ -244,10 +246,15 @@ def require_dispatch_readiness(
     result = {"version": 1, "provider": provider, "capability": capability,
               "command_fingerprint": identity.fingerprint, "acceptance_digest": hashlib.sha256(encoded.encode()).hexdigest(),
               "executable": identity.executable, "launch_executable": identity.launch_executable,
+              "executable_sha256": identity.executable_sha256,
               "checked_at": payload["checked_at"], "qualified_at": now, "ttl_seconds": ttl,
               "status": "PASS", "permission": "NOT_VERIFIED", "session": "NOT_VERIFIED", "usage": "NOT_VERIFIED"}
     if identity.linux_script_interpreter is not None:
         result["linux_script_interpreter"] = identity.linux_script_interpreter
+    if provider == "codex" and capability == "code" and "codex_startup" in payload:
+        result["codex_startup"] = payload["codex_startup"]
+    if provider == "claude" and capability == "review" and "claude_startup" in payload:
+        result["claude_startup"] = payload["claude_startup"]
     return result
 
 
@@ -273,10 +280,14 @@ def _dispatch_acceptance_payload(store: Store, provider: str) -> dict[str, Any] 
 
 def record_dispatch_qualification(
     store: Store, intent: Any, *, adapter: object, capability: str,
-    ttl_seconds: float | None = None, launch_cwd: Path | None = None,
+    ttl_seconds: float | None = None, launch_cwd: Path | None = None, command_only: bool = False,
 ) -> dict[str, Any]:
     """Revalidate and bind readiness to a durable, still-unstarted operation intent."""
     from . import provider_operations as operations
+    from .provider_identity_receipts import (
+        COMMAND_READINESS,
+        require_no_prior_dispatch_qualification,
+    )
     from .review_identity import command_digest, require_independent_implementation_lineage
 
     with store.conn.atomic():
@@ -286,7 +297,10 @@ def record_dispatch_qualification(
         expected = "code" if role == "IMPLEMENT" else "review" if role in {"REVIEW_NORMAL", "REVIEW_ADVERSE"} else None
         if capability != expected or any(row.get("intent_digest") == intent.intent_digest for row in history):
             raise operations.OperationRefusal("provider_qualification_intent_invalid")
+        require_no_prior_dispatch_qualification(store, intent.intent_digest)
         provider = reserved["command"]["provider"]
+        if provider in {"codex", "claude"} and not command_only:
+            raise operations.OperationRefusal("provider_canonical_handshake_required")
         proof = require_dispatch_readiness(store, provider, capability, adapter=adapter,
                                           ttl_seconds=ttl_seconds, launch_cwd=launch_cwd)
         command_for = getattr(adapter, "command_for", None)
@@ -305,7 +319,7 @@ def record_dispatch_qualification(
                    "operation_digest": intent.operation_digest, "command": reserved["command"],
                    "implementation_identity": independence}
         payload["receipt_digest"] = operations._digest(payload)
-        store.add_audit_event("provider.dispatch_qualification", payload)
+        store.add_audit_event(COMMAND_READINESS if command_only else "provider.dispatch_qualification", payload)
         return payload
 
 
