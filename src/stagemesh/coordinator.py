@@ -171,6 +171,8 @@ def retained_stage_identity(store: Store, task_id: str) -> tuple[str, str] | Non
 
 
 class Coordinator:
+    retained_stage: tuple[str, str] | None = None
+
     def __init__(
         self,
         store: Store,
@@ -208,7 +210,6 @@ class Coordinator:
         self.remediation_policy = remediation_policy or RemediationPolicy()
         self.target = target
         self.required_label: str | None = None  # the run's --label selector, enforced again at actual stage admission
-        self.retained_stage: tuple[str, str] | None = None
         self.adverse_policy = adverse_policy
         self.adverse_override: dict[str, str] | None = None
         self.last_adverse_block: tuple[str, ...] | None = None
