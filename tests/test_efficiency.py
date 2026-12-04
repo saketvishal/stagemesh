@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -38,6 +39,7 @@ from stagemesh.efficiency import (
     equivalent_failure_streak,
     extract_usage,
     failure_class,
+    format_efficiency,
     import_operator_observation,
     provider_calls,
     record_provider_call,
@@ -152,6 +154,73 @@ def test_operator_observations_preserve_exact_amount_within_file_bound(observati
     assert enter(original)[0] == 0
     (item,) = report()[1]["operator_observations"]["entries"]
     assert item["observation"]["value"]["amount"] == amount
+
+
+def _billing_observation(number: int, kind: str, **overrides) -> dict:
+    value = {"amount": "34.56789", "period_start": "2026-01-01", "period_end": "2026-02-01"}
+    value.update({"currency": "USD"} if kind == "api_billed_amount" else {"unit": "credits"})
+    return _observation(
+        number, kind=kind, observed_at="2026-02-01T00:00:00Z", value=value, **overrides,
+    )
+
+
+def test_operator_billing_observations_remain_separate_from_reported_costs(observation_cli) -> None:
+    project, _config, report, enter = observation_cli
+    billed = _billing_observation(2, "api_billed_amount")
+    credits = _billing_observation(3, "purchased_credit_usage")
+    credits["value"]["amount"] = "0"
+    for observation in (_observation(), billed, credits):
+        assert enter(observation) == (0, {"status": "IMPORTED"})
+    assert enter(credits) == (0, {"status": "ALREADY_IMPORTED"})
+    with closing(Store(cli_module.db_path(project))) as store:
+        store.upsert_task("synthetic task", source_id="synthetic")
+        record_provider_call(
+            store, task_id="synthetic", purpose="implementation", provider="fixture", outcome="succeeded",
+            duration_seconds=1, usage=Usage(cost_amount="0.05", cost_currency="USD"),
+        )
+
+    result = report("--allocate-subscriptions")[1]
+    rows = {item["kind"]: item["observation"] for item in result["operator_observations"]["entries"]}
+    for statement in (billed, credits):
+        assert rows[statement["kind"]] == {
+            **statement, "provenance": "OPERATOR_INPUT",
+            "source": {"provenance": "BILLING_STATEMENT", "authenticated": False},
+        }
+    assert rows["subscription_spend"] == {**_observation(), "provenance": "OPERATOR_INPUT"}
+    assert result["totals"]["usage"]["costs"] == [{"amount": "0.05", "currency": "USD"}]
+    assert result["subscription_allocation"]["entries"] == []
+    assert "operator_observations" not in report("--task", "synthetic")[1]
+    output = "\n".join(format_efficiency(result))
+    assert "API billed amount 34.56789 USD" in output
+    assert "purchased credits used 0 credits" in output
+    assert "BILLING_STATEMENT, unauthenticated" in output
+    assert "cost (provider-reported): 0.05 USD" in output
+
+
+@pytest.mark.parametrize("kind", ("api_billed_amount", "purchased_credit_usage"))
+def test_statement_period_and_supersession_are_validated_per_kind(observation_cli, kind) -> None:
+    _project, config, report, enter = observation_cli
+    original = _billing_observation(1, kind)
+    assert enter(original)[0] == 0
+    overlap = _billing_observation(2, kind)
+    overlap["value"]["period_start"] = "2026-01-15"
+    assert enter(overlap)[1]["code"] == "OVERLAPPING_PERIOD"
+    future_period = _billing_observation(3, kind)
+    future_period["value"]["period_end"] = "2026-02-02"
+    assert enter(future_period)[1]["code"] == "INVALID_PERIOD"
+    wrong_kind = "purchased_credit_usage" if kind == "api_billed_amount" else "api_billed_amount"
+    assert enter(_billing_observation(4, wrong_kind, supersedes=original["entry_id"]))[1]["code"] == "INVALID_SUPERSESSION"
+    correction = _billing_observation(5, kind, supersedes=original["entry_id"])
+    correction["value"]["amount"] = "19.25"
+    assert enter(correction)[0] == 0
+    private = _billing_observation(6, kind)
+    private["value"]["account_id"] = "private account identifiers do not belong in receipts"
+    assert enter(private) == (1, {"status": "REJECTED", "code": "INVALID_FIELDS"})
+    (row,) = report()[1]["operator_observations"]["entries"]
+    assert row["observation"]["entry_id"] == correction["entry_id"]
+    config.write_text('{"providers": {}}', encoding="utf-8")
+    (row,) = report()[1]["operator_observations"]["entries"]
+    assert row["state"] == "UNKNOWN" and row["observation"] is None
 
 
 @pytest.mark.parametrize(
@@ -1635,6 +1704,8 @@ def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkey
             _observation(3, value={**original["value"], "period_start": "2026-02-01", "period_end": "2026-03-01"}),
             _observation(4, value={**original["value"], "period_start": "2026-03-01", "period_end": "2026-04-01"}),
             _observation(5, value={**original["value"], "period_start": "2099-01-01", "period_end": "2100-01-01"}),
+            _billing_observation(6, "api_billed_amount"),
+            _billing_observation(7, "purchased_credit_usage"),
         ]:
             path.write_text(json.dumps(receipt), encoding="utf-8")
             assert import_operator_observation(store, path, providers) == "IMPORTED"

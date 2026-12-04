@@ -109,6 +109,7 @@ class _ConfigEdit:
         *,
         validate: Callable[[Path], object] | None = None,
         before_replace: Callable[[], None] | None = None,
+        final_check: Callable[[], None] | None = None,
         backup: bool = False,
         sort_keys: bool = False,
     ) -> tuple[bool, Path | None]:
@@ -128,6 +129,9 @@ class _ConfigEdit:
                 if before_replace is not None:
                     before_replace()
                     # The guard can take time to hash the executable. Recheck the config immediately before publishing.
+                    self._check_original_identity()
+                if final_check is not None:
+                    final_check()
                     self._check_original_identity()
                 os.replace(temporary, self.path)
             except (OSError, ValueError):

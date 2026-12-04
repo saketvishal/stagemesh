@@ -6,21 +6,35 @@ import hashlib
 import json
 import shlex
 import shutil
+import stat
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 from .config import ProviderSpec, load_config
-from .config_edit import ConfigConflictError, ConfigSnapshot, edit_config, read_config_snapshot
-from .provider_acceptance import provider_command_fingerprint
+from .config_edit import (
+    ConfigConflictError,
+    ConfigSnapshot,
+    _file_identity,
+    edit_config,
+    read_config_snapshot,
+)
+from .provider_acceptance import _linux_direct_script_interpreter, provider_command_fingerprint
 from .provider_authorization import denial, pinned_model, program_name
 from .provider_models import safe_model_id
 from .providers import (
-    RuntimeCommandAdapter, _command_and_input, _set_command_option, adapters_from_config, resolve_executable,
+    RuntimeCommandAdapter,
+    _command_and_input,
+    _set_command_option,
+    adapters_from_config,
+    resolve_executable,
 )
 
 _STAGE_COMMANDS = {"IMPLEMENT": ("implement_command", "code"), "REVIEW": ("review_command", "review")}
 _CODEX_FLAGS = {"--approve-for-me", "--ignore-user-config", "--ephemeral", "--json", "--skip-git-repo-check"}
+_CommandFiles = tuple[tuple[str, tuple[int, ...]], ...]
+_StageIdentity = tuple[tuple[str, ...], str, _CommandFiles]
 
 
 class _PinError(ValueError):
@@ -33,8 +47,7 @@ class _PinPlan:
     key: str
     command: tuple[str, ...]
     proposed_adapter: RuntimeCommandAdapter
-    effective: tuple[str, ...]
-    fingerprint: str
+    identity: _StageIdentity
     old_model: str
     new_model: str
     revision: str
@@ -88,9 +101,9 @@ def _direct_executable(configured: str) -> Path | None:
     return path
 
 
-def _stage_identity(
+def _stage_command(
     adapter: RuntimeCommandAdapter, capability: str, project: Path, configured_executable: str,
-) -> tuple[tuple[str, ...], str]:
+) -> tuple[str, ...]:
     direct = _direct_executable(configured_executable)
     command = adapter.command_for(capability)
     if direct is not None:
@@ -104,11 +117,34 @@ def _stage_identity(
     bound = (resolved, *command[1:])
     if denial(adapter.name, bound, adapter.allowed_at_build, unattended=True, project=project):
         raise _PinError("PROVIDER_NOT_AUTHORIZED")
+    return bound
+
+
+def _command_files(command: tuple[str, ...]) -> _CommandFiles:
+    try:
+        executable = Path(command[0]).resolve(strict=True)
+        executable_stat = executable.stat()
+        if not stat.S_ISREG(executable_stat.st_mode):
+            raise OSError("provider executable must be a regular file")
+        files = ((str(executable), _file_identity(executable_stat)),)
+        interpreter = _linux_direct_script_interpreter(executable) if sys.platform == "linux" else None
+        if interpreter is not None:
+            files += ((str(interpreter), _file_identity(interpreter.stat())),)
+        return files
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _PinError("EXECUTABLE_IDENTITY_UNVERIFIED") from exc
+
+
+def _stage_identity(
+    adapter: RuntimeCommandAdapter, capability: str, project: Path, configured_executable: str,
+) -> _StageIdentity:
+    bound = _stage_command(adapter, capability, project, configured_executable)
+    files = _command_files(bound)
     # With an absolute executable the existing fingerprint never needs to infer a suffix from an absolute bare name.
     fingerprint = provider_command_fingerprint(SimpleNamespace(command=bound), capability, launch_cwd=project)
-    if not isinstance(fingerprint, str):
+    if not isinstance(fingerprint, str) or _command_files(bound) != files:
         raise _PinError("EXECUTABLE_IDENTITY_UNVERIFIED")
-    return bound, fingerprint
+    return bound, fingerprint, files
 
 
 def _plan(
@@ -142,11 +178,11 @@ def _plan(
     current_identity = _stage_identity(adapter, capability, project, args[0])
     proposed_identity = _stage_identity(proposed, capability, project, updated[0])
     identity = (
-        "codex-stage-pin-v2", str(project), stage, snapshot.identity, hashlib.sha256(raw).hexdigest(),
+        "codex-stage-pin-v3", str(project), stage, snapshot.identity, hashlib.sha256(raw).hexdigest(),
         effective, current_identity, proposed_effective, proposed_identity,
     )
     revision = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
-    return _PinPlan(entry, key, updated, proposed, *proposed_identity, previous, model, revision)
+    return _PinPlan(entry, key, updated, proposed, proposed_identity, previous, model, revision)
 
 
 def _save(project: Path, path: Path, stage: str, model: str, revision: str) -> dict[str, object]:
@@ -160,8 +196,19 @@ def _save(project: Path, path: Path, stage: str, model: str, revision: str) -> d
         _, capability = _STAGE_COMMANDS[stage]
 
         def require_identity(adapter: RuntimeCommandAdapter) -> None:
-            command, fingerprint = _stage_identity(adapter, capability, project, plan.command[0])
-            if command != plan.effective or pinned_model(command) != model or fingerprint != plan.fingerprint:
+            identity = _stage_identity(adapter, capability, project, plan.command[0])
+            if identity != plan.identity:
+                raise ConfigConflictError("provider command changed during save")
+
+        def require_final_identity() -> None:
+            # Avoid hashing the full executable after the final config identity check.
+            expected_command, _, expected_files = plan.identity
+            try:
+                command = _stage_command(plan.proposed_adapter, capability, project, plan.command[0])
+                matches = command == expected_command and _command_files(command) == expected_files
+            except _PinError:
+                matches = False
+            if not matches:
                 raise ConfigConflictError("provider command changed during save")
 
         def validate(candidate: Path) -> None:
@@ -169,7 +216,12 @@ def _save(project: Path, path: Path, stage: str, model: str, revision: str) -> d
             _, adapter = _codex_adapter(project, candidate, capability)
             require_identity(adapter)
 
-        edit.write(validate=validate, before_replace=lambda: require_identity(plan.proposed_adapter), backup=True)
+        edit.write(
+            validate=validate,
+            before_replace=lambda: require_identity(plan.proposed_adapter),
+            final_check=require_final_identity,
+            backup=True,
+        )
     return plan.receipt(stage, "SAVED")
 
 

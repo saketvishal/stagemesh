@@ -240,7 +240,12 @@ def _validate_outcome(store: Store, value: JsonObject, intent: JsonObject) -> No
     if value['status'] == 'NOT_STARTED':
         from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION
 
+        planning_revoked = (
+            value['result'] in {'provider_not_authorized', 'planning_dispatch_authority_changed'}
+            and _input(intent['inputs']).role in {'PLANNER', 'CHALLENGER'}
+        )
         if (value['result'] not in {'provider_unavailable', 'agy_settings_unavailable'}
+                and not planning_revoked
                 and not (value['result'] == EXTERNAL_WORKSPACE_MUTATION and _workspace_binding_refused(store, intent))):
             raise ValueError('no-start reason invalid')
         if row['status'] != ExecutionStatus.FAILED or row['pid'] is not None or row['result'] != value['result'] or row['candidate_sha'] != value['candidate_sha']:
@@ -714,7 +719,7 @@ def _consumed_attempts(intents: list[JsonObject], records: list[JsonObject]) -> 
 
 
 def cancel_unstarted(store: Store, receipt: DispatchIntent, *, result: str) -> None:
-    """Only a launch failure proving that no provider started may refund a reservation."""
+    """Refund a reservation only when the caller can prove no provider was launched."""
     with store.conn.atomic():
         history = _history(store)
         intent = _intent(history, receipt)
