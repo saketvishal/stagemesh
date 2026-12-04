@@ -739,7 +739,8 @@ def test_process_bind_failure_reaps_child_and_preserves_unknown_outcome(tmp_path
 
 @pytest.mark.skipif(os.name != "nt", reason="the qualified app-server mode is native Windows")
 @pytest.mark.parametrize("defect", [
-    None, "no_startup", "config_override", "account_mismatch", "composed_review", "review_isolation_unverified",
+    None, "no_startup", "config_override", "sandbox_missing", "sandbox_weaker",
+    "account_mismatch", "composed_review", "review_isolation_unverified",
 ])
 def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_path, monkeypatch, defect):
     import hashlib
@@ -767,7 +768,7 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
     home.mkdir()
     config = (
         'model = "synthetic-model"\nmodel_provider = "openai"\ndefault_permissions = "stage-profile"\n'
-        '[analytics]\nenabled = false\n'
+        '[windows]\nsandbox = "mxc"\n[analytics]\nenabled = false\n'
         '[permissions.stage-profile.filesystem]\n":minimal" = "read"\n'
         + json.dumps(str(home)) + ' = "deny"\n'
         '[permissions.stage-profile.filesystem.":workspace_roots"]\n"." = "write"\n'
@@ -775,6 +776,10 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
     ).encode()
     if defect == "config_override":
         config = b'sandbox_mode = "danger-full-access"\n' + config
+    elif defect == "sandbox_missing":
+        config = config.replace(b'[windows]\nsandbox = "mxc"\n', b'')
+    elif defect == "sandbox_weaker":
+        config = config.replace(b'sandbox = "mxc"', b'sandbox = "unelevated"')
     (home / "config.toml").write_bytes(config)
     if defect != "no_startup":
         expected = CanonicalProviderIdentity.from_verified_channel("openai", "synthetic-actor", "synthetic-account")
@@ -908,7 +913,7 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
             assert proofs[0]["intent_digest"] == terminals[1]["intent_digest"]
             assert proofs[0]["candidate_sha"] == rig.store.latest_candidate(TASK)["sha"]
             return
-        refused_before_start = defect in {"no_startup", "config_override"}
+        refused_before_start = defect in {"no_startup", "config_override", "sandbox_missing", "sandbox_weaker"}
         assert len(starts) == (0 if refused_before_start else 1)
         assert len(terminals) == 1
         if defect is None:
