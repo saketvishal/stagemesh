@@ -1829,21 +1829,40 @@ def _provider_permission_denial(stdout: str, stderr: str) -> str | None:
 
 def _prepare_review_checkout(project: Path, review_path: Path, candidate_sha: str) -> str | None:
     review_path.mkdir(parents=True, exist_ok=True)
-    init = subprocess.run(["git", "init", "--quiet"], cwd=review_path, text=True, capture_output=True, check=False)
+    object_format = "sha256" if len(candidate_sha) == 64 else "sha1"
+    init = subprocess.run(["git", "init", "--quiet", f"--object-format={object_format}"],
+                          cwd=review_path, text=True, capture_output=True, check=False)
     if init.returncode != 0:
         detail = _bounded_process_output(init)
         return _review_infrastructure_failure("review workspace setup failed" + (f": {detail}" if detail else ""))
+    if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", candidate_sha) is None:
+        return _review_infrastructure_failure("review candidate revision is not an exact object ID")
 
-    # A sandboxed reviewer cannot read an alternate object directory outside
-    # its workspace. Import candidate history locally so diff/log remain usable.
-    imported = subprocess.run(
-        ["git", "-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags",
-         "--no-recurse-submodules", "--no-auto-maintenance", project.resolve().as_uri(), candidate_sha],
-        cwd=review_path, text=True, capture_output=True, check=False,
-    )
+    # Write a self-contained pack and index directly into the disposable checkout.
+    # Local fetch can start a shell to run upload-pack on restricted Windows hosts.
+    pack_prefix = review_path.resolve() / ".git" / "objects" / "pack" / "pack"
+    timeout = provider_timeout_seconds()
+    try:
+        imported = subprocess.run(
+            ["git", "--no-replace-objects", "pack-objects", "--missing=allow-any", "--revs", str(pack_prefix)],
+            input=f"{candidate_sha}\n".encode("ascii"), cwd=project, capture_output=True, check=False,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": ""}, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return _review_infrastructure_failure("review object import timed out")
     if imported.returncode != 0:
-        detail = _bounded_process_output(imported)
+        detail = " ".join(imported.stderr.decode("utf-8", errors="replace").split())[:MAX_EXECUTION_RESULT_CHARS]
         return _review_infrastructure_failure("review object import failed" + (f": {detail}" if detail else ""))
+    try:
+        connected = subprocess.run(
+            ["git", "fsck", "--full", "--no-dangling", candidate_sha], cwd=review_path,
+            text=True, capture_output=True, check=False, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return _review_infrastructure_failure("review object validation timed out")
+    if connected.returncode != 0:
+        detail = _bounded_process_output(connected)
+        return _review_infrastructure_failure("review object validation failed" + (f": {detail}" if detail else ""))
 
     # Reviewers must inspect the committed candidate bytes, not a platform-normalized
     # checkout shaped by the machine's global Git config.

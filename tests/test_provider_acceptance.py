@@ -427,7 +427,57 @@ def test_missing_tool_host_detection_ignores_ordinary_review_text():
     assert not _missing_provider_tool_host("failed to spawn code-mode host: access denied")
 
 
-def test_review_git_history_is_readable_without_source_object_access(tmp_path):
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_review_git_history_is_readable_without_source_object_access(tmp_path, monkeypatch, object_format):
+    from stagemesh.provider_acceptance import _manual_review_candidate, _prepare_smoke_project
+    from stagemesh.providers import _prepare_review_checkout
+
+    source = tmp_path / "source"
+    source.mkdir()
+    subprocess.run(["git", "init", "--quiet", f"--object-format={object_format}"], cwd=source, check=True)
+    _prepare_smoke_project(source)
+    candidate = _manual_review_candidate(source)
+    review = tmp_path / "review"
+    run = subprocess.run
+
+    def reject_shell_transport(args, **kwargs):
+        assert "fetch" not in args, "local fetch needs an upload-pack child shell"
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", reject_shell_transport)
+    assert _prepare_review_checkout(source, review, candidate) is None
+    assert not (review / ".git/objects/info/alternates").exists()
+    source.rename(tmp_path / "unavailable-source")
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=review, text=True).strip() == candidate
+    diff = subprocess.run(["git", "diff", "HEAD^", "HEAD", "--", "provider-smoke.txt"],
+                          cwd=review, capture_output=True, text=True, check=True)
+    assert "+after" in diff.stdout
+
+
+def test_review_checkout_refuses_a_timed_out_object_import(tmp_path, monkeypatch):
+    from stagemesh.providers import _prepare_review_checkout
+
+    run = subprocess.run
+
+    def interrupt_pack(args, **kwargs):
+        if "pack-objects" in args:
+            assert kwargs["timeout"] == 2.0
+            assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        assert "checkout" not in args
+        return run(args, **kwargs)
+
+    monkeypatch.setenv("STAGEMESH_PROVIDER_TIMEOUT_SECONDS", "2")
+    monkeypatch.setattr(subprocess, "run", interrupt_pack)
+    failure = _prepare_review_checkout(tmp_path, tmp_path / "review", "a" * 40)
+    assert failure is not None
+    assert json.loads(failure) == {"decision": "INFRASTRUCTURE_FAILURE", "reason": "review object import timed out"}
+
+
+@pytest.mark.parametrize("defect", ["missing", "corrupt"])
+def test_review_checkout_refuses_invalid_history_without_writing_source(tmp_path, defect):
+    import zlib
+
     from stagemesh.provider_acceptance import _manual_review_candidate, _prepare_smoke_project
     from stagemesh.providers import _prepare_review_checkout
 
@@ -435,13 +485,32 @@ def test_review_git_history_is_readable_without_source_object_access(tmp_path):
     source.mkdir()
     _prepare_smoke_project(source)
     candidate = _manual_review_candidate(source)
+    blob = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^:provider-smoke.txt"], cwd=source, text=True,
+    ).strip()
+    subprocess.run(["git", "config", "remote.origin.url", (tmp_path / "remote").as_uri()], cwd=source, check=True)
+    subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=source, check=True)
+    git_dir = source / ".git"
+    object_path = git_dir / "objects" / blob[:2] / blob[2:]
+    object_path.chmod(0o600)
+    if defect == "missing":
+        object_path.unlink()
+    else:
+        original = zlib.decompress(object_path.read_bytes())
+        changed = original.replace(b"before\n", b"broken\n").replace(b"before\r\n", b"broken\r\n")
+        assert changed != original
+        object_path.write_bytes(zlib.compress(changed))
+
+    def source_state():
+        return {path.relative_to(git_dir): path.read_bytes() for path in git_dir.rglob("*") if path.is_file()}
+
+    before = source_state()
     review = tmp_path / "review"
-    assert _prepare_review_checkout(source, review, candidate) is None
-    assert not (review / ".git/objects/info/alternates").exists()
-    source.rename(tmp_path / "unavailable-source")
-    diff = subprocess.run(["git", "diff", "HEAD^", "HEAD", "--", "provider-smoke.txt"],
-                          cwd=review, capture_output=True, text=True, check=True)
-    assert "+after" in diff.stdout
+    failure = _prepare_review_checkout(source, review, candidate)
+    assert failure is not None
+    assert json.loads(failure)["reason"].startswith("review object validation failed")
+    assert not (review / "provider-smoke.txt").exists()
+    assert source_state() == before
 
 
 def test_agy_review_patch_is_exact_and_fails_closed_when_oversized(
