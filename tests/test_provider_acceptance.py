@@ -185,6 +185,63 @@ def test_dispatch_qualification_cannot_reuse_base_alias_for_changed_effective_co
         store.close()
 
 
+@pytest.mark.parametrize("drift", ["command", "startup", "readiness", "child", "account", "duplicate"])
+def test_owned_identity_receipts_refuse_drift_after_qualification(tmp_path, drift):
+    from stagemesh import provider_identity_receipts as receipts
+    from stagemesh import provider_operations as operations
+    from stagemesh.domain import ProcessIdentity
+    from stagemesh.review_identity import command_snapshot
+
+    bindings = {"command_fingerprint": "1" * 64, "startup_digest": "2" * 64, "readiness_digest": "3" * 64}
+    private_ids = ("actor", "account", "provider", "backend", "model", "publisher")
+    identity = receipts.CanonicalIdentity(**{
+        field: receipts.private_identity_reference(b"x" * 32, field, f"private-{field}")
+        for field in private_ids
+    })
+    with contextlib.closing(Store(tmp_path / "dispatch.db")) as store:
+        store.migrate()
+        store.upsert_task("work", source="github", source_id="1")
+        inputs = operations.OperationInputs(
+            "1", "org/repo", "a" * 40, "b" * 64, "c" * 64, "IMPLEMENT", None, None, None, None,
+        )
+        intent = operations.reserve_attempt(
+            store, inputs, claim_id=None, command=command_snapshot("synthetic", (sys.executable,)),
+        )
+        prestart = receipts.record_command_readiness(store, intent, **bindings)
+        assert prestart["role"] == "IMPLEMENT"
+        assert prestart["operation_digest"] == inputs.operation_digest
+        assert {"identity", "process_receipt", "status"}.isdisjoint(prestart)
+
+        child = ProcessIdentity(123, 4.0, "synthetic-boot", sys.executable)
+        with pytest.raises(operations.OperationRefusal, match="provider_qualification_process_invalid"):
+            receipts.qualify_owned_child(store, intent, child, identity, identity, **bindings)
+        operations.bind_process(
+            store, intent, pid=child.pid, process_create_time=child.create_time,
+            boot_id=child.boot_id, executable=child.executable,
+        )
+        with pytest.raises(operations.OperationRefusal, match="provider_qualification_receipt_missing"):
+            receipts.require_qualified_child(store, intent, child, identity, identity, **bindings)
+        qualified = receipts.qualify_owned_child(store, intent, child, identity, identity, **bindings)
+        assert qualified["readiness_receipt"] == prestart["receipt_digest"]
+        assert qualified["process_receipt"] == operations._history(store)[-1]["digest"]
+        assert "private-" not in json.dumps(qualified)
+
+        with contextlib.closing(Store(store.db_path)) as reopened:
+            assert receipts.require_qualified_child(reopened, intent, child, identity, identity, **bindings) == qualified
+            observed = identity
+            if drift in {"command", "startup", "readiness"}:
+                key = "command_fingerprint" if drift == "command" else f"{drift}_digest"
+                bindings[key] = "9" * 64
+            elif drift == "child":
+                child = ProcessIdentity(124, child.create_time, child.boot_id, child.executable)
+            elif drift == "account":
+                observed = receipts.CanonicalIdentity(**{**qualified["identity"], "account": "9" * 64})
+            else:
+                reopened.add_audit_event(receipts.QUALIFICATION_EVENT, qualified)
+            with pytest.raises(operations.OperationRefusal, match="provider_qualification_"):
+                receipts.require_qualified_child(reopened, intent, child, identity, observed, **bindings)
+
+
 @pytest.mark.parametrize("relative_path", [False, True])
 @pytest.mark.parametrize("same_target_aliases", [False, True])
 def test_dispatch_readiness_rejects_executable_rebound_by_launch_directory(tmp_path, monkeypatch, relative_path, same_target_aliases):

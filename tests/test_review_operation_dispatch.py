@@ -29,6 +29,85 @@ def events(store, event='provider.operation'):
     return [json.loads(row[0]) for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (event,))]
 
 
+@pytest.mark.parametrize("evidence", ["matched", "response_changed", "missing", "shared_account"])
+def test_owned_review_publication_binds_exact_response_and_independent_account(tmp_path, evidence):
+    from contextlib import closing
+    from dataclasses import replace
+
+    from stagemesh import provider_identity_receipts as identity
+    from stagemesh.domain import ExecutionStatus, ProcessIdentity
+    from stagemesh.persistence import Store
+    from stagemesh.review_identity import record_implementation_identity
+
+    metadata = {"command_fingerprint": "1" * 64, "startup_digest": "2" * 64, "readiness_digest": "3" * 64}
+    implementation = identity.CanonicalIdentity(*("4" * 64 for _ in range(6)))
+    reviewer = identity.CanonicalIdentity(*("5" * 64 for _ in range(6)))
+    if evidence == "shared_account":
+        reviewer = replace(reviewer, account=implementation.account)
+    implement_command = command_snapshot("builder", ("builder",))
+    review_command = command_snapshot("reviewer", ("reviewer",))
+    baseline, candidate = "a" * 40, "b" * 40
+    inputs = provider_operations.OperationInputs(
+        "1", "org/repo", baseline, "c" * 64, "d" * 64, "IMPLEMENT", None, None, None, None,
+    )
+
+    def bind_owned_child(store, intent, pid, name):
+        identity.record_command_readiness(store, intent, **metadata)
+        executable = str(tmp_path / name)
+        provider_operations.bind_process(
+            store, intent, pid=pid, process_create_time=1.0, boot_id="synthetic", executable=executable,
+        )
+        return ProcessIdentity(pid, 1.0, "synthetic", executable)
+
+    with closing(Store(tmp_path / "provider-review.db")) as store:
+        store.migrate()
+        store.upsert_task("work", source="github", source_id="1")
+        implementation_intent = provider_operations.reserve_attempt(
+            store, inputs, claim_id=None, command=implement_command,
+        )
+        child = bind_owned_child(store, implementation_intent, 101, "builder")
+        identity.qualify_owned_child(store, implementation_intent, child, implementation, implementation, **metadata)
+        store.add_candidate("1", candidate, "builder", True)
+        provider_operations.finish_attempt(store, implementation_intent, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
+        record_implementation_identity(store, "1", candidate, implementation_intent.execution_id, implement_command)
+        token = provider_review_operations.enter_review(store, tmp_path, "1", candidate, "normal")
+        try:
+            intent = provider_operations.reserve_attempt(
+                store, replace(inputs, role="REVIEW_NORMAL", candidate_sha=candidate),
+                claim_id=None, command=review_command,
+            )
+            provider_review_operations._current.get().pending = intent
+            child = bind_owned_child(store, intent, 102, "reviewer")
+            provider_review_operations.note_review_cleanup()
+            if evidence == "shared_account":
+                with pytest.raises(provider_operations.OperationRefusal, match="operation_review_not_independent"):
+                    identity.qualify_owned_child(store, intent, child, reviewer, reviewer, **metadata)
+                provider_review_operations.finish_review(success=False, reason="operation_review_not_independent")
+                return
+            qualification = identity.qualify_owned_child(store, intent, child, reviewer, reviewer, **metadata)
+            if evidence != "missing":
+                provider_review_operations.note_exact_review_turn(provider_review_operations.ExactReviewTurn(
+                    intent.intent_digest, candidate, "REVIEW_NORMAL", qualification["receipt_digest"],
+                    "e" * 64, "f" * 64,
+                ))
+            published = []
+            digest = ("9" if evidence == "response_changed" else "f") * 64
+            if evidence == "matched":
+                provider_review_operations.finish_review(
+                    success=True, response_digest=digest, publish=lambda: published.append(candidate),
+                )
+                assert published == [candidate]
+            else:
+                with pytest.raises(provider_operations.OperationRefusal, match="provider_qualification_review_turn_invalid"):
+                    provider_review_operations.finish_review(
+                        success=True, response_digest=digest, publish=lambda: published.append(candidate),
+                    )
+                assert published == []
+                provider_review_operations.finish_review(success=False, reason="provider_qualification_review_turn_invalid")
+        finally:
+            provider_review_operations.leave_review(token)
+
+
 @pytest.mark.parametrize('role', ['normal', 'adverse'])
 def test_governed_review_requires_own_stage_readiness_before_intent(tmp_path, monkeypatch, role):
     from stagemesh.provider_operations import OperationRefusal

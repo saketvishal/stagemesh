@@ -23,6 +23,16 @@ from .provider_operations import (
 from .review_identity import require_independent_implementation_lineage
 
 
+@dataclass(frozen=True)
+class ExactReviewTurn:
+    intent_digest: str
+    candidate_sha: str
+    role: str
+    qualification_digest: str
+    turn_reference: str
+    response_digest: str
+
+
 @dataclass
 class ReviewDispatch:
     store: Store
@@ -33,6 +43,7 @@ class ReviewDispatch:
     pending: DispatchIntent | None = None
     cleanup_confirmed: bool = False
     lifecycle_execution_id: str | None = None
+    exact_turn: ExactReviewTurn | None = None
 
 
 _current: ContextVar[ReviewDispatch | None] = ContextVar('review_dispatch_operation', default=None)
@@ -90,6 +101,7 @@ def reserve_review(store: Store, project: Path, task: str, candidate: str, comma
     require_review_dispatch_independence(store, project, task, candidate, command, adapter=adapter, launch_cwd=launch_cwd)
     scope.pending = reserve_attempt(store, inputs, claim_id=None, command=command)
     scope.cleanup_confirmed = False
+    scope.exact_turn = None
     return scope.pending
 
 
@@ -115,6 +127,36 @@ def note_review_cleanup() -> None:
         scope.cleanup_confirmed = True
 
 
+def note_exact_review_turn(turn: ExactReviewTurn) -> None:
+    scope = _current.get()
+    if scope is None or scope.pending is None or scope.exact_turn is not None:
+        raise OperationRefusal("provider_qualification_review_turn_invalid")
+    _verify_exact_review_turn(scope, turn, turn.response_digest)
+    scope.exact_turn = turn
+
+
+def _verify_exact_review_turn(
+    scope: ReviewDispatch, turn: ExactReviewTurn | None, response_digest: str | None,
+) -> None:
+    from . import provider_identity_receipts as receipts
+    from .provider_operations import _hex
+
+    if scope.pending is None:
+        raise OperationRefusal("provider_qualification_review_turn_invalid")
+    intent_digest = scope.pending.intent_digest
+    qualification = receipts._receipt(scope.store, receipts.QUALIFICATION_EVENT, intent_digest)
+    readiness = receipts._receipt(scope.store, receipts.READINESS_EVENT, intent_digest)
+    if readiness is None and qualification is None and turn is None:
+        return  # Direct review keeps its existing publication path.
+    if (type(turn) is not ExactReviewTurn or qualification is None or readiness is None
+            or (turn.intent_digest, turn.candidate_sha, turn.role) != (intent_digest, scope.candidate, scope.role)
+            or (qualification["candidate_sha"], qualification["role"]) != (scope.candidate, scope.role)
+            or turn.qualification_digest != qualification["receipt_digest"]
+            or qualification["readiness_receipt"] != readiness["receipt_digest"]
+            or not _hex(turn.turn_reference) or not _hex(turn.response_digest) or turn.response_digest != response_digest):
+        raise OperationRefusal("provider_qualification_review_turn_invalid")
+
+
 def cancel_review_start(result: str) -> None:
     scope = _current.get()
     if scope is not None and scope.pending is not None:
@@ -122,7 +164,10 @@ def cancel_review_start(result: str) -> None:
         scope.pending = None
 
 
-def finish_review(*, success: bool, reason: str | None = None, publish: Callable[[], None] | None = None) -> None:
+def finish_review(
+    *, success: bool, reason: str | None = None, publish: Callable[[], None] | None = None,
+    response_digest: str | None = None,
+) -> None:
     scope = _current.get()
     if scope is None or scope.pending is None:
         if publish is not None:
@@ -131,7 +176,17 @@ def finish_review(*, success: bool, reason: str | None = None, publish: Callable
     status = ExecutionStatus.SUCCEEDED if success else ExecutionStatus.FAILED
     if not scope.cleanup_confirmed:
         status = ExecutionStatus.UNKNOWN
-    finish_attempt(scope.store, scope.pending, status, result=reason if status != ExecutionStatus.UNKNOWN else 'review_cleanup_unconfirmed', publish=publish)
+
+    def publish_result() -> None:
+        _verify_exact_review_turn(scope, scope.exact_turn, response_digest)
+        if publish is not None:
+            publish()
+
+    finish_attempt(
+        scope.store, scope.pending, status,
+        result=reason if status != ExecutionStatus.UNKNOWN else 'review_cleanup_unconfirmed',
+        publish=publish_result if success else publish,
+    )
     scope.pending = None
 
 

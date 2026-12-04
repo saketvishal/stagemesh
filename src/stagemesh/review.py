@@ -997,6 +997,7 @@ class Reviewer:
             }
             role_findings: list[dict[str, str]] = []
             final_identity: dict | None = None
+            response_digest: str | None = None
             reviewer_candidates = _reviewer_candidates(adapter, considered, reviewer_provider)
             approval = check_accountable_approval(
                 store, project, task_id, BOUNDARY_REVIEW, candidate_sha=candidate_sha, reviewers=reviewer_candidates
@@ -1259,6 +1260,7 @@ class Reviewer:
                         if not valid_command_snapshot(final_identity) or not _same_provider(str(final_identity.get("provider", "")), str(final_provider)):
                             final_identity = None
                         verdict = classify_review_response(response)
+                        response_digest = hashlib.sha256(response.encode()).hexdigest() if isinstance(response, str) else None
                         if verdict.kind in {VERDICT_PASS, VERDICT_FAIL_WITH_FINDINGS} and browser_requirement is not None:
                             receipt = browser_review_receipt(response, browser_requirement)
                             if receipt is None:
@@ -1413,13 +1415,15 @@ class Reviewer:
                         review_evidence_id=failed_id,
                     )
                     finish_running(ExecutionStatus.FAILED, actor=reviewer_provider, result="findings")
-                provider_review_operations.finish_review(success=True, publish=publish_findings)
+                provider_review_operations.finish_review(
+                    success=True, publish=publish_findings, response_digest=response_digest,
+                )
                 return EvidenceStatus.FAILED
             def publish_pass() -> None:
                 review_id = store.add_evidence(task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.PASSED, review_payload)
                 _resolve_classified_prose_failures(store, task_id, candidate_sha, review_payload, review_id)
                 finish_running(ExecutionStatus.SUCCEEDED, actor=reviewer_provider)
-            provider_review_operations.finish_review(success=True, publish=publish_pass)
+            provider_review_operations.finish_review(success=True, publish=publish_pass, response_digest=response_digest)
             return EvidenceStatus.PASSED
         except BaseException as exc:
             provider_review_operations.finish_review(success=False, reason="review_interrupted")
