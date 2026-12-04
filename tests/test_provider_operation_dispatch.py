@@ -940,3 +940,32 @@ def test_legacy_ungoverned_unknown_fencing_policy_is_preserved(tmp_path):
         assert rig.store.conn.execute('SELECT active FROM claims WHERE id=?', (claim,)).fetchone()[0] == 0
     finally:
         rig.store.close()
+
+
+def test_process_bind_failure_reaps_child_and_preserves_unknown_outcome(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {"first": "ok"})
+    bind_inputs(monkeypatch, rig)
+    launch = providers._launch_provider_process
+    children = []
+
+    def track_launch(*args, **kwargs):
+        process, settings = launch(*args, **kwargs)
+        children.append(process)
+        return process, settings
+
+    def fail_binding(*_args, **_kwargs):
+        raise OSError("synthetic ledger bind failure")
+
+    monkeypatch.setattr(providers, "_launch_provider_process", track_launch)
+    monkeypatch.setattr(provider_operations, "bind_process", fail_binding)
+    try:
+        rig.tick(2)
+        assert len(children) == 1
+        assert provider_operations.recovery_problem(rig.store, task_id=TASK) == "operation_unknown"
+        assert children[0].poll() is not None
+    finally:
+        for process in children:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+        rig.store.close()

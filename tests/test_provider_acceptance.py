@@ -4,9 +4,11 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -472,6 +474,27 @@ def test_review_checkout_refuses_a_timed_out_object_import(tmp_path, monkeypatch
     failure = _prepare_review_checkout(tmp_path, tmp_path / "review", "a" * 40)
     assert failure is not None
     assert json.loads(failure) == {"decision": "INFRASTRUCTURE_FAILURE", "reason": "review object import timed out"}
+
+
+def test_review_checkout_imports_across_filesystems(tmp_path):
+    from stagemesh.provider_acceptance import _manual_review_candidate, _prepare_smoke_project
+    from stagemesh.providers import _prepare_review_checkout
+
+    other_filesystem = next(
+        (path for path in (Path.cwd(), Path("/dev/shm"))
+         if path.is_dir() and os.access(path, os.W_OK) and path.stat().st_dev != tmp_path.stat().st_dev),
+        None,
+    )
+    if other_filesystem is None:
+        pytest.skip("the test requires two writable filesystems")
+
+    _prepare_smoke_project(tmp_path)
+    candidate = _manual_review_candidate(tmp_path)
+    with tempfile.TemporaryDirectory(dir=other_filesystem) as review:
+        review_path = Path(review)
+        assert _prepare_review_checkout(tmp_path, review_path, candidate) is None
+        assert (review_path / "provider-smoke.txt").read_text(encoding="utf-8") == "after\n"
+        assert not (review_path / ".git/objects/info/alternates").exists()
 
 
 @pytest.mark.parametrize("defect", ["missing", "corrupt"])

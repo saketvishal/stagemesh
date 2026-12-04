@@ -56,6 +56,7 @@ from .efficiency import (
 from .execution import (
     PROVIDER_TIMEOUT,
     ExecutionResult,
+    bind_provider_process,
     capacity_evidence,
     classify_failure,
     communicate_bounded,
@@ -540,11 +541,10 @@ class RuntimeCommandAdapter:
             attempt_cleanup_confirmed = False
             attempt_call: CallRecorder | None = None
             try:
-                identity = popen_identity(attempt_proc)
                 if operation is not None:
-                    provider_operations.bind_process(store, operation, pid=identity.pid,
-                        process_create_time=identity.create_time, boot_id=identity.boot_id, executable=identity.executable)
+                    bind_provider_process(store, operation, attempt_proc)
                 else:
+                    identity = popen_identity(attempt_proc)
                     attempt_execution_id = store.start_execution(
                         task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
                         pid=identity.pid, process_create_time=identity.create_time, boot_id=identity.boot_id,
@@ -1210,9 +1210,7 @@ class RuntimeCommandAdapter:
                 return _review_infrastructure_failure("provider_unavailable")
             try:
                 if operation is not None and store is not None:
-                    identity = popen_identity(proc)
-                    provider_operations.bind_process(store, operation, pid=identity.pid,
-                        process_create_time=identity.create_time, boot_id=identity.boot_id, executable=identity.executable)
+                    bind_provider_process(store, operation, proc)
                 if store is not None and task_id is not None:
                     _record_capability_activations(
                         store, task_id, self.name, "REVIEW", capability_audit
@@ -1838,18 +1836,13 @@ def _prepare_review_checkout(project: Path, review_path: Path, candidate_sha: st
     if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", candidate_sha) is None:
         return _review_infrastructure_failure("review candidate revision is not an exact object ID")
 
-    # Write a self-contained pack and index directly into the disposable checkout.
-    # Local fetch can start a shell to run upload-pack on restricted Windows hosts.
-    pack_prefix = review_path.resolve() / ".git" / "objects" / "pack" / "pack"
     timeout = provider_timeout_seconds()
     try:
-        imported = subprocess.run(
-            ["git", "--no-replace-objects", "pack-objects", "--missing=allow-any", "--revs", str(pack_prefix)],
-            input=f"{candidate_sha}\n".encode("ascii"), cwd=project, capture_output=True, check=False,
-            env={**os.environ, "GIT_ALLOW_PROTOCOL": ""}, timeout=timeout,
-        )
+        imported = _import_review_objects(project, review_path, candidate_sha, timeout)
     except subprocess.TimeoutExpired:
         return _review_infrastructure_failure("review object import timed out")
+    except OSError as exc:
+        return _review_infrastructure_failure(f"review object import failed: {exc}"[:MAX_EXECUTION_RESULT_CHARS])
     if imported.returncode != 0:
         detail = " ".join(imported.stderr.decode("utf-8", errors="replace").split())[:MAX_EXECUTION_RESULT_CHARS]
         return _review_infrastructure_failure("review object import failed" + (f": {detail}" if detail else ""))
@@ -1878,6 +1871,27 @@ def _prepare_review_checkout(project: Path, review_path: Path, candidate_sha: st
         detail = _bounded_process_output(checkout)
         return _review_infrastructure_failure("review candidate checkout failed" + (f": {detail}" if detail else ""))
     return None
+
+
+def _import_review_objects(
+    project: Path, review_path: Path, candidate_sha: str, timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    # Send pack data directly between Git commands. This avoids a child shell
+    # for local fetch and a cross-filesystem rename from the source object store.
+    environment = {**os.environ, "GIT_ALLOW_PROTOCOL": ""}
+    with tempfile.TemporaryFile(dir=review_path) as pack:
+        written = subprocess.run(
+            ["git", "--no-replace-objects", "pack-objects", "--stdout", "--missing=allow-any", "--revs"],
+            input=f"{candidate_sha}\n".encode("ascii"), cwd=project, stdout=pack, stderr=subprocess.PIPE,
+            check=False, env=environment, timeout=timeout,
+        )
+        if written.returncode:
+            return written
+        pack.seek(0)
+        return subprocess.run(
+            ["git", "index-pack", "--stdin"], cwd=review_path, stdin=pack,
+            capture_output=True, check=False, env=environment, timeout=timeout,
+        )
 
 
 def _source_object_store(project: Path) -> Path | None:

@@ -4,7 +4,7 @@
 
 * automatic task selection (OPEN, eligible, not parked, not blocked, not an objective root, nothing claimed or running);
 * a preflight that refuses to start on a stale installed runtime, a damaged ledger, a paused queue, a local `main` that is ahead of or
-  diverged from origin, or a provider setup that cannot implement and independently review. Executions whose process is provably
+  diverged from origin, or unavailable providers for the eligible work. Executions whose process is provably
   DEAD are recovered automatically; LIVE or UNKNOWN ones fail closed with the exact operator command;
 * a deadline (a clean stop: running tasks finish within their step budget, nothing new starts);
 * the wave's stop rules (new orphan events, the same infrastructure failure on two tasks, local `main` moving in PR mode, an execution
@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .audit import record_audit
 from .auto_plan import AutoPlanError, create_contract, outside_label_selector
@@ -94,6 +94,9 @@ from .task_selection import contract_state
 from .window_journal import record_finished, record_refused, record_started, record_task_context
 from .workload_preflight import preflight_workload
 
+if TYPE_CHECKING:
+    from .provider_pool import ProviderPool
+
 EXIT_OK, EXIT_STOPPED, EXIT_REFUSED, EXIT_REPORT = 0, 1, 2, 3
 _DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
 _UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -115,11 +118,13 @@ class Check:
     fatal: bool = True  # a failed fatal check refuses to start the window
     fix: str = ""
     revision: str | None = None
-    provider_readiness: Literal["ready", "temporary_capacity", "blocked"] | None = None
+    provider_readiness: Literal["ready", "implementation_only", "temporary_capacity", "blocked"] | None = None
     provider_retry_at: float | None = None
+    approved_implementation_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         result = dict(self.__dict__)
+        result.pop("approved_implementation_only")
         if self.revision is None:
             result.pop("revision")
         if self.provider_readiness is None:
@@ -692,57 +697,75 @@ def _governed_window_planning_block(
     return blocked
 
 
-def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: bool) -> Check:
-    """Check configured implementation and independent review capacity without starting providers."""
-    from . import provider_authorization
-    from .planning_execution import governed_planning_error, planning_role_error
+def _window_provider_pool(config: StageMeshConfig, *, strict_live: bool) -> ProviderPool:
     from .provider_pool import IMPLEMENT, REVIEW, ProviderPool, default_pools
     from .providers import adapters_from_config
 
+    adapters = adapters_from_config(config, unattended=True)
+    stage_caps = {IMPLEMENT: "code", REVIEW: "review"}
+    capable = {stage: {adapter.name for adapter in adapters if cap in adapter.capabilities} for stage, cap in stage_caps.items()}
+    priorities = {name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None}
+    pools = default_pools(
+        sorted(adapter.name for adapter in adapters), config.stage_routes, config.provider_pools,
+        config.single_agent_provider, config.routing_mode, capable=capable, priorities=priorities,
+    )
+    return ProviderPool(
+        adapters, pools, project=config.project, require_independent=config.require_independent_review,
+        cooldown_seconds=config.provider_failure_cooldown_seconds, policy=config.provider_selection_policy,
+        weights=config.provider_weights, priorities=priorities, require_live_acceptance=True,
+        block_unproven=strict_live, live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
+    )
+
+
+def _approved_implementation_block(
+    store: Store, project: Path, pool: ProviderPool, task_id: str, baseline_sha: str | None,
+) -> str | None:
+    from .provider_pool import IMPLEMENT, approved_implementation_work, describe_verdicts
+    from .workload_preflight import WorkloadPreflightError
+
+    if not approved_implementation_work(store, project, task_id, baseline_sha=baseline_sha):
+        return "independent review unavailable; only already-approved implementation and its validation can run"
+    task = store.get_task(task_id)
+    if task is not None and task["stage"] == Stage.VALIDATE:
+        return None
     try:
-        # A run window is unattended even when it is launched from an interactive
-        # shell. Build the same fail-closed adapters that dispatch will re-check
-        # immediately before spawning a provider. Otherwise preflight can claim
-        # that installed-but-unauthorised CLIs are available and fail later.
-        previous = os.environ.get(provider_authorization.UNATTENDED_ENV)
-        os.environ[provider_authorization.UNATTENDED_ENV] = "1"
-        try:
-            adapters = adapters_from_config(config)
-        finally:
-            if previous is None:
-                os.environ.pop(provider_authorization.UNATTENDED_ENV, None)
-            else:
-                os.environ[provider_authorization.UNATTENDED_ENV] = previous
-        stage_caps = {IMPLEMENT: "code", REVIEW: "review"}
-        capable = {stage: {a.name for a in adapters if cap in a.capabilities} for stage, cap in stage_caps.items()}
-        priorities = {name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None}
-        pools = default_pools(
-            sorted(a.name for a in adapters),
-            config.stage_routes,
-            config.provider_pools,
-            config.single_agent_provider,
-            config.routing_mode,
-            capable=capable,
-            priorities=priorities,
-        )
-        pool = ProviderPool(
-            adapters,
-            pools,
-            project=config.project,
-            require_independent=config.require_independent_review,
-            cooldown_seconds=config.provider_failure_cooldown_seconds,
-            policy=config.provider_selection_policy,
-            weights=config.provider_weights,
-            priorities=priorities,
-            require_live_acceptance=True,
-            block_unproven=strict_live,
-            live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
-        )
+        verdicts = pool.evaluate(store, IMPLEMENT, task_id)
+    except WorkloadPreflightError as exc:
+        return f"{exc.code}: {exc}"
+    if not any(verdict.eligible for verdict in verdicts):
+        return "no implementation provider is available for this task; IMPLEMENT pool: " + describe_verdicts(verdicts)
+    return None
+
+
+def provider_pool_check(
+    store: Store, config: StageMeshConfig, *, strict_live: bool, options: WindowOptions | None = None,
+    base_ref: str | None = None,
+) -> Check:
+    """Check configured implementation and independent review capacity without starting providers."""
+    from .planning_execution import governed_planning_error, planning_role_error
+    from .provider_pool import IMPLEMENT, REVIEW
+
+    try:
+        pool = _window_provider_pool(config, strict_live=strict_live)
         ok, message, impl, review = pool.preflight(store)
+        implementation_available = any(verdict.eligible for verdict in impl)
+        approved_only = not ok and options is not None and (implementation_available or bool(options.providers))
+        if approved_only and implementation_available and options is not None:
+            approved, _ = planned_selection(
+                store, replace(options, max_tasks=1), config.project,
+                config=config, base_ref=base_ref, implementation_only=True, implementation_pool=pool,
+            )
+            if approved:
+                return Check(
+                    "providers", True,
+                    "implementation available for approved tasks; independent review remains pending",
+                    provider_readiness="implementation_only",
+                    approved_implementation_only=True,
+                )
         retry_at = pool.preflight_capacity_retry_at(store, impl, review) if not ok else None
         planning_error = (
             governed_planning_error(store, config, pool=pool)
-            if config.governance_profile == "governed-sdd" else planning_role_error(config, adapters)
+            if config.governance_profile == "governed-sdd" else planning_role_error(config, list(pool.adapters.values()))
         )
     except Exception as exc:  # noqa: BLE001 - a broken provider setup is a refusal with its reason, not a traceback
         return Check("providers", False, f"provider setup is invalid: {type(exc).__name__}: {exc}",
@@ -750,7 +773,7 @@ def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: b
     if not ok:
         return Check("providers", False, message, fix="stagemesh capacity",
                      provider_readiness="temporary_capacity" if retry_at is not None else "blocked",
-                     provider_retry_at=retry_at)
+                     provider_retry_at=retry_at, approved_implementation_only=approved_only)
     if planning_error is not None:
         # Accountably approved pickup can use its frozen receipts without either planning provider.
         return Check(
@@ -760,11 +783,22 @@ def provider_pool_check(store: Store, config: StageMeshConfig, *, strict_live: b
     cooling = [v.provider for v in impl + review if not v.eligible and "cooldown" in v.reason]
     detail = (
         "implementation and independent review are both available; "
-        f"IMPLEMENT pool: {', '.join(pools[IMPLEMENT])}; REVIEW pool: {', '.join(pools[REVIEW])}"
+        f"IMPLEMENT pool: {', '.join(pool.pool(IMPLEMENT))}; REVIEW pool: {', '.join(pool.pool(REVIEW))}"
     )
     if cooling:
         detail += f"; cooling down (the others carry the work): {', '.join(sorted(set(cooling)))}"
     return Check("providers", True, detail, provider_readiness="ready")
+
+
+_DEFAULT_PROVIDER_CHECK = provider_pool_check
+
+
+def _check_window_providers(
+    check: Callable[..., Check], store: Store, config: StageMeshConfig, options: WindowOptions, base_ref: str,
+) -> Check:
+    if check is _DEFAULT_PROVIDER_CHECK:
+        return check(store, config, strict_live=options.strict_live, options=options, base_ref=base_ref)
+    return check(store, config, strict_live=options.strict_live)
 
 
 def _remote_baseline(project: Path, base_ref: str, *, plan: bool) -> str | None:
@@ -1038,7 +1072,7 @@ def preflight(
             )
         )
     if workload_ok:
-        checks.append(provider_check(store, config, strict_live=options.strict_live))
+        checks.append(_check_window_providers(provider_check, store, config, options, base_ref))
     else:
         checks.append(
             Check(
@@ -1450,9 +1484,10 @@ def run_window(
     )
     if retained_only and retained_runner is not None:
         hooks = replace(hooks, run_task=retained_runner)
+    implementation_only = any(check.provider_readiness == "implementation_only" for check in report.preflight)
     # Refresh only after every non-provider admission check has passed. Plans and
     # diagnostics use preflight alone and never spend provider calls.
-    if not retained_only and (not options.scope_id or planned_selection(store, options, project)[0]) and provider_check is provider_pool_check and all(
+    if not retained_only and not implementation_only and (not options.scope_id or planned_selection(store, options, project)[0]) and provider_check is provider_pool_check and all(
         check.name == "providers" or check.ok or not check.fatal for check in report.preflight
     ):
         from .provider_acceptance import refresh_expired_quota_checks
@@ -1463,13 +1498,14 @@ def run_window(
                 store, project, adapters_from_config(config, unattended=True), deadline=deadline,
                 should_stop=control.blocks_admission, clock=clock,
             )
-            refreshed = provider_check(store, config, strict_live=options.strict_live)
+            refreshed = _check_window_providers(provider_check, store, config, options, base_ref)
         except Exception as exc:  # noqa: BLE001 - provider recheck failure is a typed preflight result
             refreshed = Check("providers", False, f"provider recheck unavailable: {type(exc).__name__}",
                               fix="stagemesh capacity", provider_readiness="blocked")
         report.preflight = [
             refreshed if check.name in {"providers", "planning_roles"} else check for check in report.preflight
         ]
+        implementation_only = refreshed.provider_readiness == "implementation_only"
     failed = [check for check in report.preflight if not check.ok and check.fatal]
     if failed:
         report.refused = True
@@ -1477,6 +1513,7 @@ def run_window(
         record_refused(store, report.window_id, {"stop_reason": report.stop_reason, "checks": [c.to_dict() for c in failed]})
         return _finish(store, project, config, report, list_prs, clock, journal=False)
 
+    implementation_pool = _window_provider_pool(config, strict_live=options.strict_live) if implementation_only else None
     record_started(
         store,
         report.window_id,
@@ -1674,6 +1711,9 @@ def run_window(
             if retained_only:
                 def planning_block(task_id: str) -> str | None:
                     return _retained_stage_block(store, task_id)
+            elif implementation_pool is not None:
+                def planning_block(task_id: str) -> str | None:
+                    return _approved_implementation_block(store, project, implementation_pool, task_id, planned_baseline(task_id))
             else:
                 planning_block = _governed_window_planning_block(store, project, config, options, planned_baseline)
             continuing, deferred = select_tasks(
@@ -2268,6 +2308,8 @@ def planned_selection(
     store: Store, options: WindowOptions, project: Path | None = None,
     *, config: StageMeshConfig | None = None, base_ref: str | None = None,
     retained_stage_only: bool = False,
+    implementation_only: bool = False,
+    implementation_pool: ProviderPool | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """What a window would pick right now ('run-window --plan'): the same selection, nothing started."""
     fingerprint = None if project is None else runtime_fingerprint(project)
@@ -2275,7 +2317,7 @@ def planned_selection(
     if retained_stage_only:
         def planning_block(task_id: str) -> str | None:
             return _retained_stage_block(store, task_id)
-    elif project is not None and config is not None and config.governance_profile == "governed-sdd":
+    elif project is not None and config is not None and (implementation_only or config.governance_profile == "governed-sdd"):
         git = GitFacts(project)
         target = (
             staging_target(project, base_ref or "HEAD")[0]
@@ -2287,7 +2329,13 @@ def planned_selection(
                 return target
             return store.task_baseline(task_id)
 
-        planning_block = _governed_window_planning_block(store, project, config, options, planned_baseline)
+        if implementation_only:
+            pool = implementation_pool or _window_provider_pool(config, strict_live=options.strict_live)
+
+            def planning_block(task_id: str) -> str | None:
+                return _approved_implementation_block(store, project, pool, task_id, planned_baseline(task_id))
+        else:
+            planning_block = _governed_window_planning_block(store, project, config, options, planned_baseline)
     return select_tasks(
         store, attempted=set(), limit=options.max_tasks, only=options.tasks, fingerprint=fingerprint,
         project=project, required_label=options.required_label, planning_block=planning_block,

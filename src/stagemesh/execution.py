@@ -9,8 +9,10 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .attribution import attribution_for_worker
 from .audit import record_audit
@@ -21,7 +23,12 @@ from .efficiency import provider_budget_refusal
 from .git import GitWorkspace
 from .git_identity import provider_environment
 from .persistence import Store
-from .process_identity import classify_process, owner_execution_fields, popen_identity, process_identity
+from .process_identity import (
+    classify_process,
+    owner_execution_fields,
+    popen_identity,
+    process_identity,
+)
 from .queue_control import OperatorStopRequested, QueueStopControl, current_provider_stop
 from .redaction import sanitize_provider_output
 from .remediation import (
@@ -38,6 +45,9 @@ from .workspaces import (
     commit_implementation_candidate,
     record_task_baseline,
 )
+
+if TYPE_CHECKING:
+    from .provider_operations import DispatchIntent
 
 
 @dataclass(frozen=True)
@@ -318,6 +328,36 @@ def communicate_bounded(proc: subprocess.Popen[str], input_text: str, timeout: f
 
 
 STOP_CLEANUP_SECONDS = 5.0
+
+
+def bind_provider_process(store: Store, operation: DispatchIntent, proc: subprocess.Popen[str]) -> None:
+    """Bind the started child, or reap it without clearing the unresolved intent."""
+    from . import provider_operations
+
+    process = None
+    try:
+        process = popen_identity(proc)
+        provider_operations.bind_process(
+            store, operation, pid=process.pid, process_create_time=process.create_time,
+            boot_id=process.boot_id, executable=process.executable,
+        )
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                if process is not None and process.is_known:
+                    kill_process_tree(proc)
+                else:
+                    proc.kill()
+            except OSError:
+                with suppress(OSError):
+                    proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=STOP_CLEANUP_SECONDS)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
+        raise
 
 
 def _communicate_bounded(
@@ -610,11 +650,10 @@ class SubprocessExecutor(Executor):
                     capacity_failure=is_capacity,
                     failure_reason=launch_reason,
                 )
-            ident = popen_identity(proc)
             if operation is not None:
-                provider_operations.bind_process(store, operation, pid=ident.pid,
-                    process_create_time=ident.create_time, boot_id=ident.boot_id, executable=ident.executable)
+                bind_provider_process(store, operation, proc)
             else:
+                ident = popen_identity(proc)
                 store.start_execution(
                     task_id=task_id, claim_id=claim_id, kind=ExecutionKind.IMPLEMENTATION, actor=self.name,
                     pid=ident.pid, process_create_time=ident.create_time, boot_id=ident.boot_id, executable=ident.executable,

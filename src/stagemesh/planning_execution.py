@@ -12,7 +12,7 @@ import os
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,10 +25,9 @@ from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import CallRecorder
 from .execution import (
     PROVIDER_TIMEOUT,
-    STOP_CLEANUP_SECONDS,
+    bind_provider_process,
     classify_failure,
     communicate_bounded,
-    kill_process_tree,
     popen_session_kwargs,
     provider_timeout_seconds,
 )
@@ -917,40 +916,6 @@ def _run_role(
         )
 
 
-def _bind_planning_process(
-    store: Store, operation: provider_operations.DispatchIntent, proc: subprocess.Popen[str]
-) -> None:
-    process = None
-    try:
-        process = popen_identity(proc)
-        provider_operations.bind_process(
-            store,
-            operation,
-            pid=process.pid,
-            process_create_time=process.create_time,
-            boot_id=process.boot_id,
-            executable=process.executable,
-        )
-    except BaseException:
-        # The in-memory child handle allows bounded cleanup. The durable operation must stay UNKNOWN.
-        if proc.poll() is None:
-            try:
-                if process is not None and process.is_known:
-                    kill_process_tree(proc)
-                else:
-                    proc.kill()
-            except OSError:
-                with suppress(OSError):
-                    proc.kill()
-        with suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=STOP_CLEANUP_SECONDS)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                with suppress(OSError):
-                    stream.close()
-        raise
-
-
 def _require_current_planning_inputs(
     store: Store, project: Path, task_id: str, purpose: str, expected: provider_operations.OperationInputs,
 ) -> None:
@@ -1061,7 +1026,7 @@ def _run_role_once(
             ) from exc
         call = CallRecorder(store, task_id, f"planning_{purpose}", adapter.name)
         if operation is not None:
-            _bind_planning_process(store, operation, proc)
+            bind_provider_process(store, operation, proc)
         else:
             process = popen_identity(proc)
             store.conn.execute(
