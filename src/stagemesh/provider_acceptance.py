@@ -29,6 +29,7 @@ from .review import VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, classify_review_re
 from .routing import Provider, Router
 
 LIVE_PROVIDER_ACCEPTANCE_EVENT = "provider.live_acceptance"
+PROVIDER_QUALIFICATION_COMMAND_CHANGED = "provider_qualification_command_changed"
 DEFAULT_LIVE_SMOKE_TIMEOUT_SECONDS = 180.0
 DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS = 7 * 24 * 60 * 60  # same default as config.DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS
 
@@ -236,7 +237,7 @@ def require_dispatch_readiness(
     identity = _provider_command_identity(adapter, capability, launch_cwd)
     fingerprints = payload.get("command_fingerprints")
     if identity is None or not isinstance(fingerprints, dict) or fingerprints.get(capability) != identity.fingerprint:
-        raise OperationRefusal("provider_qualification_command_changed")
+        raise OperationRefusal(PROVIDER_QUALIFICATION_COMMAND_CHANGED)
     try:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -292,7 +293,7 @@ def record_dispatch_qualification(
         command_for = getattr(adapter, "command_for", None)
         command = command_for(capability) if callable(command_for) else getattr(adapter, "command", ())
         if command_digest(command) != reserved["command"]["command_digest"]:
-            raise operations.OperationRefusal("provider_qualification_command_changed")
+            raise operations.OperationRefusal(PROVIDER_QUALIFICATION_COMMAND_CHANGED)
         independence = None
         if capability == "review":
             independence = require_independent_implementation_lineage(

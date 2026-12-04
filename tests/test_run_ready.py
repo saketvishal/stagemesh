@@ -202,6 +202,32 @@ def test_retained_stage_child_runs_only_bound_gate_and_holds_exact_failure(tmp_p
     assert not provider_marker.exists()
 
 
+def test_window_child_reports_provider_cooldown_as_capacity(tmp_path, monkeypatch):
+    from stagemesh.survivor_wave import subprocess_task_runner
+
+    project = _project(tmp_path, ["1"], config={
+        "providers": {"builder": {"command": f'"{sys.executable}" -c pass', "capabilities": ["IMPLEMENT"]}},
+        "authorization": {"unattended_providers": ["builder"]},
+        "routing": {"require_independent_review": False},
+    })
+    _, seeded = _run(project, "--task", "1", "--max-steps", "1")
+    assert seeded["final"]["stage"] == Stage.IMPLEMENT
+    db_path = project / ".stagemesh/stagemesh.sqlite3"
+    with contextlib.closing(Store(db_path)) as store:
+        store.add_audit_event("provider.failure", {
+            "task_id": "1", "provider": "builder", "stage": "IMPLEMENT",
+            "reason": "provider_qualification_command_changed", "retry_at": time.time() + 900,
+        })
+    monkeypatch.setenv("PYTHONPATH", str(Path(cli_module.__file__).resolve().parents[1]))
+    result = subprocess_task_runner(project, unattended=True)("1", 1)
+
+    assert result.stop_reason == "WAITING_FOR_CAPACITY", result
+    assert "provider_qualification_command_changed" in result.message
+    with contextlib.closing(Store(db_path)) as store:
+        assert store.get_task("1")["status"] == TaskStatus.OPEN
+        assert store.latest_candidate("1") is None
+
+
 def test_retained_child_integrates_exact_already_verified_candidate(tmp_path, monkeypatch):
     from stagemesh.domain import EvidenceKind
     from stagemesh.survivor_wave import subprocess_task_runner
