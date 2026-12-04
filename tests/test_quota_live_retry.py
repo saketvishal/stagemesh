@@ -201,15 +201,16 @@ def test_new_timeout_backoff_is_respected_until_cleared(tmp_path, monkeypatch):
         rig.store.close()
 
 
-@pytest.mark.parametrize("real_window,stale_runtime,missing_merge,expected", [
-    (False, False, False, 0), (True, False, False, 1),
-    (True, True, False, 0), (True, False, True, 0),
+@pytest.mark.parametrize("real_window,has_work,stale_runtime,missing_merge,expected", [
+    (False, True, False, False, 0), (True, True, False, False, 1),
+    (True, False, False, False, 0), (True, True, True, False, 0),
+    (True, True, False, True, 0),
 ])
-def test_only_admissible_real_window_preflight_refreshes(tmp_path, monkeypatch, real_window, stale_runtime, missing_merge, expected):
+def test_only_admissible_real_window_preflight_refreshes(tmp_path, monkeypatch, real_window, has_work, stale_runtime, missing_merge, expected):
     import stagemesh.run_window as rw
     from test_run_window import FRESH, STALE, window
 
-    store, project, _rig, hooks, options, config, kwargs = window(tmp_path, [])
+    store, project, _rig, hooks, options, config, kwargs = window(tmp_path, ["1"] if has_work else [])
     calls = []
     def providers(store, config, *, strict_live):
         return rw.Check("providers", True, "fake providers")
@@ -228,6 +229,44 @@ def test_only_admissible_real_window_preflight_refreshes(tmp_path, monkeypatch, 
                 runtime=runtime, provider_check=providers, repo_state=hooks.repo_state,
             )
         assert len(calls) == expected
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("restrict_window", [False, True])
+def test_live_window_refresh_only_rechecks_providers_in_its_pools(tmp_path, monkeypatch, restrict_window):
+    import json
+    import sys
+
+    import stagemesh.cli as cli
+    import stagemesh.run_window as rw
+    from test_run_window import window
+
+    store, project, _rig, hooks, options, _config, kwargs = window(tmp_path, ["1"])
+    names = ("builder", "reviewer", "spare")
+    (project / ".stagemesh" / "config.json").write_text(json.dumps({
+        "providers": {name: f'"{sys.executable}" -c pass {name}' for name in names},
+        "authorization": {"unattended_providers": list(names)},
+        "routing": {"pools": {"IMPLEMENT": ["builder", "spare"] if restrict_window else ["builder"], "REVIEW": ["reviewer"]}},
+    }), encoding="utf-8")
+    config = cli.load_config(project)
+    if restrict_window:
+        config, selected = cli._runtime_provider_selection(config, "builder,reviewer")
+        options = replace(options, providers=selected)
+    calls = []
+
+    def providers(store, config, *, strict_live):
+        return rw.Check("providers", True, "fake providers")
+
+    def refresh(store, project, adapters, **kwargs):
+        calls.extend(adapter.name for adapter in adapters)
+
+    monkeypatch.setattr(rw, "provider_pool_check", providers)
+    monkeypatch.setattr("stagemesh.provider_acceptance.refresh_expired_quota_checks", refresh)
+    kwargs["provider_check"] = providers
+    try:
+        rw.run_window(store, project, config, options, hooks, base_ref="refs/heads/main", **kwargs)
+        assert calls == ["builder", "reviewer"]
     finally:
         store.close()
 

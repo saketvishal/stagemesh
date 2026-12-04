@@ -476,8 +476,19 @@ def select_tasks(
     if materialize_contracts and project is None:
         raise ValueError("contract materialization requires a project")
     contracts = {task_id: load_wave_contract(store, project, task_id) for task_id in (compatible_with or [])}
+    workload_report = None
 
     def admit(task_id: str) -> bool:
+        nonlocal workload_report
+        if project is not None:
+            # A read-only selection can classify its tasks against one verified
+            # snapshot. Live contract creation still rechecks current inputs.
+            if not materialize_contracts and workload_report is None:
+                workload_report = preflight_workload(project, store)
+            state = contract_state(store, project, task_id, auto_plan=True, workload_report=workload_report)
+            if state.startswith("unplannable:"):
+                skipped[task_id] = state.removeprefix("unplannable:")
+                return False
         if planning_block is not None and (reason := planning_block(task_id)) is not None:
             skipped[task_id] = reason
             return False
@@ -534,11 +545,6 @@ def select_tasks(
             if info is not None and refusal is None:
                 reason = skip_reason(store, task_id)  # claims, running executions, objective roots still apply
                 if reason is None:
-                    if project is not None:
-                        state = contract_state(store, project, task_id, auto_plan=True)
-                        if state.startswith("unplannable:"):
-                            skipped[task_id] = state.removeprefix("unplannable:")
-                            continue
                     if admit(task_id) and len(picked) >= limit:
                         break
                 else:
@@ -559,11 +565,6 @@ def select_tasks(
         if reason is not None:
             skipped[task_id] = _task_source_reason(store, task, reason)
             continue
-        if project is not None:
-            state = contract_state(store, project, task_id, auto_plan=True)
-            if state.startswith("unplannable:"):
-                skipped[task_id] = state.removeprefix("unplannable:")
-                continue
         if admit(task_id) and len(picked) >= limit:
             break
     return picked, skipped
@@ -698,17 +699,12 @@ def _governed_window_planning_block(
 
 
 def _window_provider_pool(config: StageMeshConfig, *, strict_live: bool) -> ProviderPool:
-    from .provider_pool import IMPLEMENT, REVIEW, ProviderPool, default_pools
+    from .provider_pool import ProviderPool, configured_stage_pools
     from .providers import adapters_from_config
 
     adapters = adapters_from_config(config, unattended=True)
-    stage_caps = {IMPLEMENT: "code", REVIEW: "review"}
-    capable = {stage: {adapter.name for adapter in adapters if cap in adapter.capabilities} for stage, cap in stage_caps.items()}
     priorities = {name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None}
-    pools = default_pools(
-        sorted(adapter.name for adapter in adapters), config.stage_routes, config.provider_pools,
-        config.single_agent_provider, config.routing_mode, capable=capable, priorities=priorities,
-    )
+    pools = configured_stage_pools(config, adapters, priorities=priorities)
     return ProviderPool(
         adapters, pools, project=config.project, require_independent=config.require_independent_review,
         cooldown_seconds=config.provider_failure_cooldown_seconds, policy=config.provider_selection_policy,
@@ -799,6 +795,41 @@ def _check_window_providers(
     if check is _DEFAULT_PROVIDER_CHECK:
         return check(store, config, strict_live=options.strict_live, options=options, base_ref=base_ref)
     return check(store, config, strict_live=options.strict_live)
+
+
+def _refresh_window_provider_checks(
+    store: Store, project: Path, config: StageMeshConfig, options: WindowOptions, base_ref: str,
+    checks: list[Check], provider_check: Callable[..., Check], *, pending_delivery: bool,
+    deadline: float, should_stop: Callable[[], bool], clock: Callable[[], float],
+) -> None:
+    """Refresh due provider evidence only for an admitted live window and its pools."""
+    if provider_check is not provider_pool_check or any(
+        check.name != "providers" and check.fatal and not check.ok for check in checks
+    ):
+        return
+    from .provider_acceptance import refresh_expired_quota_checks
+    from .provider_pool import IMPLEMENT, REVIEW
+
+    try:
+        # Check for a task before provider readiness: a due provider probe may
+        # be what makes planning or implementation possible.
+        if options.scope_id or not pending_delivery:
+            runnable, _ = planned_selection(store, replace(options, max_tasks=1), project)
+            if not runnable:
+                return
+        pool = _window_provider_pool(config, strict_live=options.strict_live)
+        enabled = set(pool.pool(IMPLEMENT)) | set(pool.pool(REVIEW))
+        if options.providers:
+            enabled.intersection_update(options.providers)
+        refresh_expired_quota_checks(
+            store, project, [adapter for name, adapter in pool.adapters.items() if name in enabled],
+            deadline=deadline, should_stop=should_stop, clock=clock,
+        )
+        refreshed = _check_window_providers(provider_check, store, config, options, base_ref)
+    except Exception as exc:  # noqa: BLE001 - provider recheck failure is a typed preflight result
+        refreshed = Check("providers", False, f"provider recheck unavailable: {type(exc).__name__}",
+                          fix="stagemesh capacity", provider_readiness="blocked")
+    checks[:] = [refreshed if check.name in {"providers", "planning_roles"} else check for check in checks]
 
 
 def _remote_baseline(project: Path, base_ref: str, *, plan: bool) -> str | None:
@@ -1485,27 +1516,13 @@ def run_window(
     if retained_only and retained_runner is not None:
         hooks = replace(hooks, run_task=retained_runner)
     implementation_only = any(check.provider_readiness == "implementation_only" for check in report.preflight)
-    # Refresh only after every non-provider admission check has passed. Plans and
-    # diagnostics use preflight alone and never spend provider calls.
-    if not retained_only and not implementation_only and (not options.scope_id or planned_selection(store, options, project)[0]) and provider_check is provider_pool_check and all(
-        check.name == "providers" or check.ok or not check.fatal for check in report.preflight
-    ):
-        from .provider_acceptance import refresh_expired_quota_checks
-        from .providers import adapters_from_config
-
-        try:
-            refresh_expired_quota_checks(
-                store, project, adapters_from_config(config, unattended=True), deadline=deadline,
-                should_stop=control.blocks_admission, clock=clock,
-            )
-            refreshed = _check_window_providers(provider_check, store, config, options, base_ref)
-        except Exception as exc:  # noqa: BLE001 - provider recheck failure is a typed preflight result
-            refreshed = Check("providers", False, f"provider recheck unavailable: {type(exc).__name__}",
-                              fix="stagemesh capacity", provider_readiness="blocked")
-        report.preflight = [
-            refreshed if check.name in {"providers", "planning_roles"} else check for check in report.preflight
-        ]
-        implementation_only = refreshed.provider_readiness == "implementation_only"
+    if not retained_only and not implementation_only:
+        _refresh_window_provider_checks(
+            store, project, config, options, base_ref, report.preflight, provider_check,
+            pending_delivery=bool(active_landing_recovery or pending_records), deadline=deadline,
+            should_stop=control.blocks_admission, clock=clock,
+        )
+        implementation_only = any(check.provider_readiness == "implementation_only" for check in report.preflight)
     failed = [check for check in report.preflight if not check.ok and check.fatal]
     if failed:
         report.refused = True

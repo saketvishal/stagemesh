@@ -154,10 +154,11 @@ from .provider_pause import (
 from .provider_pool import (
     IMPLEMENT,
     REVIEW,
+    STAGE_CAPABILITY,
     PooledExecutor,
     ProviderLog,
     ProviderPool,
-    default_pools,
+    configured_stage_pools,
     describe_verdicts,
 )
 from .providers import ProviderValidationError, adapters_from_config, stage_command_summary
@@ -1291,22 +1292,10 @@ def _build_coordinator(
             raise _SetupError(2)
         if _refuse_paused_explicit_provider(args, store):
             raise _SetupError(2)
-        stage_caps = {"IMPLEMENT": "code", "REVIEW": "review"}
-        capable = {
-            stage: {a.name for a in adapters if capability in a.capabilities} for stage, capability in stage_caps.items()
-        }
         priorities = {n: spec.priority for n, spec in config.provider_specs.items() if spec.priority is not None}
         weights = {n: spec.weight for n, spec in config.provider_specs.items() if spec.weight is not None}
         weights.update(config.provider_weights)  # routing.provider_weights wins over a provider's own weight
-        pools = default_pools(
-            sorted(adapter_by_name),
-            config.stage_routes,
-            config.provider_pools,
-            config.single_agent_provider,
-            config.routing_mode,
-            capable=capable,
-            priorities=priorities,
-        )
+        pools = configured_stage_pools(config, adapters, priorities=priorities)
         if chosen_name:  # an explicit --provider pins implementation to that one provider (no fallback)
             pools[IMPLEMENT] = (chosen_name,)
         pool = ProviderPool(
@@ -1996,23 +1985,7 @@ def _runtime_provider_selection(
             "--providers references provider(s) that are not configured: " + ", ".join(dict.fromkeys(unknown))
         )
     requested = tuple(dict.fromkeys(adapter_names[name.casefold()] for name in requested_raw))
-    stage_caps = {IMPLEMENT: "code", REVIEW: "review"}
-    capable = {
-        stage: {adapter.name for adapter in adapters if capability in adapter.capabilities}
-        for stage, capability in stage_caps.items()
-    }
-    priorities = {
-        name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None
-    }
-    effective = default_pools(
-        sorted(adapter.name for adapter in adapters),
-        config.stage_routes,
-        config.provider_pools,
-        config.single_agent_provider,
-        config.routing_mode,
-        capable=capable,
-        priorities=priorities,
-    )
+    effective = configured_stage_pools(config, adapters)
     enabled = set(effective[IMPLEMENT]) | set(effective[REVIEW])
     disabled = [name for name in requested if name not in enabled]
     if disabled:
@@ -4966,18 +4939,8 @@ def command_capacity(args: argparse.Namespace) -> int:
         )
         return 0
     adapter_by_name = {adapter.name: adapter for adapter in adapters}
-    stage_caps = {IMPLEMENT: "code", REVIEW: "review"}
-    capable = {stage: {a.name for a in adapters if capability in a.capabilities} for stage, capability in stage_caps.items()}
     priorities = {name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None}
-    pools = default_pools(
-        sorted(adapter_by_name),
-        config.stage_routes,
-        config.provider_pools,
-        config.single_agent_provider,
-        config.routing_mode,
-        capable=capable,
-        priorities=priorities,
-    )
+    pools = configured_stage_pools(config, adapters, priorities=priorities)
     store = Store(db_path(project))
     store.migrate()
     implementer = None
@@ -5484,18 +5447,7 @@ def command_config(args: argparse.Namespace) -> int:
     }
     adapters = adapters_from_config(config)
     adapter_by_name = {adapter.name: adapter for adapter in adapters}
-    stage_caps = {IMPLEMENT: "code", REVIEW: "review"}
-    capable = {stage: {a.name for a in adapters if capability in a.capabilities} for stage, capability in stage_caps.items()}
-    priorities = {name: spec.priority for name, spec in config.provider_specs.items() if spec.priority is not None}
-    pools = default_pools(
-        sorted(adapter_by_name),
-        config.stage_routes,
-        config.provider_pools,
-        config.single_agent_provider,
-        config.routing_mode,
-        capable=capable,
-        priorities=priorities,
-    )
+    pools = configured_stage_pools(config, adapters)
     effective_provider_commands = {
         adapter.name: redact_command_secrets(shlex.join(adapter.command))
         for adapter in sorted(adapters, key=lambda item: item.name)
@@ -5693,7 +5645,6 @@ def command_provider_authorization(args: argparse.Namespace) -> int:
     """Show, without any model call, which providers may run unattended in this project and exactly what each would run."""
     from . import provider_authorization
     from .config import load_config as load_project_config
-    from .provider_pool import default_pools
     from .providers import adapters_from_config
 
     previous = os.environ.get(provider_authorization.UNATTENDED_ENV)
@@ -5713,8 +5664,12 @@ def command_provider_authorization(args: argparse.Namespace) -> int:
             command = adapter.command_for(capability)
             stages[capability] = {"executable": command[0] if command else "", "model": provider_authorization.pinned_model(command)}
         providers.append({"provider": adapter.name, "authorized": adapter.denied is None, "denied": adapter.denied, "stages": stages})
-    pools = default_pools([a.name for a in adapters], config.stage_routes, config.provider_pools)
-    usable = {stage: [n for n in names if next((p for p in providers if p["provider"] == n), {}).get("authorized")] for stage, names in pools.items()}
+    authorized = {adapter.name: adapter for adapter in adapters if adapter.denied is None}
+    pools = configured_stage_pools(config, adapters)
+    usable = {
+        stage: [name for name in names if name in authorized and STAGE_CAPABILITY[stage] in authorized[name].capabilities]
+        for stage, names in pools.items()
+    }
     allow = config.authorized_providers
     problems = []
     if allow is None:

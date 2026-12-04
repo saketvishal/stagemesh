@@ -326,6 +326,23 @@ def test_provider_authorization_report_lists_only_authorized_providers(tmp_path,
     assert codex["stages"]["code"]["model"] == "known-good"
 
 
+def test_provider_authorization_reports_the_same_stage_pools_as_dispatch(tmp_path, capsys):
+    from stagemesh.cli import main
+
+    project = project_with(tmp_path, {
+        "authorization": {"unattended_providers": ["claude", "codex"]},
+        "providers": {
+            "claude": {"command": "claude -p", "capabilities": ["IMPLEMENT"]},
+            "codex": {"command": "codex exec --model reviewer", "capabilities": ["REVIEW"]},
+        },
+        "routing": {"pools": {"IMPLEMENT": ["claude", "codex"], "REVIEW": ["codex", "claude"]}},
+    })
+    assert main(["--project", str(project), "provider-authorization"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["model_calls_made"] == 0
+    assert report["unattended_pools"] == {"IMPLEMENT": ["claude"], "REVIEW": ["codex"]}
+
+
 @pytest.mark.parametrize(
     "argv",
     [
