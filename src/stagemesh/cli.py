@@ -1348,8 +1348,9 @@ def _build_coordinator(
             and pool.next_retry_at(store, task_stage or IMPLEMENT, target.task_id if target else "", implementer) is not None
         )
         if not ok and not temporary_queue_wait and not retained_only:
-            if task_stage == REVIEW and getattr(args, "json", False):
-                print(json.dumps({"stop_reason": "WAITING_FOR_REVIEW", "message": diagnostic}))
+            if target is not None and getattr(args, "json", False):
+                stop_reason = "WAITING_FOR_REVIEW" if task_stage == REVIEW else "WAITING_FOR_CAPACITY"
+                print(json.dumps({"stop_reason": stop_reason, "message": diagnostic}))
             else:
                 print(diagnostic, file=sys.stderr)
             raise _SetupError(2)

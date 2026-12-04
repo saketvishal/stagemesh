@@ -187,6 +187,41 @@ def test_dispatch_qualification_cannot_reuse_base_alias_for_changed_effective_co
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("refresh", "retry_expected"),
+    [("current", True), ("older", False), ("wrong_command", False), ("review_only", False)],
+)
+def test_requalification_releases_only_an_older_command_failure(tmp_path, refresh, retry_expected):
+    from stagemesh.provider_pool import IMPLEMENT, ProviderPool
+
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    pool = ProviderPool([adapter], {IMPLEMENT: (adapter.name,)}, require_live_acceptance=True)
+    with contextlib.closing(Store(tmp_path / "dispatch.db")) as store:
+        store.migrate()
+        if refresh == "older":
+            _dispatch_receipt(store, adapter)
+        pool.record_failure(store, IMPLEMENT, "1", adapter.name, "provider_qualification_command_changed")
+        if refresh == "current":
+            _dispatch_receipt(store, adapter)
+        elif refresh == "wrong_command":
+            other = RuntimeCommandAdapter(adapter.name, (sys.executable, "-c", "print('different')"))
+            _dispatch_receipt(store, other)
+        elif refresh == "review_only":
+            _dispatch_receipt(store, adapter, implementation_checked=False)
+
+        assert pool.evaluate(store, IMPLEMENT, "1")[0].eligible is retry_expected
+        pool.record_failure(store, IMPLEMENT, "1", adapter.name, "quota_rate_limit")
+        verdict, = pool.evaluate(store, IMPLEMENT, "1")
+        assert not verdict.eligible
+        deadline = pool.next_retry_at(store, IMPLEMENT, "1")
+        assert deadline == verdict.capacity_retry_at
+        assert (deadline is not None) is retry_expected
+        if retry_expected:
+            assert verdict.reason.startswith("provider_cooldown: quota_rate_limit")
+            pool.record_failure(store, IMPLEMENT, "1", adapter.name, "provider_qualification_command_changed")
+            assert pool.next_retry_at(store, IMPLEMENT, "1") is None
+
+
 @pytest.mark.parametrize("relative_path", [False, True])
 @pytest.mark.parametrize("same_target_aliases", [False, True])
 def test_dispatch_readiness_rejects_executable_rebound_by_launch_directory(tmp_path, monkeypatch, relative_path, same_target_aliases):

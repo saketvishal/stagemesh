@@ -26,7 +26,14 @@ from .efficiency import record_provider_call, take_call_usage
 from .execution import PROVIDER_TIMEOUT, ExecutionResult, Executor
 from .git import GitError
 from .persistence import Store
-from .provider_acceptance import LIVE_PASSING, live_acceptance_capacity_retry_at, live_acceptance_status, live_provider_readiness
+from .provider_acceptance import (
+    LIVE_PASSING,
+    PROVIDER_QUALIFICATION_COMMAND_CHANGED,
+    live_acceptance_capacity_retry_at,
+    live_acceptance_status,
+    live_provider_readiness,
+    require_dispatch_readiness,
+)
 from .provider_catalog import catalog_names
 from .provider_cooldown import (
     DEFAULT_FAILURE_COOLDOWN_SECONDS,
@@ -406,27 +413,13 @@ class ProviderPool:
             elif (capacity := stage_capacity(adapter, capability)) != CapacityKind.AVAILABLE:
                 verdicts.append(Verdict(name, False, _capacity_reason(adapter, capacity, capability)))
             else:
-                cooling = self.limiter.cooling(name) if self.limiter is not None else None
-                limiter_retry_at = (
-                    self.limiter.temporary_retry_at(name) if cooling is not None and self.limiter is not None else None
-                )
-                if cooling is not None and limiter_retry_at is None:
-                    verdicts.append(Verdict(name, False, cooling))
-                    continue
                 check_authority()
-                recent = self._recent_failure(store, stage, task_id, name, shared_quota=shared_quota)
-                if recent is not None and recent.reason == PROVIDER_UNAVAILABLE and stage_capacity(adapter, capability) == CapacityKind.AVAILABLE:
-                    record_provider_availability(store, name, stage, recent.event_id)
-                    recent = self._recent_failure(store, stage, task_id, name, shared_quota=shared_quota)
-                if recent is not None and (
-                    limiter_retry_at is None
-                    or recent.reason not in _TEMPORARY_CAPACITY_OUTCOMES
-                    or recent.retry_at > limiter_retry_at
-                ):
-                    retry_at = recent.retry_at if recent.reason in _TEMPORARY_CAPACITY_OUTCOMES else None
-                    verdicts.append(Verdict(name, False, recent.detail, retry_at))
-                elif cooling is not None:
-                    verdicts.append(Verdict(name, False, cooling))
+                cooldown = self._cooldown_verdict(
+                    store, stage, task_id, adapter, shared_quota=shared_quota,
+                    refresh_capacity=stage_capacity,
+                )
+                if cooldown is not None:
+                    verdicts.append(cooldown)
                 elif live_problem := self._live_acceptance_problem(store, adapter, capability):
                     verdicts.append(Verdict(name, False, live_problem, live_acceptance_blocked=True))
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
@@ -464,13 +457,39 @@ class ProviderPool:
             for v in verdicts
         ]
 
+    def _cooldown_verdict(
+        self, store: Store, stage: str, task_id: str | None, adapter: RuntimeCommandAdapter,
+        *, shared_quota: bool, refresh_capacity: Callable[[RuntimeCommandAdapter, str], str] | None = None,
+    ) -> Verdict | None:
+        """Use the same controlling cooldown for selection, reports and retry scheduling."""
+        provider = adapter.name
+        cooling = self.limiter.cooling(provider) if self.limiter is not None else None
+        limiter_retry_at = (
+            self.limiter.temporary_retry_at(provider) if cooling is not None and self.limiter is not None else None
+        )
+        if cooling is not None and limiter_retry_at is None:
+            return Verdict(provider, False, cooling)
+
+        recent = self._recent_failure(store, stage, task_id, adapter, shared_quota=shared_quota)
+        if (recent is not None and recent.reason == PROVIDER_UNAVAILABLE and refresh_capacity is not None
+                and refresh_capacity(adapter, STAGE_CAPABILITY[stage]) == CapacityKind.AVAILABLE):
+            record_provider_availability(store, provider, stage, recent.event_id)
+            recent = self._recent_failure(store, stage, task_id, adapter, shared_quota=shared_quota)
+        if recent is not None:
+            retry_at = recent.retry_at if recent.reason in _TEMPORARY_CAPACITY_OUTCOMES else None
+            if limiter_retry_at is None or retry_at is None or retry_at > limiter_retry_at:
+                return Verdict(provider, False, recent.detail, retry_at)
+        return Verdict(provider, False, cooling, limiter_retry_at) if cooling is not None else None
+
     def _recent_failure(
-        self, store: Store, stage: str, task_id: str | None, provider: str, *, shared_quota: bool,
+        self, store: Store, stage: str, task_id: str | None, adapter: RuntimeCommandAdapter, *, shared_quota: bool,
     ) -> _RecentProviderFailure | None:
+        provider = adapter.name
         now = time.time()
         cleared = cleared_at(store, provider)
         wide = provider_wide_outcomes()
         recovered_at = _last_answered_review(store, task_id, provider, cleared) if stage == REVIEW and task_id is not None else 0.0
+        requalified_at = None
         temporary: _RecentProviderFailure | None = None
         rows = store.conn.execute(
             "SELECT rowid AS sequence, id, payload, created_at FROM audit_events "
@@ -486,6 +505,8 @@ class ProviderPool:
                     or not _failure_applies_to_stage(payload, stage, shared_quota=shared_quota)):
                 continue
             reason = str(payload.get("reason") or "provider_failure")
+            if reason not in wide and (task_id is None or payload.get("task_id") != task_id):
+                continue
             if reason not in wide and reason != PROVIDER_TIMEOUT and row["created_at"] <= recovered_at:
                 continue
             age = int(now - row["created_at"])
@@ -497,15 +518,18 @@ class ProviderPool:
                 continue
             if reason == PROVIDER_UNAVAILABLE and row["sequence"] <= unavailable_recovery_cutoff(store, provider, stage):
                 continue
+            if reason == PROVIDER_QUALIFICATION_COMMAND_CHANGED:
+                if requalified_at is None:
+                    requalified_at = self._requalified_at(store, adapter, stage)
+                if requalified_at > row["created_at"]:
+                    continue
             if reason in wide:
                 detail = (
                     f"provider_cooldown: {reason} {age}s ago (cooldown {int(cooldown)}s, {max(0, int(retry_at - now))}s left; "
                     f"clear: stagemesh cooldown clear {provider})"
                 )
-            elif task_id is not None and payload.get("task_id") == task_id:
-                detail = f"recent_failure: {reason} {age}s ago (cooldown {int(cooldown)}s)"
             else:
-                continue
+                detail = f"recent_failure: {reason} {age}s ago (cooldown {int(cooldown)}s)"
             failure = _RecentProviderFailure(reason, detail, str(row["id"]), retry_at)
             if reason not in _TEMPORARY_CAPACITY_OUTCOMES:
                 return failure
@@ -513,81 +537,46 @@ class ProviderPool:
                 temporary = failure
         return temporary
 
+    def _requalified_at(self, store: Store, adapter: RuntimeCommandAdapter, stage: str) -> float:
+        from .provider_operations import OperationRefusal
+
+        try:
+            evidence = require_dispatch_readiness(
+                store, adapter.name, STAGE_CAPABILITY[stage], adapter=adapter,
+                ttl_seconds=self.live_acceptance_ttl_seconds,
+            )
+        except OperationRefusal:
+            return 0.0
+        return float(evidence["checked_at"])
+
     def next_retry_at(self, store: Store, stage: str, task_id: str, implementer: str | None = None) -> float | None:
         """Earliest known temporary outage deadline for a usable provider in this task's pool.
 
         Missing tools, authentication, malformed responses and no-progress are not temporary
         capacity waits. A reviewer must still be independent when its capacity returns.
         """
-        deadlines: dict[str, float] = {}
-        blocked: set[str] = set()
+        capability = STAGE_CAPABILITY.get(stage)
+        if capability is None:
+            return None
+        deadlines = []
+        shared_quota = _shared_quota_applies(store, task_id, self.project)
+        implementer_adapter = self.adapters.get(implementer) if implementer else None
         for name in self.pool(stage):
             adapter = self.adapters.get(name)
-            if adapter is not None and (adapter.denied or is_provider_paused(store, name)):
-                blocked.add(name)
-        recovered_at: dict[str, float] = {}
-        wide = provider_wide_outcomes()
-        now = time.time()
-        shared_quota = _shared_quota_applies(store, task_id, self.project)
-        if self.limiter is not None:
-            for name in self.pool(stage):
-                if name in blocked:
+            if adapter is None or adapter.denied or is_provider_paused(store, name):
+                continue
+            cooldown = self._cooldown_verdict(store, stage, task_id, adapter, shared_quota=shared_quota)
+            if cooldown is None or cooldown.capacity_retry_at is None:
+                continue
+            if capability not in adapter.capabilities or _stage_capacity(adapter, capability) != CapacityKind.AVAILABLE:
+                continue
+            if stage == REVIEW:
+                if self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
                     continue
-                adapter = self.adapters.get(name)
-                if adapter is None or STAGE_CAPABILITY[stage] not in adapter.capabilities or _stage_capacity(adapter, STAGE_CAPABILITY[stage]) != CapacityKind.AVAILABLE:
+                if _governed_review_problem(store, task_id, adapter, self.project, None) is not None:
                     continue
-                if stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, self.adapters.get(implementer)):
-                    continue
-                deadline = self.limiter.temporary_retry_at(name)
-                if deadline is not None and deadline > now:
-                    deadlines[name] = deadline
-                elif deadline is None and self.limiter.cooling(name) is not None:
-                    blocked.add(name)
-        rows = store.conn.execute(
-            "SELECT rowid AS sequence, payload, created_at FROM audit_events WHERE event_type=? ORDER BY created_at DESC, rowid DESC",
-            (PROVIDER_FAILURE_EVENT,),
-        )
-        for row in rows:
-            try:
-                payload = json.loads(row["payload"])
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(payload, dict) or not _failure_applies_to_stage(payload, stage, shared_quota=shared_quota):
-                continue
-            name = str(payload.get("provider", ""))
-            reason = str(payload.get("reason", ""))
-            if name in blocked or name not in self.pool(stage):
-                continue
-            cleared = cleared_at(store, name)
-            if row["created_at"] <= cleared:
-                continue
-            if payload.get("task_id") != task_id and reason not in wide:
-                continue
-            cooldown = _failure_cooldown_seconds(reason, self.cooldown_seconds)
-            deadline = retry_deadline(payload, float(row["created_at"]), cooldown)
-            if cooldown <= 0 or deadline <= now:
-                continue
-            if reason == PROVIDER_UNAVAILABLE and row["sequence"] <= unavailable_recovery_cutoff(store, name, stage):
-                continue
-            if stage == REVIEW and reason not in wide and reason != PROVIDER_TIMEOUT:
-                if name not in recovered_at:
-                    recovered_at[name] = _last_answered_review(store, task_id, name, cleared)
-                if row["created_at"] <= recovered_at[name]:
-                    continue
-            if reason not in _TEMPORARY_CAPACITY_OUTCOMES:
-                blocked.add(name)
-                deadlines.pop(name, None)
-                continue
-            adapter = self.adapters.get(name)
-            if adapter is None or STAGE_CAPABILITY[stage] not in adapter.capabilities or _stage_capacity(adapter, STAGE_CAPABILITY[stage]) != CapacityKind.AVAILABLE:
-                continue
-            if stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, self.adapters.get(implementer)):
-                continue
-            deadlines[name] = max(deadline, deadlines.get(name, 0.0))
-        if stage == REVIEW:
-            return min((deadline for name, deadline in deadlines.items()
-                        if _governed_review_problem(store, task_id, self.adapters[name], self.project, None) is None), default=None)
-        return min(deadlines.values(), default=None)
+            deadlines.append(cooldown.capacity_retry_at)
+        return min(deadlines, default=None)
 
     def record_failure(
         self,
@@ -907,15 +896,15 @@ class ProviderPool:
         implementer: str | None = None,
     ) -> tuple[bool, str, list[Verdict], list[Verdict]]:
         """Check only the provider pool needed by the task's current stage."""
-        impl = self.evaluate(store, IMPLEMENT, task_id)
-        candidate = store.latest_candidate(task_id) if stage == REVIEW and task_id is not None else None
-        review = self.evaluate(store, REVIEW, task_id, implementer if stage == REVIEW else None,
-                               candidate_sha=str(candidate["sha"]) if candidate is not None else None)
         if stage in {IMPLEMENT, "PLAN"}:
             return self.preflight(
                 store, task_id, implementation_only=task_id is not None and self.project is not None
                 and approved_implementation_work(store, self.project, task_id),
             )
+        impl = self.evaluate(store, IMPLEMENT, task_id)
+        candidate = store.latest_candidate(task_id) if stage == REVIEW and task_id is not None else None
+        review = self.evaluate(store, REVIEW, task_id, implementer if stage == REVIEW else None,
+                               candidate_sha=str(candidate["sha"]) if candidate is not None else None)
         if stage == REVIEW:
             reviewers = [self.adapters[v.provider] for v in review if v.eligible]
             if self.require_independent and implementer:
