@@ -40,11 +40,11 @@ class ClaudeIdentityUnavailable(RuntimeError):
 def claude_candidate_diff(checkout: Path, baseline: str, candidate: str) -> str:
     """Read a complete text diff while preserving its original line endings."""
     command = ["git", "-c", "core.longpaths=true", "diff", "--no-ext-diff", "--no-textconv",
-               "--no-color", "--no-renames", "--submodule=short"]
+               "--no-color", "--no-renames", "--ignore-submodules=none", "--submodule=short"]
 
-    def capture(option: str) -> str:
+    def capture(*options: str) -> str:
         result = subprocess.run(
-            [*command, option, baseline, candidate, "--"], cwd=checkout, stdin=subprocess.DEVNULL,
+            [*command, *options, baseline, candidate, "--"], cwd=checkout, stdin=subprocess.DEVNULL,
             capture_output=True, timeout=15, check=True,
         )
         if len(result.stdout) > _MAX_REVIEW_PACKAGE:
@@ -52,13 +52,17 @@ def claude_candidate_diff(checkout: Path, baseline: str, candidate: str) -> str:
         return result.stdout.decode("utf-8", errors="strict")
 
     try:
-        paths = capture("--numstat")
-        if not paths or any(row.startswith("-\t") for row in paths.splitlines()):
+        paths = capture("--raw", "--numstat")
+        for row in paths.splitlines():
+            gitlink = row.startswith(":") and "160000" in row[1:].split(" ", 2)[:2]
+            if gitlink or row.startswith("-\t"):
+                raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
+        if not paths:
             raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
-        patch = capture("--full-index")
+        patch = capture("--patch", "--full-index")
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable") from exc
-    if not patch.strip() or any(line.startswith(("+Subproject commit ", "-Subproject commit ")) for line in patch.splitlines()):
+    if not patch.strip() or "\x00" in patch:
         raise ClaudeIdentityUnavailable("claude_turn_patch_unavailable")
     return patch
 

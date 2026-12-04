@@ -443,13 +443,21 @@ def test_normal_review_completion_requires_bound_package_and_result(tmp_path, mo
             review_operations.leave_review(token)
 
 
-@pytest.mark.parametrize("updated", [b"new\r\n", b"\x00not reviewable"])
-def test_claude_review_diff_preserves_text_and_refuses_binary(tmp_path, updated):
+@pytest.mark.parametrize(("updated", "force_text"), [
+    (b"new\r\n", False),
+    (b"Subproject commit is valid text\r\n", False),
+    (b"\x00not reviewable", False),
+    (b"\x00not reviewable", True),
+])
+def test_claude_review_diff_preserves_text_and_refuses_binary(tmp_path, updated, force_text):
     def git(*args):
         return subprocess.check_output(["git", "-c", "user.name=StageMesh Fixture", "-c",
                                         "user.email=fixture@example.test", "-c", "core.autocrlf=false", *args], cwd=tmp_path)
 
     git("init", "-q")
+    if force_text:
+        (tmp_path / ".gitattributes").write_text("artifact diff\n", encoding="utf-8")
+        git("add", ".gitattributes")
     artifact = tmp_path / "artifact"
     artifact.write_bytes(b"old\r\n")
     git("add", "artifact")
@@ -463,4 +471,27 @@ def test_claude_review_diff_preserves_text_and_refuses_binary(tmp_path, updated)
         with pytest.raises(ClaudeIdentityUnavailable, match="patch_unavailable"):
             claude_candidate_diff(tmp_path, base, candidate)
     else:
-        assert "-old\r\n+new\r\n" in claude_candidate_diff(tmp_path, base, candidate)
+        assert f"-old\r\n+{updated.decode()}" in claude_candidate_diff(tmp_path, base, candidate)
+
+
+def test_claude_review_refuses_gitlink_even_when_git_is_configured_to_hide_it(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=StageMesh Fixture", "-c",
+                                        "user.email=fixture@example.test", *args], cwd=tmp_path)
+
+    git("init", "-q")
+    git("config", "diff.ignoreSubmodules", "all")
+    artifact = tmp_path / "artifact"
+    artifact.write_text("old\n", encoding="utf-8")
+    git("add", "artifact")
+    git("commit", "-qm", "Baseline")
+    base = git("rev-parse", "HEAD").decode().strip()
+
+    artifact.write_text("new\n", encoding="utf-8")
+    git("add", "artifact")
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},component")
+    git("commit", "-qm", "Candidate with gitlink")
+    candidate = git("rev-parse", "HEAD").decode().strip()
+
+    with pytest.raises(ClaudeIdentityUnavailable, match="patch_unavailable"):
+        claude_candidate_diff(tmp_path, base, candidate)
