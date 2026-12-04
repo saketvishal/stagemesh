@@ -54,7 +54,11 @@ def pin_windows_provider_image(executable: Path) -> Iterator[tuple[Path, str]]:
     resolved = executable.resolve(strict=True)
     if resolved.suffix.casefold() != ".exe" or not resolved.is_file():
         raise operations.OperationRefusal("provider_canonical_image_pin_unavailable")
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    load_library = getattr(ctypes, "WinDLL", None)
+    open_os_handle = getattr(msvcrt, "open_osfhandle", None)
+    if load_library is None or open_os_handle is None:
+        raise operations.OperationRefusal("provider_canonical_image_pin_unavailable")
+    kernel = load_library("kernel32", use_last_error=True)
     open_file = kernel.CreateFileW
     open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -66,7 +70,7 @@ def pin_windows_provider_image(executable: Path) -> Iterator[tuple[Path, str]]:
     if handle == ctypes.c_void_p(-1).value:
         raise operations.OperationRefusal("provider_canonical_image_pin_unavailable")
     try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        fd = open_os_handle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except OSError:
         kernel.CloseHandle(handle)
         raise
