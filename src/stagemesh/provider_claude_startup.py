@@ -69,40 +69,33 @@ class ClaudeStartup:
     config_sha256: str
     account_reference: str
     model: str
-    worker_sid_sha256: str
 
     @classmethod
     def from_readiness(cls, data: object, *, project: Path) -> ClaudeStartup:
         if os.name != "nt" or not isinstance(data, dict):
             raise ClaudeIdentityUnavailable("claude_startup_host_unqualified")
-        required = {"home", "config_sha256", "account_reference", "model", "worker_sid_sha256",
-                    "sdk_version", "isolation", "subscription"}
+        required = {"home", "config_sha256", "account_reference", "model", "sdk_version", "subscription"}
         if (data.keys() != required or any(not isinstance(value, str) or not value or value.strip() != value
                                            for value in data.values())
                 or data["sdk_version"] != PINNED_CLAUDE_AGENT_SDK
-                or data["isolation"] != "dedicated_windows_worker"
                 or data["subscription"] != "claude.ai:firstParty"):
             raise ClaudeIdentityUnavailable("claude_startup_host_unqualified")
-        for name in ("config_sha256", "account_reference", "worker_sid_sha256"):
+        for name in ("config_sha256", "account_reference"):
             if len(data[name]) != 64 or any(part not in "0123456789abcdef" for part in data[name]):
                 raise ClaudeIdentityUnavailable("claude_startup_host_unqualified")
+        _require_native_review_isolation()
         require_claude_agent_sdk()
         home = Path(data["home"])
-        startup = cls(home, data["config_sha256"], data["account_reference"], data["model"], data["worker_sid_sha256"])
+        startup = cls(home, data["config_sha256"], data["account_reference"], data["model"])
         try:
             if (not home.is_absolute() or home.resolve(strict=True) != home or not home.is_dir()
                     or home.is_relative_to(project.resolve()) or project.resolve().is_relative_to(home)
                     or home == Path.home().joinpath(".claude").resolve()):
                 raise ClaudeIdentityUnavailable("claude_startup_home_unqualified")
-            whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
-            identity = subprocess.check_output([str(whoami), "/user", "/fo", "csv", "/nh"], timeout=4)
-            current_sid = identity.strip().rsplit(b",", 1)[-1].strip(b'"').decode("ascii")
-        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             if isinstance(exc, ClaudeIdentityUnavailable):
                 raise
             raise ClaudeIdentityUnavailable("claude_startup_host_unqualified") from None
-        if not current_sid.startswith("S-1-") or hashlib.sha256(current_sid.encode("ascii")).hexdigest() != startup.worker_sid_sha256:
-            raise ClaudeIdentityUnavailable("claude_startup_worker_changed")
         startup.check_config()
         return startup
 
@@ -133,6 +126,11 @@ class ClaudeStartup:
         values = {key: value for key, value in os.environ.items() if key.upper() in allowed}
         return {**values, **launch.environment(), "CLAUDE_CONFIG_DIR": str(self.home),
                 "CLAUDE_CODE_ENTRYPOINT": "sdk-py"}
+
+
+def _require_native_review_isolation() -> None:
+    """Refuse native review until StageMesh can verify the task process boundary."""
+    raise ClaudeIdentityUnavailable("claude_startup_native_isolation_unverified")
 
 
 def _attributes(*groups: object) -> dict[str, str]:

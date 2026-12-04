@@ -738,7 +738,7 @@ def test_process_bind_failure_reaps_child_and_preserves_unknown_outcome(tmp_path
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the qualified app-server mode is native Windows")
-@pytest.mark.parametrize("defect", [None, "no_startup", "account_mismatch", "composed_review"])
+@pytest.mark.parametrize("defect", [None, "no_startup", "account_mismatch", "composed_review", "review_isolation_unverified"])
 def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_path, monkeypatch, defect):
     import hashlib
     import subprocess
@@ -749,7 +749,8 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
     from stagemesh.provider_identity_receipts import COMMAND_READINESS, CanonicalProviderIdentity
 
     modes = {"codex": "noop"}
-    if defect == "composed_review":
+    with_review = defect in {"composed_review", "review_isolation_unverified"}
+    if with_review:
         pytest.importorskip("claude_agent_sdk")
         modes["claude"] = "noop"
     pools = {IMPLEMENT: ("codex",), REVIEW: ("claude",)} if "claude" in modes else None
@@ -813,11 +814,12 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
     launch = providers._launch_provider_process
     starts = []
 
-    if defect == "composed_review":
+    if with_review:
         import shutil
         from test_provider_claude_startup import make_synthetic_claude_reviewer
         from test_review_operation_dispatch import bind_review_inputs
 
+        from stagemesh import provider_claude_startup
         from stagemesh.provider_claude_startup import CLAUDE_OWNED_REVIEW_ARGS, PINNED_CLAUDE_AGENT_SDK
         from stagemesh.provider_identity_receipts import BOUND_REVIEW_RESULT
 
@@ -835,14 +837,13 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
         claude_home.mkdir()
         settings = b'{"disableAllHooks":true}'
         (claude_home / "settings.json").write_bytes(settings)
-        whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
-        worker_sid = subprocess.check_output([str(whoami), "/user", "/fo", "csv", "/nh"]).strip().rsplit(b",", 1)[-1].strip(b'"')
+        if defect == "composed_review":
+            monkeypatch.setattr(provider_claude_startup, "_require_native_review_isolation", lambda: None)
         expected_review = CanonicalProviderIdentity.from_verified_channel("anthropic", "review-account", "review-account")
         _dispatch_receipt(rig.store, claude, claude_startup={
             "home": str(claude_home), "config_sha256": hashlib.sha256(settings).hexdigest(),
             "account_reference": expected_review.account_reference, "model": "synthetic-model",
-            "sdk_version": PINNED_CLAUDE_AGENT_SDK, "worker_sid_sha256": hashlib.sha256(worker_sid).hexdigest(),
-            "isolation": "dedicated_windows_worker", "subscription": "claude.ai:firstParty",
+            "sdk_version": PINNED_CLAUDE_AGENT_SDK, "subscription": "claude.ai:firstParty",
         })
         _dispatch_receipt(rig.store, adapter, codex_startup={
             "home": str(home), "config_sha256": hashlib.sha256(config).hexdigest(),
@@ -884,8 +885,14 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
 
     monkeypatch.setattr(providers, "_launch_provider_process", launch_synthetic)
     try:
-        rig.tick(4 if defect == "composed_review" else 2)
+        rig.tick(4 if with_review else 2)
         terminals = [row for row in provider_operations._history(rig.store) if row["event"] == "terminal"]
+        if defect == "review_isolation_unverified":
+            assert len(starts) == 1, rig.text()
+            assert [row["status"] for row in terminals][:2] == ["SUCCEEDED", "NOT_STARTED"]
+            assert rig.store.latest_candidate(TASK)
+            assert not list(rig.store.task_audit_events(BOUND_REVIEW_RESULT, TASK))
+            return
         if defect == "composed_review":
             assert len(starts) == 2, rig.text()
             assert [row["status"] for row in terminals] == ["SUCCEEDED", "SUCCEEDED"]

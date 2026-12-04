@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 
+from stagemesh import provider_claude_startup
 from stagemesh import provider_operations as operations
 from stagemesh import provider_review_operations as review_operations
 from stagemesh.contracts import bind_contract
@@ -21,9 +22,11 @@ from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionStatus
 from stagemesh.execution import communicate_bounded
 from stagemesh.persistence import Store
 from stagemesh.provider_claude_startup import (
+    PINNED_CLAUDE_AGENT_SDK,
     ClaudeIdentityUnavailable,
     ClaudeLaunchTelemetry,
     ClaudeReviewTurn,
+    ClaudeStartup,
     ClaudeStartupIdentity,
     authenticate_launch,
     claude_candidate_diff,
@@ -44,6 +47,32 @@ from stagemesh.review_identity import command_snapshot, record_implementation_id
 
 def attributes(**fields: str) -> list[dict[str, object]]:
     return [{"key": key, "value": {"stringValue": value}} for key, value in fields.items()]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the governed Claude review mode is native Windows")
+def test_review_readiness_cannot_substitute_for_native_isolation(tmp_path, monkeypatch) -> None:
+    home = tmp_path / "review-config"
+    home.mkdir()
+    settings = b'{"disableAllHooks":true}'
+    (home / "settings.json").write_bytes(settings)
+    monkeypatch.setattr(provider_claude_startup, "require_claude_agent_sdk", lambda: None)
+    readiness = {
+        "home": str(home.resolve()),
+        "config_sha256": hashlib.sha256(settings).hexdigest(),
+        "account_reference": "a" * 64,
+        "model": "synthetic-model",
+        "sdk_version": PINNED_CLAUDE_AGENT_SDK,
+        "subscription": "claude.ai:firstParty",
+    }
+    with pytest.raises(ClaudeIdentityUnavailable, match="claude_startup_native_isolation_unverified"):
+        ClaudeStartup.from_readiness(readiness, project=tmp_path / "checkout")
+
+    whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+    sid = subprocess.check_output([str(whoami), "/user", "/fo", "csv", "/nh"], timeout=4)
+    readiness["worker_sid_sha256"] = hashlib.sha256(sid.strip().rsplit(b",", 1)[-1].strip(b'"')).hexdigest()
+    readiness["isolation"] = "dedicated_windows_worker"
+    with pytest.raises(ClaudeIdentityUnavailable, match="claude_startup_host_unqualified"):
+        ClaudeStartup.from_readiness(readiness, project=tmp_path / "checkout")
 
 
 def test_accepts_one_authenticated_header_and_rejects_ambiguous_headers() -> None:
