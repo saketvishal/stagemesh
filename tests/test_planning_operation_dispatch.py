@@ -393,6 +393,153 @@ def test_actual_dispatch_reservation_is_committed_before_process_start(tmp_path,
     assert any(row["inputs"]["role"] == role.upper() for row in starts)
 
 
+@pytest.mark.parametrize("role", ["planner", "challenger"])
+@pytest.mark.parametrize("change, reason", [
+    ("allowlist", "provider_not_authorized"),
+    ("repository", "planning_operation_inputs_changed"),
+    ("contract", "operation_contract_changed"),
+    ("invalid_contract", "planning_authority_invalid"),
+])
+def test_authority_change_after_reservation_refuses_planning_dispatch(tmp_path, monkeypatch, role, change, reason):
+    from test_planning_execution import _governed_config, _script
+    from test_run_ready import _project, _run
+
+    from stagemesh import planning_execution, provider_operations
+
+    script = _script(tmp_path)
+    config = _governed_config(script)
+    project = _project(tmp_path, ["T-1"], config=config)
+    config_path = project / ".stagemesh" / "config.json"
+    config_text = config_path.read_text(encoding="utf-8")
+    contract_path = project / ".stagemesh" / "contracts" / "T-1.json"
+    contract_text = contract_path.read_text(encoding="utf-8")
+    original_reserve = provider_operations.reserve_attempt
+    popen = planning_execution.subprocess.Popen
+    starts = []
+
+    def reserve_and_change_authority(store, inputs, *, claim_id, command):
+        intent = original_reserve(store, inputs, claim_id=claim_id, command=command)
+        if inputs.role == role.upper():
+            if change == "allowlist":
+                config["authorization"]["unattended_providers"].remove(role)
+                config["planning_gate"][f"{role}_provider"] = "fallback"
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+            elif change == "repository":
+                config["github"]["repo"] = "changed-planning"
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+            elif change == "invalid_contract":
+                contract_path.write_text("{broken", encoding="utf-8")
+            else:
+                contract = json.loads(contract_text)
+                contract["objective"] = "Changed after the planning reservation"
+                contract_path.write_text(json.dumps(contract), encoding="utf-8")
+        return intent
+
+    def track_start(command, *args, **kwargs):
+        if str(script) in command:
+            starts.append(command[-1])
+        return popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(provider_operations, "reserve_attempt", reserve_and_change_authority)
+    monkeypatch.setattr(planning_execution.subprocess, "Popen", track_start)
+    _, result = _run(project)
+    assert starts == ([] if role == "planner" else ["planner"])
+    assert result["detail"]["next_action"] == reason, result
+    store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    try:
+        events = [
+            json.loads(row["payload"])
+            for row in store.task_audit_events("provider.operation", "T-1")
+        ]
+        intent, terminal = events[-2:]
+        assert intent["event"] == "intent" and intent["inputs"]["role"] == role.upper()
+        assert terminal["event"] == "terminal" and terminal["status"] == "NOT_STARTED"
+        expected = reason if change == "allowlist" else "planning_dispatch_authority_changed"
+        assert terminal["result"] == expected
+        execution = store.conn.execute(
+            "SELECT status, pid FROM executions WHERE id=?", (intent["execution_id"],)
+        ).fetchone()
+        assert tuple(execution) == ("FAILED", None)
+    finally:
+        store.close()
+
+    config_path.write_text(config_text, encoding="utf-8")
+    contract_path.write_text(contract_text, encoding="utf-8")
+    monkeypatch.setattr(provider_operations, "reserve_attempt", original_reserve)
+    _, result = _run(project)
+    assert result["detail"]["next_action"] == "obtain_planning_approval", result
+    assert starts == ["planner", "challenger"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_planning_binding_failure_reaps_child_and_preserves_unknown_ownership(
+    tmp_path, monkeypatch, committed
+):
+    from test_planning_execution import _governed_config, _script
+    from test_run_ready import _project, _run
+
+    from stagemesh import planning_execution, provider_operations
+
+    script = _script(tmp_path)
+    project = _project(tmp_path, ["T-1"], config=_governed_config(script))
+    popen = planning_execution.subprocess.Popen
+    original_bind = provider_operations.bind_process
+    launched = []
+
+    def track_start(command, *args, **kwargs):
+        proc = popen(command, *args, **kwargs)
+        if str(script) in command:
+            launched.append((proc, kwargs["cwd"].parent))
+        return proc
+
+    def fail_binding(*args, **kwargs):
+        assert launched[-1][0].poll() is None
+        if committed:
+            original_bind(*args, **kwargs)
+        raise OSError("planning process binding cut")
+
+    monkeypatch.setattr(planning_execution.subprocess, "Popen", track_start)
+    monkeypatch.setattr(provider_operations, "bind_process", fail_binding)
+    try:
+        with pytest.raises(OSError, match="planning process binding cut"):
+            _run(project)
+        assert len(launched) == 1
+        child, workspace = launched[0]
+        assert child.returncode is not None
+        assert workspace.exists()
+
+        _, result = _run(project)
+        assert result["detail"]["next_action"] == "operation_unknown", result
+        assert len(launched) == 1
+        store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+        try:
+            events = [
+                json.loads(row["payload"])
+                for row in store.task_audit_events("provider.operation", "T-1")
+            ]
+            expected = [("intent", None)]
+            if committed:
+                expected.append(("process", None))
+            expected.append(("terminal", "UNKNOWN"))
+            assert [(row["event"], row.get("status")) for row in events] == expected
+            execution = store.conn.execute(
+                "SELECT status, pid, result FROM executions"
+            ).fetchone()
+            assert tuple(execution) == (
+                "RUNNING", child.pid if committed else None, "cleanup_incomplete",
+            )
+        finally:
+            store.close()
+    finally:
+        for child, workspace in launched:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                stream.close()
+            planning_execution._cleanup_review_workspace(workspace)
+
+
 @pytest.mark.parametrize("artifact", ["plan", "challenge"])
 def test_artifact_publication_cut_reuses_result_without_another_provider(
     tmp_path, monkeypatch, artifact

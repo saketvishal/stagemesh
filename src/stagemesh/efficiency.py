@@ -59,6 +59,16 @@ _CITATION = re.compile(r"[0-9a-f]{64}")
 _OBSERVATION_DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?")
 _OBSERVATION_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
 _OBSERVATION_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_OBSERVATION_CURRENCY = re.compile(r"[A-Z]{3}")
+_PERIOD_OBSERVATION_UNITS = {
+    "subscription_spend": ("currency", _OBSERVATION_CURRENCY),
+    "api_billed_amount": ("currency", _OBSERVATION_CURRENCY),
+    "purchased_credit_usage": ("unit", re.compile("credits")),
+}
+_BILLING_STATEMENT_LABELS = {
+    "api_billed_amount": "API billed amount",
+    "purchased_credit_usage": "purchased credits used",
+}
 
 _SPACE = re.compile(r"\s+")
 _DIGITS = re.compile(r"\d+")
@@ -1281,14 +1291,18 @@ def _observation_amount(value: object) -> str:
     return _matching_text(value, _OBSERVATION_DECIMAL)
 
 
-def _spend_scope(raw: object) -> tuple[str, str, str]:
-    value = _observation_fields(raw, {"amount", "currency", "period_start", "period_end"})
+def _period_scope(raw: object, kind: str, observed: datetime) -> tuple[str, str, str]:
+    unit_key, unit_pattern = _PERIOD_OBSERVATION_UNITS[kind]
+    value = _observation_fields(raw, {"amount", unit_key, "period_start", "period_end"})
     _observation_amount(value["amount"])
-    currency = _matching_text(value["currency"], re.compile(r"[A-Z]{3}"))
+    unit = _matching_text(value[unit_key], unit_pattern)
     start, end = (_matching_text(value[key], _OBSERVATION_DAY) for key in ("period_start", "period_end"))
-    if not 0 < (date.fromisoformat(end) - date.fromisoformat(start)).days <= 366:
+    end_date = date.fromisoformat(end)
+    if not 0 < (end_date - date.fromisoformat(start)).days <= 366:
         raise ObservationError("INVALID_PERIOD")
-    return currency, start, end
+    if kind in _BILLING_STATEMENT_LABELS and end_date > observed.date():
+        raise ObservationError("INVALID_PERIOD")
+    return unit, start, end
 
 
 def _quota_scope(raw: object, observed: datetime) -> tuple[str]:
@@ -1327,8 +1341,8 @@ def _observation_scope(record: object) -> tuple[str, ...]:
         raise ObservationError("INVALID_VALUE")
     observed = _observation_time(row["observed_at"])
     kind = row["kind"]
-    if kind == "subscription_spend":
-        scope = _spend_scope(row["value"])
+    if isinstance(kind, str) and kind in _PERIOD_OBSERVATION_UNITS:
+        scope = _period_scope(row["value"], kind, observed)
     elif kind == "quota_snapshot":
         scope = _quota_scope(row["value"], observed)
     else:
@@ -1368,7 +1382,7 @@ def _advance_observation(
         raise ObservationError("INVALID_SUPERSESSION")
     if head is not None and _observation_time(row["observed_at"]) < _observation_time(head["observed_at"]):
         raise ObservationError("INVALID_SUPERSESSION")
-    if scope[0] == "subscription_spend" and head is None:
+    if scope[0] in _PERIOD_OBSERVATION_UNITS and head is None:
         start, end = scope[3:]
         if any(key[:3] == scope[:3] and key[3] < end and start < key[4] for key in heads):
             raise ObservationError("OVERLAPPING_PERIOD")
@@ -1470,10 +1484,14 @@ def _operator_observation_report(store: Store, providers: set[str], now: datetim
     for scope, row in sorted(heads.items()):
         expired = scope[0] == "quota_snapshot" and _observation_time(row["value"]["expires_at"]) <= now
         available = row["provider"] in providers and _observation_time(row["observed_at"]) <= now and not expired
+        observation = {**row, "provenance": "OPERATOR_INPUT"} if available else None
+        if observation is not None and scope[0] in _BILLING_STATEMENT_LABELS:
+            # The import records the operator's cited source without authenticating it.
+            observation["source"] = {"provenance": "BILLING_STATEMENT", "authenticated": False}
         entries.append({
             "kind": scope[0], "provider": row["provider"], "scope": list(scope[2:]),
             "state": "RECORDED" if available else "UNKNOWN",
-            "observation": {**row, "provenance": "OPERATOR_INPUT"} if available else None,
+            "observation": observation,
         })
     return {"state": "RECORDED" if any(item["state"] == "RECORDED" for item in entries) else "UNKNOWN", "entries": entries}
 
@@ -1686,15 +1704,20 @@ def _format_observations(summary: dict[str, Any]) -> list[str]:
     lines = [f"operator observations (OPERATOR_INPUT): {summary['state']}"]
     for item in summary["entries"]:
         row = item["observation"]
+        kind = item["kind"]
         if row is None:
             detail = "UNKNOWN"
-        elif row["kind"] == "subscription_spend":
+        elif kind in _PERIOD_OBSERVATION_UNITS:
             value = row["value"]
-            detail = f"{value['amount']} {value['currency']} [{value['period_start']}, {value['period_end']})"
+            unit_key, _pattern = _PERIOD_OBSERVATION_UNITS[kind]
+            detail = f"{value['amount']} {value[unit_key]} [{value['period_start']}, {value['period_end']})"
         else:
             value = row["value"]
             detail = f"{value['remaining']} {value['unit']} remaining, expires {value['expires_at']}"
-        lines.append(f"  {item['provider']} {item['kind']} {' '.join(item['scope'])}: {detail}")
+        if kind in _BILLING_STATEMENT_LABELS:
+            lines.append(f"  {item['provider']} {_BILLING_STATEMENT_LABELS[kind]} {detail} (BILLING_STATEMENT, unauthenticated)")
+        else:
+            lines.append(f"  {item['provider']} {kind} {' '.join(item['scope'])}: {detail}")
     return lines
 
 

@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -200,6 +201,87 @@ def test_executable_change_after_final_config_check_aborts_publication(project, 
     assert checks == 2
     assert project.read_bytes() == original and prior_backup.read_bytes() == b"previous backup"
     assert {path.name for path in project.parent.iterdir()} == {"config.json", "config.json.bak", ".config.json.lock"}
+
+
+@pytest.mark.parametrize("change", ("executable", "replacement", "resolution", "interpreter"))
+def test_stage_identity_drift_at_config_publication_refuses_save(project, capsys, monkeypatch, change) -> None:
+    executable = Path(os.environ["PATH"]) / ("codex.exe" if os.name == "nt" else "codex")
+    affected = executable
+    if change == "interpreter":
+        if sys.platform != "linux":
+            pytest.skip("direct script interpreter identity is checked on Linux")
+        affected = executable.with_name("codex-interpreter")
+        affected.write_bytes(b"inert interpreter fixture")
+        affected.chmod(0o755)
+        executable.write_text(f"#!{affected}\n# inert Codex fixture\n", encoding="utf-8")
+    if change == "resolution":
+        replacement = _stub_codex(project.parents[2] / "replacement", b"replacement Codex")
+    if change == "replacement":
+        replacement = executable.with_name("byte-identical-codex")
+        replacement.write_bytes(executable.read_bytes())
+        replacement.chmod(0o755)
+    original = project.read_bytes()
+    code, preview = _run(project, capsys)
+    assert code == 0
+    previous_backup = project.with_suffix(".json.bak")
+    previous_backup.write_bytes(b"previous backup")
+    check_original_identity = config_edit._ConfigEdit._check_original_identity
+
+    def drift_after_final_config_identity(edit) -> None:
+        check_original_identity(edit)
+        if change == "resolution":
+            monkeypatch.setenv("PATH", str(replacement.parent))
+        elif change == "replacement":
+            replacement.replace(executable)
+        else:
+            affected.write_bytes(b"changed identity at publication boundary")
+
+    monkeypatch.setattr(config_edit._ConfigEdit, "_check_original_identity", drift_after_final_config_identity)
+    assert _run(project, capsys, revision=preview["revision"]) == (2, {"status": "CONFIG_CONFLICT"})
+    assert project.read_bytes() == original
+    assert previous_backup.read_bytes() == b"previous backup"
+    assert {path.name for path in project.parent.iterdir()} == {"config.json", "config.json.bak", ".config.json.lock"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux executable and interpreter identity")
+def test_preview_refuses_executable_fifo_without_opening_it(project, capsys, monkeypatch) -> None:
+    executable = Path(os.environ["PATH"]) / "codex"
+    executable.unlink()
+    os.mkfifo(executable, 0o755)
+
+    def unexpected(_path):
+        pytest.fail("a non-regular executable must not be opened")
+
+    monkeypatch.setattr(provider_model_pin, "_linux_direct_script_interpreter", unexpected)
+    assert _run(project, capsys) == (2, {"status": "EXECUTABLE_IDENTITY_UNVERIFIED"})
+
+
+def test_config_revocation_during_final_stage_identity_check_is_preserved(project, capsys, monkeypatch) -> None:
+    code, preview = _run(project, capsys)
+    assert code == 0
+    revoked = json.loads(project.read_bytes())
+    revoked["authorization"]["unattended_providers"].remove("codex")
+    replacement = project.with_name("external-edit.json")
+    revoked_bytes = json.dumps(revoked).encode()
+    replacement.write_bytes(revoked_bytes)
+    verify_config = config_edit._ConfigEdit._check_original_identity
+    command_files = provider_model_pin._command_files
+    final = False
+
+    def mark_final(edit) -> None:
+        nonlocal final
+        verify_config(edit)
+        final = True
+
+    def revoke_during_guard(command):
+        if final:
+            replacement.replace(project)
+        return command_files(command)
+
+    monkeypatch.setattr(config_edit._ConfigEdit, "_check_original_identity", mark_final)
+    monkeypatch.setattr(provider_model_pin, "_command_files", revoke_during_guard)
+    assert _run(project, capsys, revision=preview["revision"]) == (2, {"status": "CONFIG_CONFLICT"})
+    assert project.read_bytes() == revoked_bytes
 
 
 @pytest.mark.parametrize("atomic", [False, True])
