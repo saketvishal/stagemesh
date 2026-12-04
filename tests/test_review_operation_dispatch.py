@@ -29,7 +29,9 @@ def events(store, event='provider.operation'):
     return [json.loads(row[0]) for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (event,))]
 
 
-@pytest.mark.parametrize("evidence", ["matched", "response_changed", "missing", "shared_account"])
+@pytest.mark.parametrize("evidence", [
+    "matched", "response_changed", "missing", "shared_account", "shared_executable", "authority_changed", "candidate_changed",
+])
 def test_owned_review_publication_binds_exact_response_and_independent_account(tmp_path, evidence):
     from contextlib import closing
     from dataclasses import replace
@@ -77,19 +79,31 @@ def test_owned_review_publication_binds_exact_response_and_independent_account(t
                 claim_id=None, command=review_command,
             )
             provider_review_operations._current.get().pending = intent
-            child = bind_owned_child(store, intent, 102, "reviewer")
+            child = bind_owned_child(store, intent, 102, "builder" if evidence == "shared_executable" else "reviewer")
             provider_review_operations.note_review_cleanup()
-            if evidence == "shared_account":
+            if evidence in {"shared_account", "shared_executable"}:
                 with pytest.raises(provider_operations.OperationRefusal, match="operation_review_not_independent"):
                     identity.qualify_owned_child(store, intent, child, reviewer, reviewer, **metadata)
                 provider_review_operations.finish_review(success=False, reason="operation_review_not_independent")
                 return
             qualification = identity.qualify_owned_child(store, intent, child, reviewer, reviewer, **metadata)
+            valid = True
+
+            def revalidate() -> None:
+                if not valid:
+                    raise provider_operations.OperationRefusal("provider_qualification_review_turn_invalid")
+
             if evidence != "missing":
-                provider_review_operations.note_exact_review_turn(provider_review_operations.ExactReviewTurn(
-                    intent.intent_digest, candidate, "REVIEW_NORMAL", qualification["receipt_digest"],
-                    "e" * 64, "f" * 64,
-                ))
+                provider_review_operations.note_exact_review_turn(
+                    provider_review_operations.ExactReviewTurn(
+                        intent.intent_digest, candidate, "REVIEW_NORMAL", qualification["receipt_digest"],
+                        "e" * 64, "f" * 64,
+                    ),
+                    revalidate=revalidate,
+                )
+            valid = evidence != "authority_changed"
+            if evidence == "candidate_changed":
+                store.add_candidate("1", "9" * 40, "builder", True)
             published = []
             digest = ("9" if evidence == "response_changed" else "f") * 64
             if evidence == "matched":
@@ -97,12 +111,14 @@ def test_owned_review_publication_binds_exact_response_and_independent_account(t
                     success=True, response_digest=digest, publish=lambda: published.append(candidate),
                 )
                 assert published == [candidate]
+                assert events(store, "provider.exact_review_result")[0]["response_digest"] == digest
             else:
-                with pytest.raises(provider_operations.OperationRefusal, match="provider_qualification_review_turn_invalid"):
+                with pytest.raises(provider_operations.OperationRefusal, match="provider_qualification_review_"):
                     provider_review_operations.finish_review(
                         success=True, response_digest=digest, publish=lambda: published.append(candidate),
                     )
                 assert published == []
+                assert events(store, "provider.exact_review_result") == []
                 provider_review_operations.finish_review(success=False, reason="provider_qualification_review_turn_invalid")
         finally:
             provider_review_operations.leave_review(token)

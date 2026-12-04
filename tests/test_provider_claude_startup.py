@@ -39,6 +39,81 @@ def raw(payload: dict) -> bytes:
     return json.dumps(payload).encode()
 
 
+@pytest.mark.parametrize("variation", [
+    "exact", "evidence_changed", "missing", "wrong_candidate", "binary", "oversized",
+    "wrong_validation_binding", "required_gate_missing",
+])
+def test_tool_free_package_uses_only_the_exact_candidate_and_current_validation(tmp_path, monkeypatch, variation):
+    from contextlib import closing
+
+    from test_run_ready import _project
+
+    from stagemesh import provider_operations as operations
+    from stagemesh.contracts import bind_contract
+    from stagemesh.domain import EvidenceKind, EvidenceStatus
+    from stagemesh.git import GitWorkspace
+    from stagemesh.persistence import Store
+    from stagemesh.review_identity import command_snapshot
+
+    project = _project(tmp_path, ["T-1"])
+    contract_path = project / ".stagemesh" / "contracts" / "T-1.json"
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract["required_tests"] = [{"name": "smoke", "command": ["python", "-V"]}]
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    git = GitWorkspace(project)
+    baseline = git.run("rev-parse", "HEAD").stdout.strip()
+    path = project / "README.md"
+    path.write_bytes(b"binary\0candidate" if variation == "binary" else b"exact candidate content\n")
+    candidate = git.commit_all("synthetic candidate")
+    path.write_text("worktree drift must not be read\n", encoding="utf-8")
+    bound = bind_contract(project, "T-1", baseline_sha=baseline, candidate_sha=candidate)
+    inputs = operations.OperationInputs(
+        "T-1", "fixture/review", baseline, bound.digest, None, "REVIEW_NORMAL", candidate, None, None, None,
+    )
+    verified_inputs = replace(inputs, candidate_sha=baseline) if variation == "wrong_candidate" else inputs
+    monkeypatch.setattr(operations, "current_review_inputs", lambda *_: verified_inputs)
+    with closing(Store(tmp_path / "package.db")) as store:
+        store.migrate()
+        store.upsert_task("synthetic package", source="github", source_id="T-1")
+        store.add_candidate("T-1", candidate, "synthetic", True)
+        store.bind_contract("T-1", candidate, baseline, bound.version, bound.digest, bound.canonical_json)
+        validation = {
+            **bound.evidence_payload(),
+            "validation_checks": {"missing": [], "executed": ["smoke"]},
+            "gates": [{"name": "smoke", "returncode": 0, "status": "PASSED"}],
+        }
+        if variation == "wrong_validation_binding":
+            validation["baseline_sha"] = "f" * 40
+        if variation == "required_gate_missing":
+            validation["gates"] = [{"name": "unrelated", "returncode": 0, "status": "PASSED"}]
+        if variation != "missing":
+            store.add_evidence("T-1", candidate, EvidenceKind.VALIDATION, EvidenceStatus.PASSED, validation)
+        intent = operations.reserve_attempt(store, inputs, claim_id=None, command=command_snapshot("synthetic", ("review",)))
+        prompt = "Review the exact candidate" if variation != "oversized" else "x" * (96 * 1024)
+        refusal = {
+            "missing": "no current exact validation result",
+            "wrong_candidate": "authority changed",
+            "binary": "requires a complete text diff",
+            "oversized": "empty or oversized",
+            "wrong_validation_binding": "lacks complete validation evidence",
+            "required_gate_missing": "lacks required gate evidence",
+        }.get(variation)
+        if refusal is not None:
+            with pytest.raises(claude.ClaudeEvidenceRefused, match=refusal):
+                claude.assemble_claude_review_package(store, project, intent, prompt)
+            return
+        package = claude.assemble_claude_review_package(store, project, intent, prompt)
+        assert package.candidate_sha == candidate
+        assert package.authority_digest == intent.operation_digest
+        assert package.digest == hashlib.sha256(package.text.encode("utf-8")).hexdigest()
+        assert "exact candidate content" in package.text and "worktree drift" not in package.text
+        assert "exact candidate content" not in repr(package)
+        if variation == "evidence_changed":
+            store.add_evidence("T-1", candidate, EvidenceKind.VALIDATION, EvidenceStatus.PASSED, validation)
+            changed = claude.assemble_claude_review_package(store, project, intent, prompt)
+            assert changed.candidate_sha == package.candidate_sha and changed.digest != package.digest
+
+
 class LaunchFixture:
     def __init__(self, clock: Clock):
         self.clock = clock
@@ -58,13 +133,18 @@ class LaunchFixture:
             expected_account_reference=claude.claude_account_reference(self.key, self.account),
             lifetime_seconds=30,
         )
+        package_text = "Exact synthetic candidate package"
+        self.package = claude.ClaudeReviewPackage(
+            "test-intent", "REVIEW_NORMAL", "c" * 40, "a" * 64,
+            hashlib.sha256(package_text.encode()).hexdigest(), package_text,
+        )
         self.binding = claude.ClaudeReviewBinding(
             intent_id="test-intent",
             role="REVIEW_NORMAL",
             authority_digest="a" * 64,
             child_receipt_digest="b" * 64,
             candidate_sha="c" * 40,
-            package_digest="d" * 64,
+            package_digest=self.package.digest,
         )
         self.result = claude.ClaudeSdkReviewResult(
             session_uuid=self.evidence.session_uuid,
@@ -160,8 +240,18 @@ class LaunchFixture:
 
     def release(self) -> None:
         assert self.send("/v1/metrics", self.startup()) == 200
-        self.evidence.release_turn(self.binding, self.input)
+        assert self.release_input() == self.package.text
         self.clock.tick()
+
+    def release_input(self, binding=None, input_message=None):
+        return self.evidence.release_turn(
+            binding or self.binding, input_message or self.input, self.package, revalidate=lambda: self.package,
+        )
+
+    def accept(self, binding=None, result=None):
+        return self.evidence.accept_result(
+            binding or self.binding, result or self.result, revalidate=lambda: self.package,
+        )
 
 
 @pytest.fixture
@@ -205,14 +295,14 @@ def test_receiver_binds_loopback_and_never_returns_raw_evidence(session, capsys)
         with conn.getresponse() as response:
             assert response.status == 200
             assert response.read() == b"{}"
-        session.evidence.release_turn(session.binding, session.input)
+        session.release_input()
         session.clock.tick()
         conn.request("POST", "/v1/logs", raw(session.logs(*session.events())), headers)
         with conn.getresponse() as response:
             assert response.status == 200
             assert response.read() == b"{}"
         conn.close()
-        proof = session.evidence.accept_result(session.binding, session.result)
+        proof = session.accept()
         assert proof.response_digest == session.response_digest
         assert proof.account_reference == claude.claude_account_reference(
             session.key, session.account
@@ -245,6 +335,29 @@ def test_receiver_cleanup_disconnects_a_partial_http_request(session):
         session.evidence.child_authorization()
 
 
+@pytest.mark.parametrize("change", ["payload", "evidence", "expired"])
+def test_started_claude_cannot_release_stale_candidate_package(session, change):
+    assert session.send("/v1/metrics", session.startup()) == 200
+    package = session.package
+    current = package
+    reason = "package changed"
+    if change == "payload":
+        package = replace(package, text="different text")
+    elif change == "evidence":
+        current = replace(package, digest="e" * 64)
+        reason = "no longer current"
+    else:
+        reason = "closed"
+
+    def revalidate():
+        if change == "expired":
+            session.clock.tick(31)
+        return current
+
+    with pytest.raises(claude.ClaudeEvidenceRefused, match=reason):
+        session.evidence.release_turn(session.binding, session.input, package, revalidate=revalidate)
+
+
 @pytest.mark.parametrize(
     "mode",
     ["wrong_session", "wrong_account", "stale", "future", "resume", "duplicated", "conflict"],
@@ -269,10 +382,10 @@ def test_rejects_ambiguous_startup_and_never_releases_input(session, mode):
     else:
         points[0]["attributes"].extend(attrs(user__account_uuid=str(uuid4())))
     with pytest.raises(claude.ClaudeEvidenceRefused, match="ineligible"):
-        session.evidence.release_turn(session.binding, session.input)
+        session.release_input()
     assert session.send("/v1/metrics", metric) == 400
     with pytest.raises(claude.ClaudeEvidenceRefused, match="closed"):
-        session.evidence.release_turn(session.binding, session.input)
+        session.release_input()
 
 
 def test_replayed_startup_after_release_invalidates_turn(session):
@@ -286,14 +399,14 @@ def test_wrong_metric_type_cannot_qualify(session):
     metric["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["name"] = "wrong"
     assert session.send("/v1/metrics", metric) == 200
     with pytest.raises(claude.ClaudeEvidenceRefused, match="ineligible"):
-        session.evidence.release_turn(session.binding, session.input)
+        session.release_input()
 
 
 def test_pre_turn_log_cannot_qualify_a_review(session):
     assert session.send("/v1/metrics", session.startup()) == 200
     assert session.send("/v1/logs", session.logs(*session.events())) == 400
     with pytest.raises(claude.ClaudeEvidenceRefused, match="closed"):
-        session.evidence.release_turn(session.binding, session.input)
+        session.release_input()
 
 
 def test_expiry_keeps_terminal_evidence_ineligible(session):
@@ -301,7 +414,7 @@ def test_expiry_keeps_terminal_evidence_ineligible(session):
     assert session.send("/v1/logs", session.logs(*session.events())) == 200
     session.clock.tick(30)
     with pytest.raises(claude.ClaudeEvidenceRefused, match="closed"):
-        session.evidence.accept_result(session.binding, session.result)
+        session.accept()
     assert session.send("/v1/metrics", session.startup()) == 403
 
 
@@ -309,12 +422,12 @@ def test_valid_telemetry_order_comes_from_event_sequence_not_arrival(session):
     session.release()
     for event in reversed(session.events()):
         assert session.send("/v1/logs", session.logs(event)) == 200
-    assert session.evidence.accept_result(session.binding, session.result).response_digest == (
+    assert session.accept().response_digest == (
         session.response_digest
     )
     assert session.send("/v1/logs", session.logs(*session.events())) == 403
     with pytest.raises(claude.ClaudeEvidenceRefused, match="closed"):
-        session.evidence.release_turn(session.binding, str(uuid4()))
+        session.release_input(input_message=str(uuid4()))
 
 
 @pytest.mark.parametrize(
@@ -345,7 +458,7 @@ def test_terminal_refuses_different_or_stale_evidence(session, index, key, value
         assert session.send("/v1/logs", session.logs(*events)) == 200
         match = "does not bind"
     with pytest.raises(claude.ClaudeEvidenceRefused, match=match):
-        session.evidence.accept_result(session.binding, session.result)
+        session.accept()
 
 
 @pytest.mark.parametrize("count", [0, 1, 2])
@@ -353,7 +466,7 @@ def test_terminal_requires_a_complete_three_event_join(session, count):
     session.release()
     assert session.send("/v1/logs", session.logs(*session.events()[:count])) == 200
     with pytest.raises(claude.ClaudeEvidenceRefused, match="correlation is incomplete"):
-        session.evidence.accept_result(session.binding, session.result)
+        session.accept()
 
 
 def test_second_in_session_request_revokes_evidence(session):
@@ -362,7 +475,7 @@ def test_second_in_session_request_revokes_evidence(session):
     assert session.send("/v1/logs", session.logs(*events)) == 200
     assert session.send("/v1/logs", session.logs(events[1])) == 400
     with pytest.raises(claude.ClaudeEvidenceRefused, match="closed"):
-        session.evidence.accept_result(session.binding, session.result)
+        session.accept()
 
 
 @pytest.mark.parametrize(
@@ -380,7 +493,7 @@ def test_exact_authority_and_candidate_rechecked_at_publication(session, field, 
     session.release()
     assert session.send("/v1/logs", session.logs(*session.events())) == 200
     with pytest.raises(claude.ClaudeEvidenceRefused, match="binding changed"):
-        session.evidence.accept_result(replace(session.binding, **{field: value}), session.result)
+        session.accept(binding=replace(session.binding, **{field: value}))
 
 
 @pytest.mark.parametrize(
@@ -397,14 +510,14 @@ def test_claude_reviews_require_the_exact_owned_sdk_result(session, field, value
     session.release()
     assert session.send("/v1/logs", session.logs(*session.events())) == 200
     with pytest.raises(claude.ClaudeEvidenceRefused, match="does not bind"):
-        session.evidence.accept_result(session.binding, replace(session.result, **{field: value}))
+        session.accept(result=replace(session.result, **{field: value}))
 
 
 @pytest.mark.parametrize("role", ["IMPLEMENT", "PLANNER", "CHALLENGER"])
 def test_native_evidence_only_releases_tool_free_review_roles(session, role):
     assert session.send("/v1/metrics", session.startup()) == 200
     with pytest.raises(claude.ClaudeEvidenceRefused, match="incomplete Claude review binding"):
-        session.evidence.release_turn(replace(session.binding, role=role), session.input)
+        session.release_input(binding=replace(session.binding, role=role))
 
 
 def test_duplicate_json_keys_invalidate_authenticated_export(session):

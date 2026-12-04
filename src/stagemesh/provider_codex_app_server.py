@@ -15,10 +15,11 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, TypeVar
 
 
 _MAX_FRAME_BYTES = 2 * 1024 * 1024
+_QueueValue = TypeVar("_QueueValue")
 _MAX_TURN_ITEMS = 4096
 _STDIO_COMMANDS = (("app-server",), ("app-server", "--listen", "stdio://"))
 _IGNORABLE_NOTICES = frozenset({"account/rateLimits/updated"})
@@ -141,6 +142,7 @@ def is_codex_app_server_command(command: Sequence[str]) -> bool:
     """Match only the direct, override-free Codex stdio entry point."""
     return bool(
         command
+        and isinstance(command[0], str)
         and Path(command[0]).name.casefold() in {"codex", "codex.exe"}
         and tuple(command[1:]) in _STDIO_COMMANDS
     )
@@ -294,10 +296,14 @@ def _read_frame(line: bytes) -> dict[str, object]:
 class _Stdio:
     """Frame bounded binary pipes on both Windows and POSIX."""
 
-    def __init__(self, stdin: IO[bytes], stdout: IO[bytes], deadline: float) -> None:
+    def __init__(
+        self, stdin: IO[bytes], stdout: IO[bytes], deadline: float,
+        monitor: Callable[[], None] | None,
+    ) -> None:
         self._stdin = stdin
         self._stdout = stdout
         self._deadline = deadline
+        self._monitor = monitor
         self._frames: queue.Queue[bytes] = queue.Queue(maxsize=8)
         self._closed = threading.Event()
         threading.Thread(target=self._read, daemon=True).start()
@@ -319,10 +325,7 @@ class _Stdio:
         return remaining
 
     def receive(self) -> dict[str, object]:
-        try:
-            line = self._frames.get(timeout=self._remaining())
-        except queue.Empty:
-            raise CodexProtocolError("Codex app-server response timed out") from None
+        line = self._wait(self._frames)
         return _read_frame(line)
 
     def send(self, frame: Mapping[str, object]) -> None:
@@ -333,14 +336,23 @@ class _Stdio:
         if len(payload) > _MAX_FRAME_BYTES:
             raise CodexProtocolError("Codex app-server request exceeds the limit")
         completed: queue.Queue[bool] = queue.Queue(maxsize=1)
-        remaining = self._remaining()
+        if self._monitor is not None:
+            self._monitor()
+        self._remaining()
         threading.Thread(target=self._write, args=(payload, completed), daemon=True).start()
-        try:
-            accepted = completed.get(timeout=remaining)
-        except queue.Empty:
-            raise CodexProtocolError("Codex app-server request timed out") from None
-        if not accepted:
+        if not self._wait(completed):
             raise CodexProtocolError("Codex app-server request could not be written")
+
+    def _wait(self, source: queue.Queue[_QueueValue]) -> _QueueValue:
+        while True:
+            if self._monitor is not None:
+                self._monitor()
+            remaining = self._remaining()
+            try:
+                return source.get(timeout=min(remaining, 0.1) if self._monitor is not None else remaining)
+            except queue.Empty:
+                if self._monitor is None:
+                    raise CodexProtocolError("Codex app-server response timed out") from None
 
     def _write(self, payload: bytes, completed: queue.Queue[bool]) -> None:
         try:
@@ -490,7 +502,10 @@ class CodexAppServer:
     The revalidator checks the current durable records before every task boundary.
     """
 
-    def __init__(self, child: subprocess.Popen[bytes], *, timeout: float) -> None:
+    def __init__(
+        self, child: subprocess.Popen[bytes], *, timeout: float,
+        monitor: Callable[[], None] | None = None,
+    ) -> None:
         if (
             child.stdin is None
             or child.stdout is None
@@ -499,7 +514,7 @@ class CodexAppServer:
         ):
             raise CodexProtocolError("Codex app-server requires owned binary stdio and a deadline")
         self._child = child
-        self._stdio = _Stdio(child.stdin, child.stdout, time.monotonic() + timeout)
+        self._stdio = _Stdio(child.stdin, child.stdout, time.monotonic() + timeout, monitor)
         self._request_id = 0
         self._route: CodexStageRoute | None = None
         self._identity: CodexIdentity | None = None

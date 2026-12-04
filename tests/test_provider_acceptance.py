@@ -125,6 +125,22 @@ def test_dispatch_readiness_accepts_proved_stage_when_other_stage_failed(tmp_pat
         store.close()
 
 
+def test_ordinary_command_smoke_cannot_qualify_codex_app_server(tmp_path):
+    from stagemesh import provider_acceptance as acceptance
+    from stagemesh.provider_operations import OperationRefusal
+
+    command = tmp_path / ("codex.exe" if sys.platform == "win32" else "codex")
+    command.write_bytes(b"synthetic runtime identity")
+    command.chmod(0o755)
+    with contextlib.closing(Store(tmp_path / "dispatch.db")) as store:
+        store.migrate()
+        adapter = RuntimeCommandAdapter("codex", (str(command), "app-server"))
+        assert _dispatch_receipt(store, adapter)["command_fingerprints"]["code"] is not None
+        with pytest.raises(OperationRefusal, match="provider_qualification_owned_handshake_required"):
+            acceptance.require_dispatch_readiness(store, adapter.name, "code", adapter=adapter)
+        assert not list(store.running_executions())
+
+
 def test_dispatch_qualification_rechecks_receipt_and_binds_reserved_identity(tmp_path):
     from stagemesh import provider_acceptance as acceptance
     from stagemesh import provider_operations as operations

@@ -48,6 +48,10 @@ def _current_intent(
     inputs = operations._input(reserved["inputs"])
     if inputs.role not in {"IMPLEMENT", "REVIEW_NORMAL", "REVIEW_ADVERSE"}:
         raise operations.OperationRefusal("provider_qualification_intent_invalid")
+    if inputs.role in {"REVIEW_NORMAL", "REVIEW_ADVERSE"}:
+        latest = store.latest_candidate(inputs.task_id)
+        if latest is None or latest["sha"] != inputs.candidate_sha:
+            raise operations.OperationRefusal("provider_qualification_review_candidate_changed")
     operations._validate_claim(store, reserved["claim_id"], inputs.task_id, active=True)
     operations._require_selected_actor_approval(store, inputs, reserved["command"])
     return reserved, related
@@ -146,7 +150,7 @@ def _qualification(
         raise operations.OperationRefusal("provider_qualification_readiness_changed")
     process = _owned_process(store, reserved, related, child)
     if binding["role"] in {"REVIEW_NORMAL", "REVIEW_ADVERSE"}:
-        _require_reviewer_independence(store, reserved, observed)
+        _require_reviewer_independence(store, reserved, observed, child.executable)
     return {
         **binding,
         "readiness_receipt": readiness["receipt_digest"],
@@ -156,13 +160,15 @@ def _qualification(
 
 
 def _require_reviewer_independence(
-    store: Store, reserved: operations.JsonObject, reviewer: CanonicalIdentity,
+    store: Store, reserved: operations.JsonObject, reviewer: CanonicalIdentity, executable: str | None,
 ) -> None:
     from .review_identity import require_independent_implementation_lineage
 
     task = reserved["task_id"]
     candidate = reserved["inputs"]["candidate_sha"]
-    lineage = require_independent_implementation_lineage(store, task, candidate, reserved["command"])
+    lineage = require_independent_implementation_lineage(
+        store, task, candidate, reserved["command"], executable=executable, require_executable=True,
+    )
     history = operations._history(store)
     implementations = {row["execution_id"]: row for row in history if row["event"] == "intent"}
     processes = {row["intent_digest"]: row for row in history if row["event"] == "process"}

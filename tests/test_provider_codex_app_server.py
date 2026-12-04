@@ -1,6 +1,7 @@
 """Governed Codex protocol tests using a disposable app-server process."""
 
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -390,6 +391,105 @@ def test_owned_turn_revalidates_before_thread_before_input_and_before_acceptance
     with pytest.raises(CodexProtocolError):
         server.run_turn("second prompt", cwd, check_identity)
     assert _transcript(transcript) == frames
+
+
+@pytest.mark.parametrize("outcome", ["qualified", "binding_failure", "operator_stop"])
+def test_owned_app_server_persists_proof_before_prompt_and_reaps_child(tmp_path, route, monkeypatch, outcome):
+    from contextlib import closing
+
+    from stagemesh import provider_identity_receipts as receipts
+    from stagemesh import provider_operations as operations
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.execution import owned_identity_child
+    from stagemesh.persistence import Store
+    from stagemesh.queue_control import OperatorStopRequested
+    from stagemesh.review_identity import command_snapshot
+
+    script = tmp_path / "fake_app_server.py"
+    script.write_text(_SCRIPT, encoding="utf-8")
+    transcript = tmp_path / "transcript.jsonl"
+    case = "blocked" if outcome == "operator_stop" else "success"
+    command = (sys.executable, "-u", str(script), case, str(transcript), str(tmp_path))
+    bindings = {"command_fingerprint": "1" * 64, "startup_digest": "2" * 64, "readiness_digest": "3" * 64}
+
+    def canonical(actor, account, backend, model):
+        fields = {"actor": actor, "account": account, "provider": "openai",
+                  "backend": backend, "model": model, "publisher": "openai"}
+        return receipts.CanonicalIdentity(**{
+            kind: receipts.private_identity_reference(b"x" * 32, kind, value) for kind, value in fields.items()
+        })
+
+    with closing(Store(tmp_path / "app-server.db")) as store:
+        store.migrate()
+        store.upsert_task("synthetic", source="github", source_id="1")
+        inputs = operations.OperationInputs(
+            "1", "org/repo", "a" * 40, "b" * 64, None, "IMPLEMENT", None, None, None, None,
+        )
+        intent = operations.reserve_attempt(
+            store, inputs, claim_id=None, command=command_snapshot("synthetic-codex", command),
+        )
+        prestart = receipts.record_command_readiness(store, intent, **bindings)
+
+        def verify_startup() -> None:
+            assert len(operations._history(store)) == 1
+            assert prestart == receipts._receipt(store, receipts.READINESS_EVENT, intent.intent_digest)
+
+        launch = owned_identity_child(
+            store, intent, command, cwd=tmp_path, environ=os.environ,
+            expected_executable=str(Path(sys.executable).resolve()), revalidate_startup=verify_startup,
+        )
+        if outcome == "binding_failure":
+            def refuse_binding(*_args, **_kwargs):
+                raise operations.OperationRefusal("synthetic durable process binding failure")
+
+            monkeypatch.setattr(operations, "bind_process", refuse_binding)
+            with pytest.raises(operations.OperationRefusal, match="binding failure"), launch:
+                pytest.fail("no protocol exchange may start before durable child binding")
+            assert _transcript(transcript) == []
+            assert operations.recovery_problem(store, task_id="1") == "operation_unknown"
+            return
+
+        expected = canonical(route.actor_id, route.account_id, route.backend_origin, route.model)
+        if outcome == "operator_stop":
+            def monitor() -> None:
+                if _transcript(transcript):
+                    raise OperatorStopRequested("synthetic operator stop")
+
+            with pytest.raises(OperatorStopRequested, match="synthetic operator stop"), launch as (child, _):
+                app_server = CodexAppServer(child, timeout=10, monitor=monitor)
+                try:
+                    app_server.qualify(route)
+                finally:
+                    app_server.close()
+            assert child.poll() is not None
+            assert [item["method"] for item in _transcript(transcript)] == ["initialize"]
+            assert receipts._receipt(store, receipts.QUALIFICATION_EVENT, intent.intent_digest) is None
+            operations.finish_attempt(store, intent, ExecutionStatus.FAILED, result="operator_stop")
+            assert operations.recovery_problem(store, task_id="1") is None
+            return
+
+        with launch as (child, process):
+            assert store.execution_process_identity(intent.execution_id) == process
+            app_server = CodexAppServer(child, timeout=10)
+            try:
+                identity = app_server.qualify(route)
+                observed = canonical(identity.actor_id, identity.account_id, identity.backend_origin, identity.model)
+                assert observed == expected
+                proof = receipts.qualify_owned_child(store, intent, process, expected, observed, **bindings)
+
+                def check(current):
+                    observed = canonical(current.actor_id, current.account_id, current.backend_origin, current.model)
+                    return receipts.require_qualified_child(
+                        store, intent, process, expected, observed, **bindings,
+                    ) == proof
+
+                assert app_server.run_turn("synthetic exact input", tmp_path, check).text == "PASS"
+            finally:
+                app_server.close()
+        assert child.poll() is not None
+        assert len([item for item in _transcript(transcript) if item["method"] == "turn/start"]) == 1
+        operations.finish_attempt(store, intent, ExecutionStatus.FAILED, result="fixture_did_not_publish_candidate")
+        assert operations.recovery_problem(store, task_id="1") is None
 
 
 @pytest.mark.parametrize(

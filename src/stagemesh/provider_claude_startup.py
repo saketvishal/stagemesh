@@ -14,15 +14,21 @@ import re
 import secrets
 import socket
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Lock, Thread
 from uuid import UUID, uuid4
 
+from . import provider_operations as operations
+from .contracts import BoundChangeContract
+from .persistence import Store
+
 _MAX_BODY_BYTES = 128 * 1024
+_MAX_REVIEW_PACKAGE_BYTES = 96 * 1024
 _METRICS = "/v1/metrics"
 _LOGS = "/v1/logs"
 _REVIEW_ROLES = {"REVIEW_NORMAL", "REVIEW_ADVERSE"}
@@ -50,6 +56,135 @@ class ClaudeEvidenceRefused(ValueError):
 
 
 @dataclass(frozen=True)
+class ClaudeReviewPackage:
+    intent_id: str
+    role: str
+    candidate_sha: str
+    authority_digest: str
+    digest: str
+    text: str = field(repr=False)
+
+
+def assemble_claude_review_package(
+    store: Store, project: Path, intent: operations.DispatchIntent, review_instructions: str,
+) -> ClaudeReviewPackage:
+    """Freeze the exact text a tool-free reviewer can inspect, or refuse the route."""
+    from .browser_evidence import browser_review_requirement
+    from .contracts import bound_contract_from_record
+    from .domain import EvidenceStatus
+    from .provider_identity_receipts import _current_intent
+    from .validation import contract_with_current_profile_gates, current_validation_status
+
+    reserved, _ = _current_intent(store, intent)
+    inputs = operations._input(reserved["inputs"])
+    candidate = inputs.candidate_sha
+    if inputs.role not in _REVIEW_ROLES or candidate is None:
+        raise ClaudeEvidenceRefused("Claude tool-free review requires an exact review intent")
+    current = operations.current_review_inputs(store, project, inputs.task_id, candidate, inputs.role)
+    if current is None or operations._raw_inputs(current) != operations._raw_inputs(inputs):
+        raise ClaudeEvidenceRefused("Claude review authority changed")
+    record = store.contract_binding(inputs.task_id, candidate)
+    if record is None:
+        raise ClaudeEvidenceRefused("Claude review has no exact candidate contract")
+    bound = bound_contract_from_record(dict(record))
+    if (bound.digest != inputs.contract_digest or bound.candidate_sha != candidate
+            or bound.baseline_sha != inputs.baseline_sha):
+        raise ClaudeEvidenceRefused("Claude review candidate contract changed")
+    if browser_review_requirement(store, project, inputs.task_id, candidate) is not None:
+        raise ClaudeEvidenceRefused("Claude tool-free review cannot inspect required browser captures")
+    if current_validation_status(store, project, inputs.task_id, candidate, bound) != EvidenceStatus.PASSED:
+        raise ClaudeEvidenceRefused("Claude review has no current exact validation result")
+    effective_contract, policy = contract_with_current_profile_gates(store, project, inputs.task_id, bound)
+    required_gates = {gate.name for gate in effective_contract.gates}
+    receipt = _validation_package(store, inputs.task_id, candidate, bound, policy, required_gates)
+    patch = _text_candidate_diff(project, bound.baseline_sha, candidate)
+    payload = {
+        "instructions": review_instructions,
+        "authority_digest": intent.operation_digest,
+        "intent_digest": intent.intent_digest,
+        "role": inputs.role,
+        "baseline_sha": bound.baseline_sha,
+        "candidate_sha": candidate,
+        "objective": bound.contract.objective,
+        "contract": json.loads(bound.canonical_json),
+        "validation": receipt,
+        "diff": patch,
+    }
+    packed = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    encoded = packed.encode("utf-8")
+    if not review_instructions.strip() or len(encoded) > _MAX_REVIEW_PACKAGE_BYTES:
+        raise ClaudeEvidenceRefused("Claude tool-free review package is empty or oversized")
+    return ClaudeReviewPackage(
+        intent.intent_digest, inputs.role, candidate, intent.operation_digest, hashlib.sha256(encoded).hexdigest(), packed,
+    )
+
+
+def _validation_package(
+    store: Store, task: str, candidate: str, bound: BoundChangeContract, policy: dict | None, required_gates: set[str],
+) -> dict:
+    rows = store.conn.execute(
+        "SELECT id, status, payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind='VALIDATION' "
+        "ORDER BY created_at DESC, rowid DESC", (task, candidate),
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"], object_pairs_hook=_unique_json_keys)
+        except (TypeError, ValueError) as exc:
+            raise ClaudeEvidenceRefused("Claude review validation evidence is malformed") from exc
+        if not isinstance(payload, dict) or payload.get("contract_hash") != bound.digest:
+            continue
+        recorded = payload.get("current_profile_validation")
+        if policy is not None and (not isinstance(recorded, dict) or recorded.get("digest") != policy["digest"]):
+            continue
+        if row["status"] != "PASSED" or any(payload.get(key) != value for key, value in bound.evidence_payload().items()):
+            break
+        return {
+            "evidence_id": row["id"],
+            "evidence_digest": operations._digest(payload),
+            "contract_digest": bound.digest,
+            "status": row["status"],
+            "executed": _executed_package_gates(payload, required_gates),
+        }
+    raise ClaudeEvidenceRefused("Claude review package lacks complete validation evidence")
+
+
+def _executed_package_gates(payload: dict, required_gates: set[str]) -> list[str]:
+    checks = payload.get("validation_checks")
+    executed = checks.get("executed") if isinstance(checks, dict) and checks.get("missing") == [] else None
+    if not isinstance(executed, list) or not all(isinstance(gate, str) and gate for gate in executed):
+        raise ClaudeEvidenceRefused("Claude review package lacks a complete validation plan")
+    outcomes = payload.get("gates")
+    if not isinstance(outcomes, list) or not required_gates.issubset(executed):
+        raise ClaudeEvidenceRefused("Claude review package lacks required gate evidence")
+    passed = {
+        gate["name"] for gate in outcomes if isinstance(gate, dict) and isinstance(gate.get("name"), str)
+        and gate.get("status") == "PASSED" and type(gate.get("returncode")) is int and gate["returncode"] == 0
+    }
+    if not required_gates.issubset(passed):
+        raise ClaudeEvidenceRefused("Claude review package lacks required gate evidence")
+    return executed
+
+
+def _text_candidate_diff(project: Path, baseline: str, candidate: str) -> str:
+    from .git import GitError, GitWorkspace
+
+    if not all(operations._hex(sha, (40, 64)) for sha in (baseline, candidate)):
+        raise ClaudeEvidenceRefused("Claude review package has invalid Git identities")
+    try:
+        git = GitWorkspace(project)
+        mode = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short")
+        paths = git.run(*mode, "--numstat", baseline, candidate, "--", encoding="utf-8").stdout
+        if not paths or any(row.startswith("-\t") for row in paths.splitlines()):
+            raise ClaudeEvidenceRefused("Claude tool-free review requires a complete text diff")
+        patch = git.run(*mode, "--full-index", baseline, candidate, "--", encoding="utf-8").stdout
+        if any(row.startswith(("+Subproject commit ", "-Subproject commit ")) for row in patch.splitlines()):
+            raise ClaudeEvidenceRefused("Claude tool-free review cannot inspect a submodule change")
+        return patch
+    except (GitError, OSError, UnicodeError) as exc:
+        raise ClaudeEvidenceRefused("Claude review candidate diff is unavailable") from exc
+
+
+@dataclass(frozen=True)
 class ClaudeReviewBinding:
     intent_id: str
     role: str
@@ -67,6 +202,15 @@ class ClaudeReviewBinding:
             or not all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests)
         ):
             raise ClaudeEvidenceRefused("incomplete Claude review binding")
+
+    def matches_package(self, package: ClaudeReviewPackage) -> bool:
+        encoded = package.text.encode("utf-8")
+        return (
+            self.intent_id == package.intent_id and self.role == package.role
+            and self.candidate_sha == package.candidate_sha and self.authority_digest == package.authority_digest
+            and self.package_digest == package.digest == hashlib.sha256(encoded).hexdigest()
+            and 0 < len(encoded) <= _MAX_REVIEW_PACKAGE_BYTES
+        )
 
 
 @dataclass(frozen=True, repr=False)
@@ -243,23 +387,36 @@ class ClaudeLaunchEvidence:
                 raise ClaudeEvidenceRefused("authenticated Claude startup is missing")
             return self._account
 
-    def release_turn(self, binding: ClaudeReviewBinding, input_message_uuid: str) -> None:
-        """Mark the single input release immediately before the private SDK send."""
+    def release_turn(
+        self, binding: ClaudeReviewBinding, input_message_uuid: str, package: ClaudeReviewPackage,
+        *, revalidate: Callable[[], ClaudeReviewPackage],
+    ) -> str:
+        """Return the exact reviewed package for the single private SDK send."""
         with self._lock:
             self._require_open()
             if not self._startup or self._binding is not None:
                 raise ClaudeEvidenceRefused("Claude input release is ineligible")
             binding.validate()
+            if not binding.matches_package(package):
+                raise ClaudeEvidenceRefused("Claude candidate package changed before release")
+            if revalidate() != package:
+                raise ClaudeEvidenceRefused("Claude candidate package is no longer current")
+            self._require_open()
             self._input_uuid = _uuid(input_message_uuid)
             self._binding = binding
             self._released_ns = time.time_ns()
+            return package.text
 
     def accept_result(
-        self, current: ClaudeReviewBinding, result: ClaudeSdkReviewResult
+        self, current: ClaudeReviewBinding, result: ClaudeSdkReviewResult, *,
+        revalidate: Callable[[], ClaudeReviewPackage],
     ) -> ClaudeReviewProof:
         with self._lock:
             self._require_open()
             try:
+                if not current.matches_package(revalidate()):
+                    raise ClaudeEvidenceRefused("Claude review binding changed")
+                self._require_open()
                 return self._result_proof(current, result)
             finally:
                 self._revoke()

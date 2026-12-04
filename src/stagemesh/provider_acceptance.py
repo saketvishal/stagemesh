@@ -203,10 +203,15 @@ def require_dispatch_readiness(
     ttl_seconds: float | None = None, launch_cwd: Path | None = None,
 ) -> dict[str, Any]:
     """Read exact existing stage evidence; never probe or infer live readiness."""
+    from .provider_codex_app_server import is_codex_app_server_command
     from .provider_operations import OperationRefusal
 
     if capability not in {"code", "review"} or getattr(adapter, "name", None) != provider:
         raise OperationRefusal("provider_qualification_identity_invalid")
+    command_for = getattr(adapter, "command_for", None)
+    command = command_for(capability) if callable(command_for) else getattr(adapter, "command", ())
+    if isinstance(command, (tuple, list)) and is_codex_app_server_command(command):
+        raise OperationRefusal("provider_qualification_owned_handshake_required")
     payload = _dispatch_acceptance_payload(store, provider)
     if payload is None:
         raise OperationRefusal("provider_qualification_missing")

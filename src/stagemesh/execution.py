@@ -7,10 +7,12 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .attribution import attribution_for_worker
 from .audit import record_audit
@@ -38,6 +40,9 @@ from .workspaces import (
     commit_implementation_candidate,
     record_task_baseline,
 )
+
+if TYPE_CHECKING:
+    from .provider_operations import DispatchIntent
 
 
 @dataclass(frozen=True)
@@ -180,7 +185,7 @@ def popen_descendant_kwargs() -> dict[str, object]:
     return kwargs
 
 
-def kill_process_tree(proc: subprocess.Popen[str]) -> bool:
+def kill_process_tree(proc: subprocess.Popen[str] | subprocess.Popen[bytes]) -> bool:
     confirmed = False
     if sys.platform == "win32":
         try:
@@ -209,9 +214,10 @@ def kill_process_tree(proc: subprocess.Popen[str]) -> bool:
     return confirmed
 
 
-_ACTIVE_PROVIDER_PROCESSES: set[subprocess.Popen[str]] = set()
-_ACTIVE_PROVIDER_SCOPES: dict[subprocess.Popen[str], tuple[Path, str] | None] = {}
-_PROVIDER_TERMINATIONS: dict[subprocess.Popen[str], Future[bool]] = {}
+_ProviderProcess = subprocess.Popen[str] | subprocess.Popen[bytes]
+_ACTIVE_PROVIDER_PROCESSES: set[_ProviderProcess] = set()
+_ACTIVE_PROVIDER_SCOPES: dict[_ProviderProcess, tuple[Path, str] | None] = {}
+_PROVIDER_TERMINATIONS: dict[_ProviderProcess, Future[bool]] = {}
 _ACTIVE_LOCK = threading.Lock()
 
 
@@ -225,7 +231,7 @@ def kill_active_provider_processes(
     releasing the communicating owner. No-scope callers retain the process-wide cleanup interface.
     """
     selected_database = None if database is None else Path(database).resolve()
-    pending: list[tuple[subprocess.Popen[str], Future[bool], bool]] = []
+    pending: list[tuple[_ProviderProcess, Future[bool], bool]] = []
     with _ACTIVE_LOCK:
         for proc in _ACTIVE_PROVIDER_PROCESSES:
             scope = _ACTIVE_PROVIDER_SCOPES.get(proc)
@@ -318,6 +324,96 @@ def communicate_bounded(proc: subprocess.Popen[str], input_text: str, timeout: f
 
 
 STOP_CLEANUP_SECONDS = 5.0
+
+
+@contextmanager
+def owned_identity_child(
+    store: Store, intent: DispatchIntent, command: Sequence[str], *,
+    cwd: Path, environ: Mapping[str, str], expected_executable: str,
+    revalidate_startup: Callable[[], None],
+) -> Iterator[tuple[subprocess.Popen[bytes], ProcessIdentity]]:
+    """Bind an identity-only child before any exchange and require confirmed cleanup."""
+    from . import provider_identity_receipts as receipts
+    from . import provider_operations as operations
+    from .review_identity import command_digest
+
+    reserved, related = receipts._current_intent(store, intent)
+    ready = receipts._receipt(store, receipts.READINESS_EVENT, intent.intent_digest)
+    if (related or ready is None or not Path(expected_executable).is_absolute()
+            or ready.get("command_digest") != command_digest(command)
+            or reserved["command"]["command_digest"] != ready["command_digest"]):
+        raise operations.OperationRefusal("provider_qualification_launch_unverified")
+    revalidate_startup()
+    try:
+        child = subprocess.Popen(
+            command, cwd=cwd, env=environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, **popen_session_kwargs(),
+        )
+    except FileNotFoundError:
+        operations.cancel_unstarted(store, intent, result="provider_unavailable")
+        raise
+    except BaseException:
+        operations.finish_attempt(store, intent, ExecutionStatus.UNKNOWN, result="identity_process_start_unconfirmed")
+        raise
+    identity_bound = False
+    try:
+        observed = popen_identity(child)
+        if (not observed.is_known or observed.executable is None
+                or os.path.normcase(observed.executable) != os.path.normcase(expected_executable)):
+            raise operations.OperationRefusal("provider_qualification_child_changed")
+        operations.bind_process(
+            store, intent, pid=observed.pid, process_create_time=observed.create_time,
+            boot_id=observed.boot_id, executable=observed.executable,
+        )
+        identity_bound = True
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROVIDER_PROCESSES.add(child)
+            _ACTIVE_PROVIDER_SCOPES[child] = (Path(store.db_path).resolve(), str(reserved["task_id"]))
+        yield child, observed
+    finally:
+        cleaned = False
+        try:
+            cleaned = _close_identity_child(child)
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE_PROVIDER_PROCESSES.discard(child)
+                _ACTIVE_PROVIDER_SCOPES.pop(child, None)
+                _PROVIDER_TERMINATIONS.pop(child, None)
+            if not identity_bound or not cleaned:
+                operations.finish_attempt(
+                    store, intent, ExecutionStatus.UNKNOWN, result="identity_process_cleanup_unconfirmed",
+                )
+        if identity_bound and not cleaned:
+            raise operations.OperationRefusal("provider_qualification_cleanup_unconfirmed")
+
+
+def _close_identity_child(child: subprocess.Popen[bytes]) -> bool:
+    """An exited root alone does not establish that its children were terminated."""
+    tree_stopped = False
+    with _ACTIVE_LOCK:
+        proof = _PROVIDER_TERMINATIONS.get(child)
+        owns_cleanup = proof is None and child.poll() is None
+        if owns_cleanup:
+            proof = Future()
+            _PROVIDER_TERMINATIONS[child] = proof
+    if owns_cleanup:
+        assert proof is not None
+        try:
+            with suppress(OSError):
+                tree_stopped = kill_process_tree(child)
+        finally:
+            proof.set_result(tree_stopped)
+    elif proof is not None:
+        with suppress(TimeoutError):
+            tree_stopped = proof.result(timeout=STOP_CLEANUP_SECONDS)
+    with suppress(OSError, subprocess.TimeoutExpired):
+        child.wait(timeout=STOP_CLEANUP_SECONDS)
+    if child.poll() is not None:
+        for stream in (child.stdin, child.stdout):
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
+    return tree_stopped and child.poll() is not None
 
 
 def _communicate_bounded(

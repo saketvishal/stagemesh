@@ -44,6 +44,7 @@ class ReviewDispatch:
     cleanup_confirmed: bool = False
     lifecycle_execution_id: str | None = None
     exact_turn: ExactReviewTurn | None = None
+    recheck_exact_turn: Callable[[], None] | None = None
 
 
 _current: ContextVar[ReviewDispatch | None] = ContextVar('review_dispatch_operation', default=None)
@@ -102,6 +103,7 @@ def reserve_review(store: Store, project: Path, task: str, candidate: str, comma
     scope.pending = reserve_attempt(store, inputs, claim_id=None, command=command)
     scope.cleanup_confirmed = False
     scope.exact_turn = None
+    scope.recheck_exact_turn = None
     return scope.pending
 
 
@@ -127,16 +129,18 @@ def note_review_cleanup() -> None:
         scope.cleanup_confirmed = True
 
 
-def note_exact_review_turn(turn: ExactReviewTurn) -> None:
+def note_exact_review_turn(turn: ExactReviewTurn, *, revalidate: Callable[[], None]) -> None:
     scope = _current.get()
     if scope is None or scope.pending is None or scope.exact_turn is not None:
         raise OperationRefusal("provider_qualification_review_turn_invalid")
-    _verify_exact_review_turn(scope, turn, turn.response_digest)
+    _verify_exact_review_turn(scope, turn, turn.response_digest, revalidate)
     scope.exact_turn = turn
+    scope.recheck_exact_turn = revalidate
 
 
 def _verify_exact_review_turn(
     scope: ReviewDispatch, turn: ExactReviewTurn | None, response_digest: str | None,
+    revalidate: Callable[[], None] | None,
 ) -> None:
     from . import provider_identity_receipts as receipts
     from .provider_operations import _hex
@@ -148,13 +152,33 @@ def _verify_exact_review_turn(
     readiness = receipts._receipt(scope.store, receipts.READINESS_EVENT, intent_digest)
     if readiness is None and qualification is None and turn is None:
         return  # Direct review keeps its existing publication path.
-    if (type(turn) is not ExactReviewTurn or qualification is None or readiness is None
+    if (type(turn) is not ExactReviewTurn or qualification is None or readiness is None or revalidate is None
             or (turn.intent_digest, turn.candidate_sha, turn.role) != (intent_digest, scope.candidate, scope.role)
             or (qualification["candidate_sha"], qualification["role"]) != (scope.candidate, scope.role)
             or turn.qualification_digest != qualification["receipt_digest"]
             or qualification["readiness_receipt"] != readiness["receipt_digest"]
             or not _hex(turn.turn_reference) or not _hex(turn.response_digest) or turn.response_digest != response_digest):
         raise OperationRefusal("provider_qualification_review_turn_invalid")
+    receipts._current_intent(scope.store, scope.pending)
+    revalidate()
+
+
+def _record_exact_review_result(scope: ReviewDispatch, turn: ExactReviewTurn) -> None:
+    from . import provider_identity_receipts as receipts
+
+    event = "provider.exact_review_result"
+    if receipts._receipt(scope.store, event, turn.intent_digest) is not None:
+        raise OperationRefusal("provider_qualification_review_turn_invalid")
+    receipts._persist(scope.store, event, {
+        "version": 1,
+        "task_id": scope.task,
+        "role": scope.role,
+        "intent_digest": turn.intent_digest,
+        "candidate_sha": turn.candidate_sha,
+        "qualification_digest": turn.qualification_digest,
+        "turn_reference": turn.turn_reference,
+        "response_digest": turn.response_digest,
+    })
 
 
 def cancel_review_start(result: str) -> None:
@@ -178,7 +202,9 @@ def finish_review(
         status = ExecutionStatus.UNKNOWN
 
     def publish_result() -> None:
-        _verify_exact_review_turn(scope, scope.exact_turn, response_digest)
+        _verify_exact_review_turn(scope, scope.exact_turn, response_digest, scope.recheck_exact_turn)
+        if scope.exact_turn is not None:
+            _record_exact_review_result(scope, scope.exact_turn)
         if publish is not None:
             publish()
 
