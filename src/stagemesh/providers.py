@@ -1828,19 +1828,29 @@ def _provider_permission_denial(stdout: str, stderr: str) -> str | None:
 
 
 def _prepare_review_checkout(project: Path, review_path: Path, candidate_sha: str) -> str | None:
+    if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", candidate_sha) is None:
+        return _review_infrastructure_failure("review candidate revision is not an exact object ID")
     review_path.mkdir(parents=True, exist_ok=True)
     init = subprocess.run(["git", "init", "--quiet"], cwd=review_path, text=True, capture_output=True, check=False)
     if init.returncode != 0:
         detail = _bounded_process_output(init)
         return _review_infrastructure_failure("review workspace setup failed" + (f": {detail}" if detail else ""))
 
-    # A sandboxed reviewer cannot read an alternate object directory outside
-    # its workspace. Import candidate history locally so diff/log remain usable.
-    imported = subprocess.run(
-        ["git", "-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags",
-         "--no-recurse-submodules", "--no-auto-maintenance", project.resolve().as_uri(), candidate_sha],
-        cwd=review_path, text=True, capture_output=True, check=False,
-    )
+    # Keep the candidate's history inside the review workspace. Local fetch can
+    # start a shell to run upload-pack, which restricted Windows hosts reject.
+    with tempfile.TemporaryFile() as pack:
+        exported = subprocess.run(
+            ["git", "pack-objects", "--stdout", "--revs"], input=f"{candidate_sha}\n".encode("ascii"),
+            cwd=project, stdout=pack, stderr=subprocess.PIPE, check=False,
+        )
+        if exported.returncode != 0:
+            detail = " ".join(exported.stderr.decode("utf-8", errors="replace").split())[:MAX_EXECUTION_RESULT_CHARS]
+            return _review_infrastructure_failure("review object export failed" + (f": {detail}" if detail else ""))
+        pack.seek(0)
+        imported = subprocess.run(
+            ["git", "index-pack", "--stdin"], cwd=review_path, stdin=pack,
+            text=True, capture_output=True, check=False,
+        )
     if imported.returncode != 0:
         detail = _bounded_process_output(imported)
         return _review_infrastructure_failure("review object import failed" + (f": {detail}" if detail else ""))
