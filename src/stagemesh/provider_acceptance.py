@@ -660,10 +660,11 @@ def _command_requalification_due(payload: dict[str, Any], adapter: Any, project:
     if payload.get("status") != "PASS" or not isinstance(fingerprints, dict):
         return False
     for capability in ("code", "review"):
-        if capability not in adapter.capabilities or capability not in fingerprints:
+        if capability not in adapter.capabilities:
             continue
-        # The smoke records fingerprints without a launch directory; compare the same way so a pass settles it.
-        if fingerprints.get(capability) != provider_command_fingerprint(adapter, capability):
+        # Use the smoke's command resolution. An unresolved executable cannot be qualified.
+        fingerprint = provider_command_fingerprint(adapter, capability)
+        if fingerprint is not None and fingerprints.get(capability) != fingerprint:
             return True
     return False
 

@@ -1127,35 +1127,6 @@ def classify_unstructured_child_output(stdout: str, stderr: str, returncode: int
     return RunResult("RUNNER_CRASH", text[-300:], returncode)
 
 
-CHILD_DEADLINE_GRACE_SECONDS = 120.0
-
-
-def run_child_bounded(
-    argv: list[str], env: dict[str, str], deadline: float | None, *, grace: float = CHILD_DEADLINE_GRACE_SECONDS,
-) -> subprocess.CompletedProcess[str]:
-    """Run one task child, killing its whole process tree if it outlives the window deadline plus `grace`.
-
-    The child enforces the deadline itself, but a hung git, hosting or provider call inside it would otherwise hold the
-    window open forever. A killed child reports RUNNER_CRASH with the reason, so the window ends and the task stays resumable.
-    """
-    from .execution import kill_process_tree, popen_descendant_kwargs
-
-    limit = None if deadline is None else max(1.0, deadline - time.time()) + grace
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **popen_descendant_kwargs())
-    try:
-        stdout, stderr = proc.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc)
-        try:
-            stdout, stderr = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
-        note = f"task process exceeded the window deadline by more than {int(grace)}s and its process tree was stopped"
-        return subprocess.CompletedProcess(argv, proc.returncode if proc.returncode is not None else -9, "", f"{note}\n{stderr}".strip())
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-
-
-
 def subprocess_task_runner(
     project: Path, *, python: str | None = None, integration_ref: str | None = None,
     live_acceptance: str | None = None, scope_id: str | None = None,
@@ -1189,7 +1160,7 @@ def subprocess_task_runner(
         window_deadline = window_deadline_for_subprocess()
         if window_deadline is not None:
             env["STAGEMESH_WINDOW_DEADLINE"] = repr(float(window_deadline))
-        proc = run_child_bounded(argv, env, window_deadline)
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
         try:
             data = json.loads(proc.stdout)
         except ValueError:

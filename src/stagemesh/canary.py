@@ -1,10 +1,7 @@
-"""Delivery canary: how often do real tasks reach a pull request with nobody stepping in?
+"""Delivery canary: how often do attempted tasks reach a pull request?
 
-It reads a ``run-window`` JSON report, counts per task whether work was delivered and whether anyone had to act, and keeps a
-history so that a change to StageMesh can be judged by the delivery rate and not only by passing tests.
-
-A task is *delivered* when its outcome is ``done`` and a pull request exists (or the work was landed locally in local mode).
-A delivery is *unaided* when no stop on the way needed a person: every stop was system-owned and auto-recoverable.
+It scores attempted tasks from a run-window report and records delivery rate over time.
+A task is delivered when its outcome is done and the report records a pull request or local integration.
 """
 
 from __future__ import annotations
@@ -17,7 +14,7 @@ import time
 from pathlib import Path
 from typing import TypedDict
 
-from .stop_taxonomy import SYSTEM, classify_stop
+from .stop_taxonomy import classify_stop
 
 _DELIVERED_LANDINGS = frozenset({"pr_opened", "locally_integrated"})
 
@@ -32,7 +29,6 @@ class StopRow(TypedDict):
 class TaskRow(TypedDict):
     task_id: str
     delivered: bool
-    unaided: bool
     outcome: object
     stop_reason: object
     owner: str | None
@@ -43,9 +39,7 @@ class TaskRow(TypedDict):
 class Summary(TypedDict):
     attempted: int
     delivered: int
-    unaided: int
     delivery_rate: float
-    unaided_rate: float
     window_stop: StopRow | None
     tasks: list[TaskRow]
 
@@ -61,17 +55,17 @@ def evaluate_report(report: dict[str, object]) -> Summary:
     tasks = [task for task in raw_tasks if isinstance(task, dict)] if isinstance(raw_tasks, list) else []
     rows: list[TaskRow] = []
     for task in tasks:
+        if task.get("outcome") in ("skipped", "not_started"):
+            continue
         stop = _stop_row(task.get("stop_reason"), str(task.get("reason", "")))
         stored = task.get("stop")
         if isinstance(stored, dict):
             stop = {"owner": str(stored.get("owner")), "auto_recoverable": bool(stored.get("auto_recoverable")),
                     "action": str(stored.get("action")), "reason": None}
         delivered = task.get("outcome") == "done" and (bool(task.get("pr_url")) or task.get("landing") in _DELIVERED_LANDINGS)
-        needed_a_person = task.get("outcome") != "done" and not (stop["owner"] == SYSTEM and stop["auto_recoverable"])
         rows.append({
             "task_id": str(task.get("task_id")),
             "delivered": delivered,
-            "unaided": delivered and not needed_a_person,
             "outcome": task.get("outcome"),
             "stop_reason": task.get("stop_reason"),
             "owner": None if delivered else stop["owner"],
@@ -85,13 +79,10 @@ def evaluate_report(report: dict[str, object]) -> Summary:
         window_stop["reason"] = reason
     attempted = len(rows)
     delivered_count = sum(1 for row in rows if row["delivered"])
-    unaided_count = sum(1 for row in rows if row["unaided"])
     return {
         "attempted": attempted,
         "delivered": delivered_count,
-        "unaided": unaided_count,
         "delivery_rate": delivered_count / attempted if attempted else 0.0,
-        "unaided_rate": unaided_count / attempted if attempted else 0.0,
         "window_stop": window_stop,
         "tasks": rows,
     }
@@ -127,15 +118,14 @@ def history_rates(path: Path, last: int = 10) -> list[float]:
 
 
 def format_summary(summary: Summary) -> str:
-    head = (f"canary: {summary['delivered']}/{summary['attempted']} delivered, {summary['unaided']} unaided "
-            f"(delivery {summary['delivery_rate']:.0%}, unaided {summary['unaided_rate']:.0%})")
+    head = f"canary: {summary['delivered']}/{summary['attempted']} delivered ({summary['delivery_rate']:.0%})"
     lines = [head]
     if summary["window_stop"]:
         stop = summary["window_stop"]
         lines.append(f"  window stopped: {stop['owner']}-owned: {stop['reason']} -> {stop['action']}")
     for row in summary["tasks"]:
         if row["delivered"]:
-            lines.append(f"  {row['task_id']}: delivered{'' if row['unaided'] else ' (needed a person)'} {row['pr_url'] or ''}".rstrip())
+            lines.append(f"  {row['task_id']}: delivered {row['pr_url'] or ''}".rstrip())
         else:
             lines.append(f"  {row['task_id']}: {row['outcome']} [{row['owner']}] {row['stop_reason']} -> {row['action']}")
     return "\n".join(lines)

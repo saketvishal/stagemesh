@@ -1322,9 +1322,16 @@ def test_no_progress_fallback_does_not_depend_on_provider_names(tmp_path: Path) 
 def test_changed_command_makes_a_passing_check_due_for_refresh(tmp_path: Path) -> None:
     from stagemesh.provider_acceptance import _command_requalification_due, provider_command_fingerprint
 
-    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"))
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"), capabilities=frozenset({"code"}))
     current = {"status": "PASS", "command_fingerprints": {"code": provider_command_fingerprint(adapter, "code")}}
     assert not _command_requalification_due(current, adapter, tmp_path)
-    changed = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass", "--changed"))
+    changed = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass", "--changed"), capabilities=frozenset({"code"}))
     assert _command_requalification_due(current, changed, tmp_path)
     assert not _command_requalification_due({**current, "status": "FAIL"}, changed, tmp_path)
+
+    review_enabled = RuntimeCommandAdapter(
+        "synthetic",
+        adapter.command,
+        capabilities=frozenset({"code", "review"}),
+    )
+    assert _command_requalification_due(current, review_enabled, tmp_path)

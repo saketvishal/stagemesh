@@ -386,7 +386,7 @@ def test_subprocess_runner_maps_continue_output_to_a_run_result(tmp_path: Path, 
         seen.append(argv)
         return next(outputs)
 
-    monkeypatch.setattr(survivor_wave, "run_child_bounded", lambda argv, env, deadline, **_: fake_run(argv, env=env))
+    monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     run = survivor_wave.subprocess_task_runner(tmp_path)
 
     done, refused, crashed = run("155", 6), run("156", 6), run("159", 6)
@@ -416,7 +416,7 @@ def test_child_runner_preserves_live_acceptance_policy(tmp_path: Path, monkeypat
         seen.append(argv)
         return sp.CompletedProcess(argv, 0, json.dumps({"stop_reason": "DONE"}), "")
 
-    monkeypatch.setattr(survivor_wave, "run_child_bounded", lambda argv, env, deadline, **_: fake_run(argv, env=env))
+    monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     runner = survivor_wave.subprocess_task_runner(tmp_path, live_acceptance=mode)
     assert runner("generic-task", 2).stop_reason == "DONE"
     child_args = cli_module.build_parser().parse_args(seen[0][3:])
@@ -436,7 +436,7 @@ def test_window_child_carries_unattended_authorization_mode(tmp_path: Path, monk
         return sp.CompletedProcess(argv, 0, json.dumps({"stop_reason": "DONE"}), "")
 
     monkeypatch.delenv(UNATTENDED_ENV, raising=False)
-    monkeypatch.setattr(survivor_wave, "run_child_bounded", lambda argv, env, deadline, **_: fake_run(argv, env=env))
+    monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     survivor_wave.subprocess_task_runner(tmp_path, unattended=True)("1", 1)
     survivor_wave.subprocess_task_runner(tmp_path)("1", 1)
     assert envs[0][UNATTENDED_ENV] == "1"
@@ -454,7 +454,7 @@ def test_child_runner_preserves_run_scoped_provider_subset(tmp_path: Path, monke
         seen.append(argv)
         return sp.CompletedProcess(argv, 0, json.dumps({"stop_reason": "DONE"}), "")
 
-    monkeypatch.setattr(survivor_wave, "run_child_bounded", lambda argv, env, deadline, **_: fake_run(argv, env=env))
+    monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     runner = survivor_wave.subprocess_task_runner(tmp_path, providers=("agy", "codex"))
 
     assert runner("generic-task", 2).stop_reason == "DONE"
@@ -670,7 +670,7 @@ def test_cli_defaults_to_pr_mode_and_passes_the_staging_ref_to_the_child_run(tmp
         seen.append(argv)
         return sp.CompletedProcess([], 0, json.dumps({"stop_reason": "DONE"}), "")
 
-    monkeypatch.setattr(survivor_wave, "run_child_bounded", lambda argv, env, deadline, **_: fake_run(argv, env=env))
+    monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     survivor_wave.subprocess_task_runner(tmp_path, integration_ref=survivor_wave.STAGING_REF)("7", 3)
     survivor_wave.subprocess_task_runner(tmp_path)("7", 3)
 
@@ -1541,29 +1541,3 @@ def test_unstructured_child_refusal_keeps_its_cause_and_only_tracebacks_are_cras
     assert classify("", "Traceback (most recent call last):\n  ...\nprovider_qualification_x", 1).stop_reason == "RUNNER_CRASH"
     assert classify("", "", 3).stop_reason == "RUNNER_CRASH"
     assert classify("", "boom", 3).stop_reason == "RUNNER_CRASH"
-
-
-def test_a_hung_task_child_is_killed_after_the_window_deadline_and_reported_as_a_crash() -> None:
-    import sys
-    import time
-
-    from stagemesh.survivor_wave import classify_unstructured_child_output, run_child_bounded
-
-    started = time.time()
-    done = run_child_bounded([sys.executable, "-c", "import time; time.sleep(60)"], dict(__import__("os").environ), started, grace=0.5)
-    assert time.time() - started < 20
-    assert "process tree was stopped" in done.stderr
-    result = classify_unstructured_child_output(done.stdout, done.stderr, done.returncode)
-    assert result.stop_reason == "RUNNER_CRASH" and "window deadline" in result.message
-
-
-def test_a_child_that_finishes_inside_the_deadline_is_returned_unchanged() -> None:
-    import sys
-    import time
-
-    from stagemesh.survivor_wave import run_child_bounded
-
-    done = run_child_bounded([sys.executable, "-c", "print('{\"stop_reason\": \"DONE\"}')"], dict(__import__("os").environ), time.time() + 60)
-    assert done.returncode == 0 and "DONE" in done.stdout
-    unbounded = run_child_bounded([sys.executable, "-c", "print('ok')"], dict(__import__("os").environ), None)
-    assert unbounded.stdout.strip() == "ok"
