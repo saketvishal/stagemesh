@@ -74,7 +74,6 @@ class CodexStartup:
             "model": self.model,
             "model_provider": "openai",
             "default_permissions": self.profile,
-            "windows": {"sandbox": "mxc"},
             "analytics": {"enabled": False},
             "permissions": {self.profile: {
                 "filesystem": {":minimal": "read", str(self.home): "deny", ":workspace_roots": {".": "write"}},

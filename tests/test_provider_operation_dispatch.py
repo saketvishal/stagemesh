@@ -738,7 +738,9 @@ def test_process_bind_failure_reaps_child_and_preserves_unknown_outcome(tmp_path
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the qualified app-server mode is native Windows")
-@pytest.mark.parametrize("defect", [None, "no_startup", "account_mismatch", "composed_review", "review_isolation_unverified"])
+@pytest.mark.parametrize("defect", [
+    None, "no_startup", "config_override", "account_mismatch", "composed_review", "review_isolation_unverified",
+])
 def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_path, monkeypatch, defect):
     import hashlib
     import subprocess
@@ -765,12 +767,14 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
     home.mkdir()
     config = (
         'model = "synthetic-model"\nmodel_provider = "openai"\ndefault_permissions = "stage-profile"\n'
-        '[windows]\nsandbox = "mxc"\n[analytics]\nenabled = false\n'
+        '[analytics]\nenabled = false\n'
         '[permissions.stage-profile.filesystem]\n":minimal" = "read"\n'
         + json.dumps(str(home)) + ' = "deny"\n'
         '[permissions.stage-profile.filesystem.":workspace_roots"]\n"." = "write"\n'
         '[permissions.stage-profile.network]\nenabled = false\n'
     ).encode()
+    if defect == "config_override":
+        config = b'sandbox_mode = "danger-full-access"\n' + config
     (home / "config.toml").write_bytes(config)
     if defect != "no_startup":
         expected = CanonicalProviderIdentity.from_verified_channel("openai", "synthetic-actor", "synthetic-account")
@@ -904,14 +908,15 @@ def test_runtime_codex_app_server_uses_bound_startup_before_task_dispatch(tmp_pa
             assert proofs[0]["intent_digest"] == terminals[1]["intent_digest"]
             assert proofs[0]["candidate_sha"] == rig.store.latest_candidate(TASK)["sha"]
             return
-        assert len(starts) == (0 if defect == "no_startup" else 1)
+        refused_before_start = defect in {"no_startup", "config_override"}
+        assert len(starts) == (0 if refused_before_start else 1)
         assert len(terminals) == 1
         if defect is None:
             candidate = rig.store.latest_candidate(TASK)
             assert candidate and terminals[0]["candidate_sha"] == candidate["sha"]
         else:
             assert rig.store.latest_candidate(TASK) is None
-            assert terminals[0]["status"] == ("NOT_STARTED" if defect == "no_startup" else "FAILED")
+            assert terminals[0]["status"] == ("NOT_STARTED" if refused_before_start else "FAILED")
     finally:
         rig.store.close()
 
