@@ -418,8 +418,9 @@ creates an in-memory, per-launch control secret and enables `stagemesh.operator-
 for that loopback process only. It does not add a non-loopback bind, persist a secret,
 enable arbitrary commands, approve delivery, terminate running work, or invoke a provider.
 
-The fixed allowlist is `task_retry`, `queue_pause`, `queue_resume`, and
-`release_unknown_execution`. A retry is
+The fixed allowlist is `task_retry`, `queue_pause`, `queue_resume`,
+`release_unknown_execution`, and `provider_pin_model` when a project is bound to
+the control session. A retry is
 refused unless the task is currently BLOCKED, has no active claim or running execution,
 is not an objective root, and its recorded source remains eligible. Queue events affect
 future admission only and record `terminate_running=false`.
@@ -431,6 +432,15 @@ and confirmation each re-read the current execution. A live, provably dead, reso
 changed, missing, or cross-task target is refused. This action never kills a process,
 starts a provider, or starts a run window; it preserves the execution row as FAILED and
 uses the existing inspected recovery path to release its claim when applicable.
+
+For `provider_pin_model`, the plan accepts `stage` (`IMPLEMENT` or `REVIEW`) and
+`model` (the exact proposed model ID), alongside the action and idempotency key.
+It previews the existing explicit Codex pin through the same validation as the
+CLI. Confirmation checks the exact configuration, command identity, and expiry
+before replacing the project config and witnesses the installed file before
+recording a successful save. A missing final receipt can be reconciled
+only when the staged file identity and bytes match the current published config.
+Model IDs are operator-specified and availability remains unverified.
 
 The authenticated routes are:
 

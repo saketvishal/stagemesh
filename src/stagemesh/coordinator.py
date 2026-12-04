@@ -125,7 +125,7 @@ from .spec_planning import (
 from .stage_dispatch import connected_dispatch_database, stage_dispatch_lock
 from .task_completion import record_task_owner_state
 from .task_selection import contract_state
-from .validation import Validator, current_validation_status
+from .validation import Validator, current_validation_outcome, current_validation_status
 from .workspace_guard import (
     EXTERNAL_WORKSPACE_MUTATION,
     WorkspaceMutation,
@@ -151,7 +151,28 @@ class TargetSelectionError(ValueError):
     pass
 
 
+def retained_stage_identity(store: Store, task_id: str) -> tuple[str, str] | None:
+    """Select only previously admitted deterministic work without an exact failed receipt."""
+    task = store.get_task(task_id)
+    if task is None or task["status"] != TaskStatus.OPEN:
+        return None
+    stage = str(task["stage"])
+    kind = {Stage.VALIDATE: EvidenceKind.VALIDATION, Stage.INTEGRATE: EvidenceKind.INTEGRATION}.get(stage)
+    if kind is None:
+        return None
+    candidate = store.latest_candidate(task_id)
+    if candidate is None or not candidate["durable_handoff"]:
+        return None
+    sha = str(candidate["sha"])
+    bound = store.contract_binding(task_id, sha) or store.task_contract(task_id)
+    if bound is None or store.has_bound_evidence(task_id, sha, kind, bound["digest"], EvidenceStatus.FAILED):
+        return None
+    return stage, sha
+
+
 class Coordinator:
+    retained_stage: tuple[str, str] | None = None
+
     def __init__(
         self,
         store: Store,
@@ -432,6 +453,15 @@ class Coordinator:
             })
             return 0
         stage = Stage(task["stage"])
+        if self.retained_stage is not None and (
+            str(stage) != self.retained_stage[0] or self.retained_stage != retained_stage_identity(self.store, task_id)
+        ):
+            self.last_execution_refusals = [{
+                "task_id": task_id, "execution_ids": [], "kinds": [],
+                "reason_code": "stage_dispatch_ineligible",
+                "reason": "retained deterministic stage or exact candidate changed",
+            }]
+            return 0
         record_task(self.store, task_id)
         if self.store.task_contract(task_id) is not None or task_contract_path(self.project, task_id) is not None:
             state = contract_state(self.store, self.project, task_id, auto_plan=False)
@@ -440,6 +470,8 @@ class Coordinator:
                     f"invalid_contract: {state}; code remediation cannot change the frozen contract",
                     stage=str(stage), detail={"failure_code": "invalid_contract"})
                 return 1
+        if self.retained_stage is not None and self._approval_refused(task_id, BOUNDARY_PICKUP):
+            return 0
         if stage is Stage.PLAN:
             if self._approval_refused(task_id, BOUNDARY_PICKUP):
                 return 0
@@ -619,6 +651,8 @@ class Coordinator:
         if candidate is None or not candidate["durable_handoff"]:
             return 0
         sha = str(candidate["sha"])
+        if self.retained_stage is not None and sha != self.retained_stage[1]:
+            return 0
         if self.guard is not None and not self.guard.allow(stage, task_id, sha):
             return 0  # fail closed: the supervisor recorded why (external mutation, evidence not bound to this candidate, ...)
         recapture_recipe = (
@@ -663,7 +697,7 @@ class Coordinator:
                 # Capture is technical evidence, not a second planning approval.
                 # Continue into independent review in this same bounded tick.
         prepare = getattr(self.integrator, "refresh_before_verification", None)
-        if stage in {Stage.VALIDATE, Stage.REVIEW} and callable(prepare):
+        if self.retained_stage is None and stage in {Stage.VALIDATE, Stage.REVIEW} and callable(prepare):
             bound = contract_for_candidate(self.store, task_id, sha, self.project)
             failed = any(self.store.has_bound_evidence(task_id, sha, kind, bound.digest, EvidenceStatus.FAILED)
                          for kind in (EvidenceKind.VALIDATION, EvidenceKind.REVIEW))
@@ -730,9 +764,12 @@ class Coordinator:
                         },
                     )
                     return 1
-            validation_status = current_validation_status(self.store, self.project, task_id, sha, bound)
-            if validation_status is not EvidenceStatus.PASSED:
-                self.validator.validate(self.store, task_id, sha, self.project)
+            validation_status, retained_failure = current_validation_outcome(self.store, self.project, task_id, sha, bound)
+            if validation_status is not EvidenceStatus.PASSED and not retained_failure:
+                if self.retained_stage is not None:
+                    self.validator.validate(self.store, task_id, sha, self.project, retain_failure=True)
+                else:
+                    self.validator.validate(self.store, task_id, sha, self.project)
                 if not self._workspace_intact(task_id, sha, "VALIDATE:after_validation"):
                     return 1  # the evidence just recorded is not accepted: the task does not advance or remediate on it
                 validation_status = current_validation_status(self.store, self.project, task_id, sha, bound)
@@ -1326,6 +1363,10 @@ class Coordinator:
         return True
 
     def _remediate_or_block(self, task_id: str, sha: str, failed_stage: Stage) -> int:
+        if self.retained_stage == (str(failed_stage), sha):
+            # The exact failed evidence is the restart hold. Ordinary execution
+            # can decide remediation once its provider preflight succeeds.
+            return 1
         kind = {Stage.VALIDATE: EvidenceKind.VALIDATION, Stage.REVIEW: EvidenceKind.REVIEW,
                 Stage.INTEGRATE: EvidenceKind.INTEGRATION}[failed_stage]
         evidence = self.store.conn.execute(

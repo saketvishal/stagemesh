@@ -47,6 +47,7 @@ from .capabilities import CapabilityRegistryError, task_capability_summary
 from .concurrency import IntegrationLock, IntegrationLockTimeout, contract_conflict
 from .config import StageMeshConfig
 from .contracts import ContractError, bound_contract_from_record
+from .coordinator import retained_stage_identity
 from .delivery_followup import register_pending_follow_ups, repository_of
 from .delivery_state import externally_blocked, record_external_block, record_landing_result
 from .domain import EvidenceKind, EvidenceStatus, Stage, TaskStatus
@@ -421,6 +422,29 @@ def _task_source_reason(store: Store, task: Any, reason: str) -> str:
     if source != "github" or source_id is None:
         return reason
     return _actionable_source_reason(store.source_state(str(source), str(source_id)), reason)
+
+
+def _retained_stage_block(store: Store, task_id: str) -> str | None:
+    if retained_stage_identity(store, task_id) is None:
+        return "waiting for provider capacity; no eligible retained deterministic stage"
+    return None
+
+
+def allow_retained_stages(store: Store, project: Path, options: WindowOptions, checks: list[Check]) -> bool:
+    """Relax only the temporary provider check and only when a retained stage is eligible."""
+    capacity = next((check for check in checks if check.provider_readiness == "temporary_capacity"), None)
+    if capacity is None:
+        return False
+    retained, _ = select_tasks(
+        store, attempted=set(), limit=1, only=options.tasks, project=project,
+        required_label=options.required_label, planning_block=lambda task_id: _retained_stage_block(store, task_id),
+    )
+    if not retained or capacity.provider_retry_at is None or not capacity.provider_retry_at > time.time():
+        return False
+    checks[checks.index(capacity)] = replace(
+        capacity, fatal=False, detail=capacity.detail + "; only retained validation and integration may run",
+    )
+    return True
 
 
 def select_tasks(
@@ -1152,6 +1176,8 @@ def next_command(report: WindowReport, store: Store | None = None) -> str:
             task.stop_reason == "REFUSED:planning_execution" and check.detail in task.reason for task in actionable
         ):
             return check.fix
+    if any(t.stop_reason == "WAITING_FOR_CAPACITY" for t in actionable):
+        return "stagemesh capacity"
     if any(t.resumable for t in actionable):
         return _resume_command(report.options) + "  # unfinished tasks resume where they stopped"
     attempted_external_evidence_blocks = [
@@ -1414,9 +1440,19 @@ def run_window(
             report.preflight.append(Check("staging", True, f"{staging_ref or STAGING_REF} is ready for this window"))
         except RuntimeError as exc:
             report.preflight.append(Check("staging", False, str(exc), fix="merge or delete the old wave/staging branch, then rerun"))
+    # Only a verified temporary capacity wait may yield to retained work. A
+    # targeted child rechecks immutable admission at the ordinary dispatch lock.
+    retained_runner = hooks.run_retained_stage
+    retained_only = (
+        retained_runner is not None
+        and not active_landing_recovery
+        and allow_retained_stages(store, project, options, report.preflight)
+    )
+    if retained_only and retained_runner is not None:
+        hooks = replace(hooks, run_task=retained_runner)
     # Refresh only after every non-provider admission check has passed. Plans and
     # diagnostics use preflight alone and never spend provider calls.
-    if (not options.scope_id or planned_selection(store, options, project)[0]) and provider_check is provider_pool_check and all(
+    if not retained_only and (not options.scope_id or planned_selection(store, options, project)[0]) and provider_check is provider_pool_check and all(
         check.name == "providers" or check.ok or not check.fatal for check in report.preflight
     ):
         from .provider_acceptance import refresh_expired_quota_checks
@@ -1519,7 +1555,7 @@ def run_window(
             report.final_repo_state = hooks.repo_state()
         if not merged.get("merged"):
             recover = getattr(merge_pr, "recover", None)
-            if merged.get("refresh_required") and merged.get("remote_landed") is False and callable(recover):
+            if not retained_only and merged.get("refresh_required") and merged.get("remote_landed") is False and callable(recover):
                 if len(attempted | {task.task_id for task in suffix}) > options.max_tasks:
                     report.task_limit_reached = True
                     report.stop_reason = "landing recovery suffix exceeds this window's task budget; published work retained"
@@ -1635,10 +1671,15 @@ def run_window(
                     else store.task_baseline(task_id)
                 )
 
-            planning_block = _governed_window_planning_block(store, project, config, options, planned_baseline)
+            if retained_only:
+                def planning_block(task_id: str) -> str | None:
+                    return _retained_stage_block(store, task_id)
+            else:
+                planning_block = _governed_window_planning_block(store, project, config, options, planned_baseline)
             continuing, deferred = select_tasks(
                 store, attempted=set(), limit=room, only=list(resume), fingerprint=fingerprint,
-                project=project, compatible_with=[], required_label=options.required_label, materialize_contracts=True, planning_block=planning_block,
+                project=project, compatible_with=[], required_label=options.required_label,
+                materialize_contracts=not retained_only, planning_block=planning_block,
             )
             report.not_selected.update(deferred)
 
@@ -1655,7 +1696,7 @@ def run_window(
                     project=project,
                     compatible_with=continuing,
                     required_label=options.required_label,
-                    materialize_contracts=True,
+                    materialize_contracts=not retained_only,
                     planning_block=planning_block,
                 )
                 if len(attempted) < options.max_tasks and room - len(continuing) > 0
@@ -1702,7 +1743,7 @@ def run_window(
                 added, reasons = select_tasks(
                     store, attempted=attempted | set(resume) | set(fresh), limit=remaining,
                     only=options.tasks, fingerprint=fingerprint, project=project, required_label=options.required_label,
-                    materialize_contracts=True,
+                    materialize_contracts=not retained_only,
                     planning_block=planning_block,
                 )
                 report.not_selected.update(reasons)
@@ -1752,7 +1793,7 @@ def run_window(
                 hooks,
                 concurrency=options.concurrency,
                 max_steps=options.max_steps_per_task,
-                advance_baselines=options.advance_baselines,
+                advance_baselines=options.advance_baselines and not retained_only,
                 unblock_blocked=False,
                 open_prs=options.open_prs,
                 integration_mode=options.integration_mode,
@@ -2226,11 +2267,15 @@ def format_window_report(report: WindowReport, *, verbose: bool = True) -> str:
 def planned_selection(
     store: Store, options: WindowOptions, project: Path | None = None,
     *, config: StageMeshConfig | None = None, base_ref: str | None = None,
+    retained_stage_only: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """What a window would pick right now ('run-window --plan'): the same selection, nothing started."""
     fingerprint = None if project is None else runtime_fingerprint(project)
     planning_block = None
-    if project is not None and config is not None and config.governance_profile == "governed-sdd":
+    if retained_stage_only:
+        def planning_block(task_id: str) -> str | None:
+            return _retained_stage_block(store, task_id)
+    elif project is not None and config is not None and config.governance_profile == "governed-sdd":
         git = GitFacts(project)
         target = (
             staging_target(project, base_ref or "HEAD")[0]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -88,6 +89,19 @@ def read_config_snapshot(path: Path) -> tuple[ConfigSnapshot, dict[str, object]]
     return snapshot, _decode_config(snapshot.original)
 
 
+def config_replacement_witness(path: Path) -> tuple[list[int], str] | None:
+    snapshot, _ = read_config_snapshot(path)
+    if snapshot.original is None or not snapshot.identity[1]:
+        return None
+    # Rename can change ctime; the other fields identify the staged inode.
+    return list(snapshot.identity[:-1]), hashlib.sha256(snapshot.original).hexdigest()
+
+
+def config_file_identity(path: Path) -> tuple[int, ...]:
+    info = _regular_file(path)
+    return _file_identity(info) if info is not None else ()
+
+
 @dataclass(frozen=True)
 class _ConfigEdit:
     path: Path
@@ -99,9 +113,7 @@ class _ConfigEdit:
             raise ConfigConflictError("config changed during the edit; retry with the current config")
 
     def _check_original_identity(self) -> None:
-        info = _regular_file(self.path)
-        identity = _file_identity(info) if info is not None else ()
-        if identity != self.snapshot.identity:
+        if config_file_identity(self.path) != self.snapshot.identity:
             raise ConfigConflictError("config changed during the edit; retry with the current config")
 
     def write(
@@ -109,7 +121,10 @@ class _ConfigEdit:
         *,
         validate: Callable[[Path], object] | None = None,
         before_replace: Callable[[], None] | None = None,
+        prepare_replace: Callable[[Path, str], None] | None = None,
         final_check: Callable[[], None] | None = None,
+        before_publication: Callable[[], None] | None = None,
+        publication_deadline: Callable[[], None] | None = None,
         backup: bool = False,
         sort_keys: bool = False,
     ) -> tuple[bool, Path | None]:
@@ -125,14 +140,25 @@ class _ConfigEdit:
                 if backup and self.snapshot.original is not None:
                     backup_path = _write_backup(self.path, self.snapshot.original)
                 temporary.chmod(self.snapshot.mode)
+                staged_identity = config_file_identity(temporary) if before_publication is not None else ()
                 self._check_original()
                 if before_replace is not None:
                     before_replace()
-                    # The guard can take time to hash the executable. Recheck the config immediately before publishing.
+                if prepare_replace is not None:
+                    prepare_replace(temporary, hashlib.sha256(rendered).hexdigest())
+                if before_replace is not None or prepare_replace is not None:
+                    # A hashing or durable publication guard can take time.
                     self._check_original_identity()
                 if final_check is not None:
                     final_check()
                     self._check_original_identity()
+                if before_publication is not None:
+                    before_publication()
+                    self._check_original_identity()
+                    if not staged_identity or config_file_identity(temporary) != staged_identity:
+                        raise ConfigConflictError("staged configuration changed before publication")
+                if publication_deadline is not None:
+                    publication_deadline()
                 os.replace(temporary, self.path)
             except (OSError, ValueError):
                 if backup_path is not None:

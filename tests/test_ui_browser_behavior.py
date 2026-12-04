@@ -10,6 +10,7 @@ import html
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from stagemesh.block_kinds import BlockKind, record_block
 from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus
 from stagemesh.efficiency import Usage, record_provider_call
 from stagemesh.operator_doctor import ProjectDoctor
+from stagemesh.operator_control import OperatorControl
 from stagemesh.operator_providers import ProviderStatusProjection
 from stagemesh.persistence import Store
 
@@ -85,6 +87,10 @@ DRIVER = r"""
       });
     }
     const res = await realFetch(url, opts);
+    if (scenario === "modelPin" && u.includes("/api/v1/control/confirm") && res.ok) {
+      control.log.push("lost pin confirmation response");
+      throw new TypeError("test-only lost confirmation response");
+    }
     if (u.includes("/api/v1/operator") && control.operatorLegacy && res.ok) {
       const legacy = await res.json();
       delete legacy.sections.efficiency[0].provider_model_role;
@@ -579,6 +585,28 @@ DRIVER = r"""
     async providerModelsLegacy() { await scenarios.providerModels(); },
     async providerModelsText() { await scenarios.providerModels(); },
 
+    async modelPin() {
+      await until(() => !$("show-control").hidden, "opt-in control capability");
+      $("show-control").click();
+      $("control-action").value = "provider_pin_model";
+      $("control-action").dispatchEvent(new Event("change"));
+      out.controlsVisible = !$("control-pin-stage-label").hidden && !$("control-pin-model-label").hidden;
+      $("control-pin-stage").value = "REVIEW";
+      $("control-pin-model").value = "new-browser-model";
+      $("control-pin-model").dispatchEvent(new Event("input"));
+      $("control-plan").click();
+      await until(() => !$("control-plan-view").hidden, "exact pin review");
+      out.plan = $("control-plan-facts").textContent;
+      out.confirmFocus = document.activeElement === $("control-confirm");
+      $("control-confirm").click();
+      await until(() => $("control-result").textContent.includes("Receipt reconciled"), "durable receipt lookup");
+      out.receipt = $("control-result").textContent;
+      out.lostResponses = control.log.filter((entry) => entry === "lost pin confirmation response").length;
+      $("show-providers").click();
+      await until(() => $("provider-rows").textContent.includes("new-browser-model"), "updated configured model");
+      out.configuredPins = $("provider-rows").textContent;
+    },
+
     // Load more is accepted but its second-page response is still in flight when a refresh happens.
     async pending() {
       await until(() => rows() === 100, "first page");
@@ -917,6 +945,47 @@ def model_status_base(status_base, tmp_path: Path):
     yield status_base
 
 
+@pytest.fixture
+def pin_control_base(tmp_path: Path):
+    project = tmp_path / "browser-project"
+    config = project / ".stagemesh" / "config.json"
+    config.parent.mkdir(parents=True)
+    executable = tmp_path / ("codex.exe" if os.name == "nt" else "codex")
+    executable.write_bytes(b"inert browser fixture")
+    executable.chmod(0o755)
+    config.write_text(json.dumps({
+        "providers": {"codex": {
+            "command": "codex exec --model default-model",
+            "review_command": shlex.join((str(executable), "exec", "--model", "old-browser-model")),
+        }},
+        "authorization": {"unattended_providers": ["codex"]},
+    }), encoding="utf-8")
+    db = config.parent / "state.sqlite3"
+    store = Store(db)
+    store.migrate()
+    store.close()
+    site = tmp_path / "pin-control-site"
+    site.mkdir()
+    for name in ("app.js", "app.css"):
+        shutil.copyfile(UI / name, site / name)
+    index = (UI / "index.html").read_text(encoding="utf-8")
+    marker = '<script src="/app.js"></script>'
+    (site / "index.html").write_text(
+        index.replace(marker, '<script src="/driver.js"></script>\n' + marker), encoding="utf-8"
+    )
+    httpd, _ = make_server(
+        db, token=TOKEN, static_dir=site, api_class=FixtureApi,
+        control=OperatorControl("browser-control", "browser-fixture-secret", project=project),
+        provider_status=ProviderStatusProjection(project),
+    )
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}", config
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def run_scenario(base: str, scenario: str, tmp_path: Path) -> dict:
     browser = _find_browser()
     if browser is None:
@@ -1138,6 +1207,20 @@ def test_provider_catalog_and_configured_pins_are_read_only_text(model_status_ba
         else:
             assert "publisher/model-1" in result["models"]["codex"]
             assert result["pins"]["codex"] == "Implement: builder-v1 / Review: publisher/model-1"
+
+
+def test_browser_codex_model_pin_requires_review_and_recovers_lost_receipt(pin_control_base, tmp_path: Path):
+    base, config = pin_control_base
+    result = run_scenario(base, "modelPin", tmp_path)
+    assert result["controlsVisible"] and result["confirmFocus"]
+    assert "old-browser-model" in result["plan"] and "new-browser-model" in result["plan"]
+    assert "Unverified" in result["plan"] and "provider:codex:REVIEW" in result["plan"]
+    assert result["lostResponses"] == 1 and "Codex REVIEW pin saved" in result["receipt"]
+    assert "new-browser-model" in result["configuredPins"]
+    persisted = json.loads(config.read_bytes())["providers"]["codex"]
+    assert shlex.split(persisted["review_command"])[-1] == "new-browser-model"
+    assert persisted["command"] == "codex exec --model default-model"
+    assert len(list(config.parent.glob("config.json.bak*"))) == 1
 
 
 def test_desktop_palette_keyboard_map_and_explicit_notifications_are_bounded(status_base, tmp_path: Path):
