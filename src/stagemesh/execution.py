@@ -131,6 +131,9 @@ def classify_failure(
     if returncode == 127 or _MISSING_COMMAND.search(f"{stdout}\n{stderr}"):
         return True, "provider_unavailable"
 
+    if "failed to initialize in-process app-server client: read-only file system" in stderr.lower():
+        return True, "provider_permission_denied"
+
     if _PAYMENT_MARKER.search(combined) and _PAYMENT_EXHAUSTED.search(combined):
         return True, "quota_rate_limit"
 
