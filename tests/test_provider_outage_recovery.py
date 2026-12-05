@@ -77,7 +77,7 @@ def governed_review_outage(tmp_path):
 
 
 @pytest.mark.parametrize("require_independent", [False, True])
-def test_governed_review_pool_never_waits_for_an_executable_alias(
+def test_governed_review_pool_allows_shared_executable_with_distinct_command_identity(
     governed_review_outage, monkeypatch, require_independent,
 ):
     from stagemesh import provider_operations as operations
@@ -93,19 +93,18 @@ def test_governed_review_pool_never_waits_for_an_executable_alias(
     pool = ProviderPool(
         [builder, alias], {REVIEW: (alias.name,)}, project=project, require_independent=require_independent,
     )
-    before = list(store.conn.iterdump())
+    count = store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0]
     token = review_operations.enter_review(store, project, "1", candidate, "normal")
     try:
-        command = command_snapshot(alias.name, alias.command_for("review"), alias.all_commands())
-        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
-            review_operations.reserve_review(store, project, "1", candidate, command, adapter=alias, launch_cwd=project)
+        command = command_snapshot(alias.name, alias.command_for("review"), alias.identity_commands("review"))
+        review_operations.reserve_review(store, project, "1", candidate, command, adapter=alias, launch_cwd=project)
     finally:
         review_operations.leave_review(token)
-    assert pool.next_retry_at(store, REVIEW, "1", builder.name) is None
+    assert store.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == count + 1
+    assert pool.next_retry_at(store, REVIEW, "1", builder.name) == deadline
     monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: deadline))
     verdict, = pool.evaluate(store, REVIEW, "1", builder.name)
-    assert not verdict.eligible and verdict.reason.startswith("operation_review_not_independent")
-    assert list(store.conn.iterdump()) == before
+    assert verdict.eligible
 
 
 def test_governed_review_pool_preserves_only_a_qualified_fallback_deadline(governed_review_outage, monkeypatch):
@@ -120,15 +119,15 @@ def test_governed_review_pool_preserves_only_a_qualified_fallback_deadline(gover
         })
     pool = ProviderPool([builder, alias, fallback], {REVIEW: (alias.name, fallback.name)}, project=project)
     before = list(store.conn.iterdump())
-    assert pool.next_retry_at(store, REVIEW, "1", builder.name) == now + 40
+    assert pool.next_retry_at(store, REVIEW, "1", builder.name) == now + 20
     assert list(store.conn.iterdump()) == before
     _dispatch_receipt(store, fallback, checked_at=0)
-    assert pool.next_retry_at(store, REVIEW, "1", builder.name) is None
+    assert pool.next_retry_at(store, REVIEW, "1", builder.name) == now + 20
     _dispatch_receipt(store, fallback)
     monkeypatch.setattr(provider_pool_module, "time", SimpleNamespace(time=lambda: now + 40, monotonic=time.monotonic))
     adapter, verdicts = pool.review_adapter(store, "1", candidate, builder.name)
-    assert adapter is not None and [item.name for item in adapter.adapters] == [fallback.name]
-    assert {item.provider: item.eligible for item in verdicts} == {alias.name: False, fallback.name: True}
+    assert adapter is not None and [item.name for item in adapter.adapters] == [alias.name, fallback.name]
+    assert {item.provider: item.eligible for item in verdicts} == {alias.name: True, fallback.name: True}
 
 
 @pytest.mark.parametrize("stage", [IMPLEMENT, REVIEW])
