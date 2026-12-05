@@ -132,6 +132,11 @@ def _cli(rig: Rig, *argv: str) -> tuple[int, str]:
         ("Your credit balance is too low to access the API", "quota_rate_limit"),
         ("Error: please log in to continue", "authentication_failure"),
         ("Your session has expired, please sign in again", "authentication_failure"),
+        (
+            "2026-12-05T08:55:28.401192Z WARN unable to open state database\n"
+            "Error: failed to initialize in-process app-server client: Read-only file system (os error 30)",
+            "provider_permission_denied",
+        ),
         ("429 Too Many Requests: rate limit exceeded", "quota_rate_limit"),
         ("authentication_error: not logged in", "authentication_failure"),
         ("503 Service Unavailable", "transient_provider_failure"),
