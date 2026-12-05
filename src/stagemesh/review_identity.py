@@ -364,15 +364,6 @@ def _windows_batch_host() -> str:
         raise ValueError("Windows batch host identity unavailable") from exc
 
 
-def _same_executable(first: str, second: str) -> bool:
-    if first == second:
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False  # Recorded historical paths remain useful after removal.
-
-
 def require_independent_implementation_lineage(
     store: Store, task: str, candidate: str, reviewer: dict, *,
     executable: str | None = None, launch_executable: str | None = None,
