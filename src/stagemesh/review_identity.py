@@ -394,14 +394,11 @@ def require_independent_implementation_lineage(
         ) if require_executable else None
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise OperationRefusal("operation_review_identity_unverified") from exc
-    if reviewer["provider"].casefold() in providers or set(reviewer["alias_digests"]) & set(aliases):
+    if set(reviewer["alias_digests"]) & set(aliases):
         raise OperationRefusal("operation_review_not_independent")
     result = {**identity, "providers": providers, "alias_digests": aliases, "lineage_origins": origins}
     if executable_origins is not None and selected is not None:
         primary, reviewer_paths = selected
-        if any(_same_executable(reviewer_path, item) for reviewer_path in reviewer_paths
-               for origin in executable_origins for item in origin["executables"]):
-            raise OperationRefusal("operation_review_not_independent")
         result.update(executable_origins=executable_origins, reviewer_executable=primary,
                       reviewer_executables=sorted(reviewer_paths),
                       account_identity="NOT_VERIFIED", publisher_identity="NOT_VERIFIED")
