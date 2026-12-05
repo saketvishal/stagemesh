@@ -335,7 +335,6 @@ def test_reservation_allows_shared_executable_with_distinct_command_identity(tmp
     from test_provider_operations import inputs
 
     from stagemesh import config, provider_acceptance
-    from stagemesh.provider_operations import OperationRefusal
 
     with closing(recorded_repair_lineage(tmp_path)) as store:
         monkeypatch.setattr(provider_review_operations, 'current_review_inputs', lambda *args: inputs('REVIEW_NORMAL', candidate_sha='e' * 40))

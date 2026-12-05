@@ -80,7 +80,6 @@ def governed_review_outage(tmp_path):
 def test_governed_review_pool_allows_shared_executable_with_distinct_command_identity(
     governed_review_outage, monkeypatch, require_independent,
 ):
-    from stagemesh import provider_operations as operations
     from stagemesh import provider_review_operations as review_operations
     from stagemesh.review_identity import command_snapshot
 
