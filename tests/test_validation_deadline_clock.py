@@ -37,7 +37,7 @@ def test_subprocess_receives_remaining_allowance_in_its_wall_clock(tmp_path, mon
         seen.append(kwargs["env"]["STAGEMESH_WINDOW_DEADLINE"])
         return SimpleNamespace(stdout=json.dumps({"stop_reason": "DONE"}), returncode=0)
 
-    monkeypatch.setattr(survivor_wave, "run_child_bounded", lambda argv, env, deadline, **_: run(argv, env=env))
+    monkeypatch.setattr(survivor_wave, "subprocess", SimpleNamespace(run=run))
     runner = survivor_wave.subprocess_task_runner(tmp_path)
     assert runner("task", 1).stop_reason == "DONE"
     assert float(seen[-1]) == 1005.0
