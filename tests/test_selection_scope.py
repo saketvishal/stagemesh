@@ -384,7 +384,7 @@ def test_child_runner_receives_saved_scope(rig, monkeypatch):
     def fake_run(argv, **kwargs):
         calls.append(argv)
         return SimpleNamespace(stdout='{"stop_reason":"DONE"}', stderr="", returncode=0)
-    monkeypatch.setattr("stagemesh.survivor_wave.subprocess.run", fake_run)
+    monkeypatch.setattr("stagemesh.survivor_wave.subprocess", SimpleNamespace(run=fake_run))
     subprocess_task_runner(project, scope_id=scope.id)("A", 3)
     assert calls[0][calls[0].index("--resume-scope") + 1] == scope.id
 

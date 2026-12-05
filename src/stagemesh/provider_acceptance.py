@@ -654,6 +654,21 @@ def live_acceptance_capacity_retry_at(store: Store, adapter: Any, capability: st
     return max(retry_at, timeout_retry_at) if timeout_retry_at is not None else retry_at
 
 
+def _command_requalification_due(payload: dict[str, Any], adapter: Any, project: Path) -> bool:
+    """A passing check whose recorded command no longer matches the configured one needs a fresh smoke, not a wait."""
+    fingerprints = payload.get("command_fingerprints")
+    if payload.get("status") != "PASS" or not isinstance(fingerprints, dict):
+        return False
+    for capability in ("code", "review"):
+        if capability not in adapter.capabilities:
+            continue
+        # Use the smoke's command resolution. An unresolved executable cannot be qualified.
+        fingerprint = provider_command_fingerprint(adapter, capability)
+        if fingerprint is not None and fingerprints.get(capability) != fingerprint:
+            return True
+    return False
+
+
 def refresh_expired_quota_checks(
     store: Store,
     project: Path,
@@ -673,7 +688,7 @@ def refresh_expired_quota_checks(
     def due(adapter: Any) -> bool:
         name = adapter.name
         payload = _latest_live_acceptance_payload(store, name)
-        if payload is None or not _temporary_check_expired(payload):
+        if payload is None or not (_temporary_check_expired(payload) or _command_requalification_due(payload, adapter, project)):
             return False
         # The smoke checkout has no record of the real project's operator pause.
         if (

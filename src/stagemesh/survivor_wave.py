@@ -115,7 +115,12 @@ class TaskRecord:
     step_budget_state: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return dict(self.__dict__)
+        from .stop_taxonomy import classify_stop
+
+        data = dict(self.__dict__)
+        if self.stop_reason and self.outcome not in {"done", "pending"}:
+            data["stop"] = classify_stop(self.stop_reason, self.reason).to_dict()
+        return data
 
 
 @dataclass
@@ -1101,6 +1106,27 @@ def format_report(report: WaveReport) -> str:
 # --- real hooks -------------------------------------------------------------------------------------------------------------------
 
 
+_CHILD_REFUSAL_MARKERS = (
+    ("provider_qualification_", "REFUSED:provider_qualification"),
+    ("target selection error", "REFUSED:target_selection"),
+    ("continue refused:", "REFUSED:stage_dispatch"),
+)
+
+
+def classify_unstructured_child_output(stdout: str, stderr: str, returncode: int) -> RunResult:
+    """A child that exits without its JSON envelope crashed only if it left a traceback or nothing at all.
+
+    A plain-text refusal keeps its real cause instead of being reported as an infrastructure crash.
+    """
+    text = (stderr or stdout or "no output").strip()
+    if "Traceback (most recent call last)" not in text and text != "no output":
+        lowered = text.lower()
+        for marker, stop_reason in _CHILD_REFUSAL_MARKERS:
+            if marker in lowered:
+                return RunResult(stop_reason, text[-300:], returncode)
+    return RunResult("RUNNER_CRASH", text[-300:], returncode)
+
+
 def subprocess_task_runner(
     project: Path, *, python: str | None = None, integration_ref: str | None = None,
     live_acceptance: str | None = None, scope_id: str | None = None,
@@ -1140,7 +1166,7 @@ def subprocess_task_runner(
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            return RunResult("RUNNER_CRASH", (proc.stderr or proc.stdout or "no output").strip()[-300:], proc.returncode)
+            return classify_unstructured_child_output(proc.stdout, proc.stderr, proc.returncode)
         reason = data.get("stop_reason")
         if not reason and data.get("refused"):
             reason = str(data.get("code") or "REFUSED").upper()

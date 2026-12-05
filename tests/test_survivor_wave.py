@@ -1529,3 +1529,15 @@ def test_pr_creation_destination_binds_real_git_configuration(tmp_path, mutation
                 _publication_push_destination("fixture/repo", execute)
     finally:
         store.close()
+
+
+def test_unstructured_child_refusal_keeps_its_cause_and_only_tracebacks_are_crashes() -> None:
+    from stagemesh.survivor_wave import classify_unstructured_child_output as classify
+
+    qualification = classify("", "provider_qualification_command_changed: claude", 2)
+    assert qualification.stop_reason == "REFUSED:provider_qualification" and "command_changed" in qualification.message
+    assert classify("", "target selection error: no such task", 2).stop_reason == "REFUSED:target_selection"
+    assert classify("", "continue refused: task has an existing live stage execution", 2).stop_reason == "REFUSED:stage_dispatch"
+    assert classify("", "Traceback (most recent call last):\n  ...\nprovider_qualification_x", 1).stop_reason == "RUNNER_CRASH"
+    assert classify("", "", 3).stop_reason == "RUNNER_CRASH"
+    assert classify("", "boom", 3).stop_reason == "RUNNER_CRASH"

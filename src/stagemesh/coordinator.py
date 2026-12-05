@@ -170,6 +170,17 @@ def retained_stage_identity(store: Store, task_id: str) -> tuple[str, str] | Non
     return stage, sha
 
 
+# Review infrastructure failures that another reviewer attempt cannot fix; they become a typed block instead of an idle task.
+_UNRECOVERABLE_REVIEW_FAILURES = (
+    "capability_unavailable",
+    "skill_pack_unavailable",
+    "agent_policy_unavailable",
+    "provider_not_authorized",
+    "invalid_contract",
+    "review workspace",
+)
+
+
 class Coordinator:
     retained_stage: tuple[str, str] | None = None
 
@@ -902,10 +913,13 @@ class Coordinator:
             ):
                 return self._remediate_or_block(task_id, sha, Stage.REVIEW)
             if not self._review_satisfied(task_id, sha, bound.digest):
+                # Only the latest review evidence says why review is not satisfied now; an older outage must not be reported for it.
                 capacity_row = self.store.conn.execute(
-                    "SELECT payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? AND status=? ORDER BY rowid DESC LIMIT 1",
-                    (task_id, sha, EvidenceKind.REVIEW, EvidenceStatus.CAPACITY),
+                    "SELECT status, payload FROM evidence WHERE task_id=? AND candidate_sha=? AND kind=? ORDER BY rowid DESC LIMIT 1",
+                    (task_id, sha, EvidenceKind.REVIEW),
                 ).fetchone()
+                if capacity_row is not None and str(capacity_row["status"]) != str(EvidenceStatus.CAPACITY):
+                    capacity_row = None
                 if capacity_row is not None:
                     try:
                         cap_payload = json.loads(capacity_row["payload"])
@@ -954,7 +968,22 @@ class Coordinator:
                             },
                         )
                         return 1
-                return 0  # review infrastructure failure or unsatisfied independence: stay in REVIEW, no remediation
+                    # A failure that retrying cannot change (a missing capability or skill pack, an unauthorized provider, an invalid
+                    # contract, a review workspace that cannot be built) is a real cause with a name. Left unblocked the task would idle
+                    # in REVIEW with no stop reason. Incomplete or unusable reviews stay open: another reviewer attempt can succeed.
+                    if str(failure_reason).startswith(_UNRECOVERABLE_REVIEW_FAILURES):
+                        record_block(
+                            self.store,
+                            task_id,
+                            BlockKind.RECOVERABLE_OPERATIONAL,
+                            f"review infrastructure failure on candidate {sha[:10]}: {str(failure_reason)[:300]}",
+                            stage=str(stage),
+                            candidate_sha=sha,
+                            runtime=runtime_fingerprint(self.project),
+                            detail={"review_infrastructure_failure": str(failure_reason)[:300], "failure_code": "review_infrastructure_failure"},
+                        )
+                        return 1
+                return 0  # unsatisfied independence with no infrastructure failure: stay in REVIEW, no remediation
             return 0
         if stage is Stage.INTEGRATE:
             if self._objective_refused(task_id, sha, "integration"):
