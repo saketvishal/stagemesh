@@ -229,8 +229,8 @@ class RuntimeCommandAdapter:
     command: tuple[str, ...]
     capabilities: frozenset[str] = frozenset({"code", "review", "validate"})
     timeout_seconds: float | None = None
-    # Optional stage-specific commands. `command` is the default; these replace it for one stage. The adapter is still ONE provider
-    # (one `name`), so a candidate it implemented is never reviewed by it, whichever command each stage runs.
+    # Optional stage-specific commands. `command` is the default; these replace it for one stage. The adapter remains one
+    # logical provider, while independent-review identity is bound to the stage-specific command/model identity.
     implement_command: tuple[str, ...] | None = None
     review_command: tuple[str, ...] | None = None
     # Why this provider may not run in this project (set from the project's authorization when the adapter is built); selection skips it.
