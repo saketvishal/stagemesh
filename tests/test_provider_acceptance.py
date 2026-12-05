@@ -1627,7 +1627,7 @@ def test_executable_byte_snapshot_fails_closed(tmp_path, monkeypatch, defect):
 
 
 @pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
-def test_dispatch_rechecks_executable_independence_after_reservation(tmp_path, monkeypatch, origin):
+def test_dispatch_allows_shared_executable_with_distinct_command_identity_after_reservation(tmp_path, monkeypatch, origin):
     from test_distinct_review_roles import recorded_repair_lineage
     from test_provider_operations import inputs, reserve
 
@@ -1644,10 +1644,10 @@ def test_dispatch_rechecks_executable_independence_after_reservation(tmp_path, m
             executable=str(tmp_path / 'independent.exe'), require_executable=True)
         intent = reserve(store, inputs('REVIEW_NORMAL', candidate_sha='e' * 40), provider=adapter.name)
         monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'executable': str(tmp_path / (origin + '.exe'))})
-        before = list(store.conn.iterdump())
-        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-            acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
-        assert list(store.conn.iterdump()) == before
+        before = store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'").fetchone()[0]
+        qualified = acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
+        assert qualified['implementation_identity']['reviewer_executable'] == str(tmp_path / (origin + '.exe'))
+        assert store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'").fetchone()[0] == before + 1
 
 
 def test_failed_started_candidate_contributor_can_use_bound_qualification_executable(tmp_path, monkeypatch):
@@ -1681,9 +1681,9 @@ def test_failed_started_candidate_contributor_can_use_bound_qualification_execut
         proof = require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
             executable=str(tmp_path / 'reviewer.exe'), require_executable=True)
         assert len(proof['executable_origins']) == 2
-        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-            require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
-                executable=str(tmp_path / 'first.exe'), require_executable=True)
+        shared = require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
+            executable=str(tmp_path / 'first.exe'), require_executable=True)
+        assert shared['reviewer_executable'] == str(tmp_path / 'first.exe')
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows launches batch files through cmd.exe")
