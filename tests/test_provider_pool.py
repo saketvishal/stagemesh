@@ -426,7 +426,7 @@ def test_task_completes_with_one_implementer_and_a_distinct_reviewer_without_tou
     payload = rig.review_payload()
     assert payload["implementer_provider"] == "claude" and payload["review_provider"] == "grok"
     assert payload["independent_reviewer"] is True
-    assert "skipped claude: not_independent: produced the candidate" in rig.text()
+    assert "skipped claude: not_independent: uses the implementation command identity" in rig.text()
     assert rig.ref("refs/heads/integration") == rig.store.latest_candidate(TASK)["sha"]
 
 
@@ -483,7 +483,7 @@ def test_grok_can_implement_and_is_skipped_from_reviewing_its_own_candidate(tmp_
     assert payload["independent_reviewer"] is True
     text = rig.text()
     assert "selected implementation provider grok" in text
-    assert "skipped grok: not_independent: produced the candidate" in text
+    assert "skipped grok: not_independent: uses the implementation command identity" in text
     assert "selected review provider claude" in text
 
 
