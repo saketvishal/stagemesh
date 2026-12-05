@@ -454,7 +454,7 @@ def test_default_builtin_policy_rotates_across_all_four_providers(tmp_path: Path
     assert _picks(rig, REVIEW, 6, implementer="codex") == ["claude", "grok", "agy", "claude", "grok", "agy"]
     text = rig.text()
     assert "selection policy: round_robin" in text
-    assert "skipped codex: not_independent: produced the candidate" in text
+    assert "skipped codex: not_independent: uses the implementation command identity" in text
 
 # --- custom providers, selection policies ----------------------------------------------------------
 
@@ -566,7 +566,7 @@ def test_review_never_selects_the_implementer_under_any_policy(tmp_path: Path) -
         assert "alpha" not in picks, policy
         if policy != "priority":
             assert {"beta", "gamma", "delta"} <= set(picks), policy
-        assert "skipped alpha: not_independent: produced the candidate" in rig.text()
+        assert "skipped alpha: not_independent: uses the implementation command identity" in rig.text()
 
 
 def test_review_also_skips_providers_sharing_the_implementers_command(tmp_path: Path) -> None:
@@ -574,8 +574,8 @@ def test_review_also_skips_providers_sharing_the_implementers_command(tmp_path: 
     gamma = rig.pool.adapters["gamma"]
     rig.pool.adapters["beta"] = RuntimeCommandAdapter("beta", gamma.command)  # same runtime identity as gamma
     verdicts = {v.provider: v for v in rig.pool.evaluate(rig.store, REVIEW, TASK, "gamma")}
-    assert verdicts["beta"].reason == "not_independent: uses the same command as the implementer"
-    assert verdicts["gamma"].reason == "not_independent: produced the candidate"
+    assert verdicts["beta"].reason == "not_independent: uses the implementation command identity"
+    assert verdicts["gamma"].reason == "not_independent: uses the implementation command identity"
 
 
 # --- fallback / cooldown / pinning / single-agent ----------------------------------------------------
