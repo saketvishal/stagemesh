@@ -430,6 +430,37 @@ def test_init_claims_ready_only_with_real_gates_and_provider_opt_in(tmp_path: Pa
     assert "readiness blockers" not in out
 
 
+@pytest.mark.parametrize(("review_flag", "expected"), [("-I", 0), ("-B", 2)])
+def test_init_applies_run_window_command_identity_policy(tmp_path: Path, capsys, review_flag: str, expected: int) -> None:
+    project = _ready_repository(tmp_path)
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    runtime = project / ".stagemesh"
+    runtime.mkdir()
+    (runtime / "config.json").write_text(
+        json.dumps({
+            "providers": {"local-agent": {
+                "command": f'"{sys.executable}" -B',
+                "implement_command": f'"{sys.executable}" -B',
+                "review_command": f'"{sys.executable}" {review_flag}',
+                "capabilities": ["IMPLEMENT", "REVIEW"],
+            }},
+            "authorization": {"unattended_providers": ["local-agent"]},
+            "routing": {"require_independent_review": True, "pools": {"IMPLEMENT": ["local-agent"], "REVIEW": ["local-agent"]}},
+        }),
+        encoding="utf-8",
+    )
+
+    code = main(["--project", str(project), "init", "--json"])
+
+    report = json.loads(capsys.readouterr().out)
+    provider = next(check for check in report["readiness"]["checks"] if check["name"] == "provider_authorization")
+    assert code == expected, report["readiness"]["blockers"]
+    if expected:
+        assert "not_independent" in provider["detail"]
+    else:
+        assert provider["status"] == "ready"
+
+
 def test_init_refuses_ready_when_default_pr_window_would_refuse_repository(tmp_path: Path, capsys) -> None:
     project = _ready_repository(tmp_path)
     (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
@@ -491,8 +522,8 @@ def test_init_accepts_distinct_available_implementation_and_review_providers(tmp
         json.dumps(
             {
                 "providers": {
-                    "implementer": {"command": executable, "capabilities": ["IMPLEMENT"]},
-                    "reviewer": {"command": executable, "capabilities": ["REVIEW"]},
+                    "implementer": {"command": f"{executable} -B", "capabilities": ["IMPLEMENT"]},
+                    "reviewer": {"command": f"{executable} -I", "capabilities": ["REVIEW"]},
                 },
                 "authorization": {"unattended_providers": ["implementer", "reviewer"]},
             }

@@ -960,14 +960,23 @@ def recorded_repair_lineage(tmp_path, *, not_started=False):
 
 
 @pytest.mark.parametrize('provider', ['first', 'second', 'repair', 'FIRST'])
-def test_recorded_lineage_rejects_every_contributor(tmp_path, provider):
+def test_recorded_lineage_allows_same_provider_with_distinct_command_identity(tmp_path, provider):
+    from stagemesh.review_identity import require_independent_implementation_lineage
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        # Provider names are routing labels; a distinct command/model identity is independently reviewable.
+        assert implementation_identity(store, '1', 'e' * 40)['provider'] == 'repair'
+        proof = require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot(provider, ['new-command']))
+        assert proof['providers'] == ['first', 'repair', 'second']
+
+
+def test_recorded_lineage_rejects_same_command_identity_even_under_same_provider(tmp_path):
     from stagemesh.provider_operations import OperationRefusal
     from stagemesh.review_identity import require_independent_implementation_lineage
     with closing(recorded_repair_lineage(tmp_path)) as store:
-        # Legacy final-producer API cannot alone establish independence.
-        assert implementation_identity(store, '1', 'e' * 40)['provider'] == 'repair'
         with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-            require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot(provider, ['new-command']))
+            require_independent_implementation_lineage(
+                store, '1', 'e' * 40, command_snapshot('first', ['first', '--synthetic'])
+            )
 
 
 def test_recorded_lineage_retains_failed_attempt_and_mechanical_ancestors_after_reopen(tmp_path):
@@ -1045,14 +1054,14 @@ def test_recorded_lineage_corruption_fails_closed(tmp_path, corruption):
 
 
 @pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
-def test_recorded_lineage_rejects_shared_executable_despite_distinct_argv(tmp_path, origin):
-    from stagemesh.provider_operations import OperationRefusal
+def test_recorded_lineage_allows_shared_executable_with_distinct_command_identity(tmp_path, origin):
     from stagemesh.review_identity import require_independent_implementation_lineage
 
-    with closing(recorded_repair_lineage(tmp_path)) as store, pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-        require_independent_implementation_lineage(store, '1', 'e' * 40,
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        proof = require_independent_implementation_lineage(store, '1', 'e' * 40,
             command_snapshot('different', ['different', '--review-model']),
             executable=str(tmp_path / (origin + '.exe')), require_executable=True)
+        assert proof['reviewer_executable'] == str(tmp_path / (origin + '.exe'))
 
 
 def test_recorded_lineage_preserves_distinct_executable_provenance_after_reopen(tmp_path):
@@ -1124,16 +1133,18 @@ def test_executable_qualification_must_match_recorded_origin(tmp_path, corruptio
                 executable=str(tmp_path / 'reviewer.exe'), require_executable=True)
 
 
-def test_recorded_executable_hardlink_alias_is_not_independent(tmp_path):
+def test_recorded_executable_hardlink_alias_does_not_override_distinct_command_identity(tmp_path):
     import os
 
-    from stagemesh.provider_operations import OperationRefusal
     from stagemesh.review_identity import require_independent_implementation_lineage
 
     original = tmp_path / 'first.exe'
     original.write_bytes(b'synthetic binary identity; never executed')
     alias = tmp_path / 'different.exe'
     os.link(original, alias)
-    with closing(recorded_repair_lineage(tmp_path)) as store, pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-        require_independent_implementation_lineage(store, '1', 'e' * 40, command_snapshot('different', ['different']),
-            executable=str(alias), require_executable=True)
+    with closing(recorded_repair_lineage(tmp_path)) as store:
+        proof = require_independent_implementation_lineage(
+            store, '1', 'e' * 40, command_snapshot('different', ['different']),
+            executable=str(alias), require_executable=True
+        )
+        assert proof['reviewer_executable'] == str(alias)

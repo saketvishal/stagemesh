@@ -229,8 +229,8 @@ class RuntimeCommandAdapter:
     command: tuple[str, ...]
     capabilities: frozenset[str] = frozenset({"code", "review", "validate"})
     timeout_seconds: float | None = None
-    # Optional stage-specific commands. `command` is the default; these replace it for one stage. The adapter is still ONE provider
-    # (one `name`), so a candidate it implemented is never reviewed by it, whichever command each stage runs.
+    # Optional stage-specific commands. `command` is the default; these replace it for one stage. The adapter remains one
+    # logical provider, while independent-review identity is bound to the stage-specific command/model identity.
     implement_command: tuple[str, ...] | None = None
     review_command: tuple[str, ...] | None = None
     # Why this provider may not run in this project (set from the project's authorization when the adapter is built); selection skips it.
@@ -271,6 +271,15 @@ class RuntimeCommandAdapter:
         if relocated:
             return (relocated, *cmd[1:])
         return cmd
+
+    def identity_commands(self, capability: str) -> tuple[tuple[str, ...], ...]:
+        """Command aliases for one stage only; implementation and review identities must not alias each other."""
+        configured = self.command
+        if capability == "code" and self.implement_command is not None:
+            configured = self.implement_command
+        elif capability == "review" and self.review_command is not None:
+            configured = self.review_command
+        return tuple(dict.fromkeys((self.command_for(capability), configured)))
 
     def all_commands(self) -> tuple[tuple[str, ...], ...]:
         return tuple(dict.fromkeys(c for c in (
@@ -458,7 +467,7 @@ class RuntimeCommandAdapter:
                     ExecutionStatus.FAILED,
                     failure_reason=f"{CAPABILITY_EVIDENCE_MISSING}: {exc}",
                 )
-        command_identity = command_snapshot(self.name, configured_command, self.all_commands())
+        command_identity = command_snapshot(self.name, configured_command, self.identity_commands("code"))
         command, provider_input = _command_and_input(configured_command, task_prompt)
         lease.check("before_agent")
         refused = _authorization_refusal(
@@ -1146,7 +1155,7 @@ class RuntimeCommandAdapter:
                     return _review_infrastructure_failure(
                         f"{CAPABILITY_EVIDENCE_MISSING}: {exc}"
                     )
-            command_identity = command_snapshot(self.name, configured_command, self.all_commands())
+            command_identity = command_snapshot(self.name, configured_command, self.identity_commands("review"))
             if self.name.casefold() == "grok":
                 provider_prompt_file = Path(temp_dir) / "grok-review-prompt.md"
                 provider_prompt_file.write_text(review_prompt, encoding="utf-8")

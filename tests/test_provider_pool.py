@@ -361,6 +361,52 @@ def test_implementation_falls_back_through_the_pool_automatically(tmp_path: Path
     assert [json.loads(r["payload"])["provider"] for r in failures] == ["claude"]
 
 
+def test_same_provider_with_distinct_stage_commands_satisfies_independent_review_preflight(tmp_path: Path) -> None:
+    store = Store(tmp_path / "pool.sqlite3")
+    store.migrate()
+    try:
+        adapter = RuntimeCommandAdapter(
+            "codex",
+            (sys.executable, "default"),
+            implement_command=(sys.executable, "codex", "--model", "implementation-model"),
+            review_command=(sys.executable, "codex", "--model", "review-model"),
+        )
+        pool = ProviderPool(
+            [adapter],
+            {IMPLEMENT: ("codex",), REVIEW: ("codex",)},
+            require_independent=True,
+            log=ProviderLog(echo=False),
+        )
+        ok, diagnostic, _, _ = pool.preflight(store)
+        assert ok is True, diagnostic
+    finally:
+        store.close()
+
+
+def test_same_provider_with_same_stage_command_is_not_independent(tmp_path: Path) -> None:
+    store = Store(tmp_path / "pool.sqlite3")
+    store.migrate()
+    try:
+        command = (sys.executable, "codex", "--model", "same-model")
+        adapter = RuntimeCommandAdapter(
+            "codex",
+            command,
+            implement_command=command,
+            review_command=command,
+        )
+        pool = ProviderPool(
+            [adapter],
+            {IMPLEMENT: ("codex",), REVIEW: ("codex",)},
+            require_independent=True,
+            log=ProviderLog(echo=False),
+        )
+        ok, diagnostic, _, _ = pool.preflight(store)
+        assert ok is False
+        assert "not_independent" in diagnostic
+    finally:
+        store.close()
+
+
 def test_task_completes_with_one_implementer_and_a_distinct_reviewer_without_touching_main(tmp_path: Path) -> None:
     rig = Rig(tmp_path, {"codex": None, "claude": "ok", "grok": "ok"})
     main_before = rig.ref("HEAD")
@@ -380,7 +426,7 @@ def test_task_completes_with_one_implementer_and_a_distinct_reviewer_without_tou
     payload = rig.review_payload()
     assert payload["implementer_provider"] == "claude" and payload["review_provider"] == "grok"
     assert payload["independent_reviewer"] is True
-    assert "skipped claude: not_independent: produced the candidate" in rig.text()
+    assert "skipped claude: not_independent: uses the implementation command identity" in rig.text()
     assert rig.ref("refs/heads/integration") == rig.store.latest_candidate(TASK)["sha"]
 
 
@@ -437,7 +483,7 @@ def test_grok_can_implement_and_is_skipped_from_reviewing_its_own_candidate(tmp_
     assert payload["independent_reviewer"] is True
     text = rig.text()
     assert "selected implementation provider grok" in text
-    assert "skipped grok: not_independent: produced the candidate" in text
+    assert "skipped grok: not_independent: uses the implementation command identity" in text
     assert "selected review provider claude" in text
 
 
