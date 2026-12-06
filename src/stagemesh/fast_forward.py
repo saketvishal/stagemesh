@@ -76,8 +76,11 @@ def landing_evidence_problem(store, task_id, sha, project=None, *, record_promot
             payload = json.loads(row["payload"])
             if not isinstance(payload, dict) or any(payload.get(key) != value for key, value in expected.items()):
                 return "latest_evidence_not_bound_to_candidate_contract"
-            if kind == "REVIEW" and not independent_review_verified(payload):
-                return "latest_review_not_independent"
+            if kind == "REVIEW":
+                if not independent_review_verified(payload):
+                    return "latest_review_not_independent"
+                if payload.get("local_single_review") is True:
+                    return "hosted_landing_requires_separate_reviews"
     except (ContractError, TypeError, ValueError):
         return "latest_evidence_or_binding_invalid"
     if any(severity_blocks(str(f["severity"])) for f in store.open_findings_for_candidate(task_id, sha)):

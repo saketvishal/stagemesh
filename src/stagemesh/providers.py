@@ -287,6 +287,9 @@ class RuntimeCommandAdapter:
             self.implement_command, self.review_command,
         ) if c is not None))
 
+    def review_command_identity(self) -> dict:
+        return command_snapshot(self.name, self.command_for("review"), self.identity_commands("review"))
+
     def authorization_commands(self) -> tuple[tuple[str, ...], ...]:
         """Every command StageMesh may spawn for this provider, including non-identity recovery setup."""
         recovery = tuple(command for _kind, command in self.recovery_setup_actions)

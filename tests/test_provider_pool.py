@@ -383,6 +383,34 @@ def test_same_provider_with_distinct_stage_commands_satisfies_independent_review
         store.close()
 
 
+def test_local_window_integrates_after_one_independent_review_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stagemesh.cli import main
+    from stagemesh.fast_forward import landing_evidence_problem
+    from stagemesh.review import independent_review_verified
+
+    rig = Rig(tmp_path, {"alpha": "ok"})
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
+    command = f'"{sys.executable}" "{tmp_path / "provider.py"}"'
+    (rig.project / ".stagemesh" / "config.json").write_text(json.dumps({
+        "integration_ref": "refs/heads/integration",
+        "providers": {"alpha": {"command": f"{command} implement-model alpha",
+                                "review_command": f"{command} review-model alpha"}},
+        "authorization": {"unattended_providers": ["alpha"]},
+        "routing": {"pools": {"IMPLEMENT": ["alpha"], "REVIEW": ["alpha"]}, "require_independent_review": True},
+    }), encoding="utf-8")
+
+    assert main(["--project", str(rig.project), "run-window", "--tasks", TASK, "--integration", "local",
+                 "--no-pr", "--max-tasks", "1", "--duration", "2m", "--no-progress"]) == 0
+
+    candidate = rig.store.latest_candidate(TASK)["sha"]
+    assert rig.stage == Stage.DONE
+    assert rig.ref("integration") == candidate != rig.base
+    [review] = list(rig.store.conn.execute("SELECT payload FROM evidence WHERE kind='REVIEW' AND status='PASSED'"))
+    payload = json.loads(review["payload"])
+    assert payload["local_single_review"] is True and independent_review_verified(payload)
+    assert landing_evidence_problem(rig.store, TASK, candidate, rig.project) == "hosted_landing_requires_separate_reviews"
+
+
 def test_same_provider_with_same_stage_command_is_not_independent(tmp_path: Path) -> None:
     store = Store(tmp_path / "pool.sqlite3")
     store.migrate()

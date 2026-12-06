@@ -75,6 +75,9 @@ models). Reusing the same command identity is still rejected. `stagemesh capacit
 command applies to each stage and whether it is the default command or a stage override. See the provider configuration section in the
 README for the full command syntax.
 
+For ordinary local integration, StageMesh requires one independent review when independent review is enabled. PR and governed runs
+require normal and adverse reviews with distinct command identities. Provider acceptance checks each configured command's availability.
+
 Receipts are bound separately to implementation and review commands. Changing only the review command leaves valid implementation
 evidence intact. Strict doctor readiness checks both served stages, so a passing implementation check cannot hide stale review evidence.
 If the effective command changes during the smoke check, that stage receives no command-bound proof.

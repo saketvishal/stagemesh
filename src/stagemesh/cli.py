@@ -1247,6 +1247,7 @@ def _build_coordinator(
     chosen_review_provider = "builtin-deterministic-fallback"
     independent_review_configured = False
     require_independent_review = False
+    local_single_review = False
     integrator = None
     guard = None
     integration_ref = None
@@ -1332,11 +1333,22 @@ def _build_coordinator(
         review_eligible = [adapter_by_name[v.provider] for v in review_verdicts if v.eligible]
         chosen_provider = pool.order(store, IMPLEMENT, impl_eligible)[0][0].name if impl_eligible else "deferred"
         if staged:
+            if (
+                require_independent_review and target is not None and getattr(args, "local_integration", False)
+                and not getattr(args, "integration_ref", None) and not config.require_approved_spec
+                and config.approval_authority is None and not autonomy.enabled
+            ):
+                from .provider_operations import delivery_operation_required
+
+                local_single_review = not delivery_operation_required(
+                    store, project, target.task_id, governance_profile=config.governance_profile,
+                )
             reviewer = Reviewer(
                 require_independent=require_independent_review,
                 review_pool=pool,
                 adverse_policy=config.adverse_review,
-                separate_roles=require_independent_review,
+                separate_roles=require_independent_review and not local_single_review,
+                local_single_review=local_single_review,
             )
             ordered_reviewers = [a.name for a in pool.order(store, REVIEW, review_eligible)[0]]
             chosen_review_provider = "dynamic-pool:" + ",".join(ordered_reviewers)
@@ -1409,7 +1421,7 @@ def _build_coordinator(
         integrator=integrator,
         target=target,
         require_independent_review=require_independent_review,
-        adverse_policy=config.adverse_review if require_independent_review else None,
+        adverse_policy=config.adverse_review if require_independent_review and not local_single_review else None,
         diagnosis_policy=_diagnosis_policy(config, project, {} if getattr(args, "dry_run", False) else adapter_by_name),
         budget_policy=BudgetPolicy.from_config(config.budgets),
         guard=guard,
@@ -2015,7 +2027,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
     def task_runner(*, retained_stage_only: bool = False):
         return subprocess_task_runner(
             project, integration_ref=staging_ref, live_acceptance=live_acceptance, scope_id=scope_id, providers=providers,
-            unattended=unattended, retained_stage_only=retained_stage_only,
+            unattended=unattended, retained_stage_only=retained_stage_only, local_integration=local,
         )
 
     return WaveHooks(
@@ -7020,6 +7032,7 @@ def build_parser() -> argparse.ArgumentParser:
     cont.add_argument("--task", dest="task", help="Run exactly one selected task id")
     cont.add_argument("--task-id", dest="task", help=argparse.SUPPRESS)
     cont.add_argument("--integration-ref", dest="integration_ref", help=argparse.SUPPRESS)  # survivor-wave PR mode: land on the staging ref
+    cont.add_argument("--local-integration", action="store_true", help=argparse.SUPPRESS)
     cont.add_argument("--live-acceptance", choices=(LIVE_ACCEPTANCE_SKIP_FAILED, LIVE_ACCEPTANCE_REQUIRED), help=argparse.SUPPRESS)
     cont.add_argument("--providers", help=argparse.SUPPRESS)
     cont.add_argument("--retained-stage-only", action="store_true", help=argparse.SUPPRESS)

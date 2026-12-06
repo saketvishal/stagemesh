@@ -57,7 +57,7 @@ from .review import (
     classify_review_response,
     parse_review_response,
 )
-from .review_identity import command_digest, command_snapshot, take_review_identity
+from .review_identity import command_digest, command_snapshot, implementation_identity, take_review_identity
 from .routing import RoutingMode
 from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION, WorkspaceMutation, owned_workspace
 from .workspaces import (
@@ -937,9 +937,13 @@ class ProviderPool:
         project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
         verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha)
-        if excluded_providers or excluded_command_digests:
+        blocked_commands = set(excluded_command_digests)
+        if self.require_independent and implementer and not blocked_commands:
+            frozen = implementation_identity(store, task_id, candidate_sha)
+            if frozen is not None:
+                blocked_commands.update(frozen["alias_digests"])
+        if excluded_providers or blocked_commands:
             blocked_names = {name.casefold() for name in excluded_providers}
-            blocked_commands = set(excluded_command_digests)
             verdicts = [Verdict(v.provider, False, "not_independent: command/provider belongs to another role")
                         if v.eligible and (v.provider.casefold() in blocked_names or any(
                             command_digest(cmd) in blocked_commands for cmd in _commands(self.adapters[v.provider], "review")))
@@ -1004,6 +1008,10 @@ class FallbackReviewAdapter:
         self.attempts: list[dict[str, str]] = []
         self.outages: set[str] = set()  # providers that reported infrastructure trouble; not asked again by outer retries
         self.last_response: str | None = None
+
+    def review_command_identity(self) -> dict | None:
+        identity = getattr(self.adapters[0], "review_command_identity", None)
+        return identity() if callable(identity) else None
 
     def reject_last_response(self, reason: str) -> None:
         """Make the next bounded retry use another provider after protocol-invalid output."""
