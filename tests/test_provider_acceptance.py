@@ -597,6 +597,48 @@ def test_agy_review_patch_is_exact_and_fails_closed_when_oversized(
     assert error is not None and "exceeds the bounded prompt limit" in error
 
 
+@pytest.mark.parametrize("oversized", [False, True])
+def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path, monkeypatch, oversized):
+    from test_review_terminalization import TASK, _project_with_candidate
+
+    from stagemesh import providers
+    from stagemesh.git import GitWorkspace
+
+    project, store, _ = _project_with_candidate(tmp_path)
+    with contextlib.closing(store):
+        (project / "README.md").write_text("changed\nsecond change\n", encoding="utf-8")
+        git = GitWorkspace(project)
+        git.run("add", "--", "README.md")
+        git.run("commit", "-m", "follow-up change")
+        candidate = git.head()
+        store.add_candidate(TASK, candidate, "codex", durable_handoff=True)
+        record = store.task_contract(TASK)
+        baseline = record["baseline_sha"]
+        store.bind_contract(TASK, candidate, baseline, record["version"], record["digest"], record["canonical_json"])
+        fake_codex = tmp_path / "codex_review.py"
+        fake_codex.write_text(
+            "import json, sys\n"
+            "lines = sys.stdin.read().splitlines()\n"
+            "patch = next((json.loads(line) for line in lines if line.startswith('{\"baseline_sha\":')), None)\n"
+            "if patch is None:\n"
+            "    print(json.dumps({'decision': 'REVIEW_INCOMPLETE', 'reason': 'Shell access unavailable'}))\n"
+            "    sys.exit(0)\n"
+            "assert patch['baseline_sha'] == sys.argv[1] and patch['candidate_sha'] == sys.argv[2]\n"
+            "assert '-base\\n+changed\\n+second change\\n' in patch['diff']\n"
+            "print(json.dumps({'decision': 'PASS'}))\n",
+            encoding="utf-8",
+        )
+        # The fixture launches Python instead of a real signed-in Codex CLI.
+        monkeypatch.setattr(providers, "_authorization_refusal", lambda *_args, **_kwargs: None)
+        if oversized:
+            monkeypatch.setattr(providers, "MAX_CODEX_REVIEW_PATCH_BYTES", 10)
+        adapter = RuntimeCommandAdapter("codex", (sys.executable, str(fake_codex), baseline, candidate))
+
+        response = adapter.review_candidate("Review the exact candidate.", project, candidate, store=store, task_id=TASK)
+
+        assert json.loads(response)["decision"] == ("REVIEW_INCOMPLETE" if oversized else "PASS"), response
+
+
 def test_provider_smoke_runs_selected_provider_in_temporary_fixture(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime = project / ".stagemesh"
