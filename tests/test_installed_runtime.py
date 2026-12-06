@@ -187,3 +187,39 @@ def test_legacy_non_editable_tooling_venv_does_not_shadow_standalone_runtime(tmp
     site.mkdir(parents=True)
     (site / "__editable__.stagemesh.pth").write_text("x")
     assert installed_cli_path(project) == legacy
+
+
+@pytest.mark.parametrize("running_is_stale", [False, True])
+def test_freshness_probes_the_launched_install(tmp_path: Path, monkeypatch, running_is_stale: bool) -> None:
+    from stagemesh import runtime_freshness
+
+    project = tmp_path / "project"
+    source = project / "src" / "stagemesh" / "cli.py"
+    source.parent.mkdir(parents=True)
+    source.touch()
+    running = _cli(tmp_path / "pinned-uv")
+    running.parent.mkdir(parents=True)
+    running.touch()
+    standalone = _cli(tmp_path / "standalone" / "venv")
+    standalone.parent.mkdir(parents=True)
+    standalone.touch()
+    monkeypatch.setenv("STAGEMESH_RUNTIME_HOME", str(standalone.parent.parent.parent))
+    site = running.parent.parent / "site-packages"
+    paths = {"scripts": str(running.parent), "purelib": str(site), "platlib": str(site)}
+    monkeypatch.setattr(runtime_freshness.sysconfig, "get_path", paths.__getitem__)
+
+    def catalog(argv, **kwargs):
+        current = ["init", "run-window"]
+        old = ["init"]
+        commands = {str(running): old if running_is_stale else current, str(standalone): old}
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"commands": commands.get(argv[0], current)}), "")
+
+    result = runtime_freshness.check_runtime(
+        project, runner=catalog, running_file=str(site / "stagemesh" / "__init__.py")
+    )
+
+    assert result.installed_cli == str(running)
+    assert result.stale is running_is_stale
+    if running_is_stale:
+        assert result.missing_from_installed == ["run-window"]
+        assert result.refresh_command and result.refresh_command.startswith("uv pip install --python")
