@@ -26,7 +26,12 @@ from .provider_cooldown import DEFAULT_FAILURE_COOLDOWN_SECONDS, DEFAULT_QUOTA_C
 from .provider_pause import is_provider_paused
 from .provider_readiness_time import valid_acceptance_time
 from .providers import _setup_executable_digest, record_provider_capacity
-from .review import VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, classify_review_response, parse_review_response
+from .review import (
+    VERDICT_FAIL_WITH_FINDINGS,
+    VERDICT_PASS,
+    classify_review_response,
+    parse_review_response,
+)
 from .routing import Provider, Router
 
 LIVE_PROVIDER_ACCEPTANCE_EVENT = "provider.live_acceptance"
@@ -567,7 +572,8 @@ def _run_live_provider_smoke(
                         failure_reason = verdict.reason or "invalid_review_json"
                     if review_ready and review_probe is not None:
                         answer = parse_review_response(response)
-                        review_ready = answer is not None and answer.get("review_probe") == review_probe
+                        probe_value = answer.get("review_probe") if answer is not None else None
+                        review_ready = isinstance(probe_value, str) and probe_value.strip() == review_probe
                         if not review_ready and failure_reason is None:
                             failure_reason = "review_workspace_read_unverified"
         finally:
