@@ -5,6 +5,7 @@ import hashlib
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_run_ready import _project
@@ -398,7 +399,7 @@ def test_codex_windows_provider_environment_drops_batch_pwsh_shims_until_native_
     pwsh7_dir.mkdir()
     (pwsh7_dir / "pwsh.exe").write_bytes(b"")
 
-    monkeypatch.setattr(git_identity.os, "name", "nt")
+    monkeypatch.setattr(git_identity, "os", SimpleNamespace(name="nt", environ=git_identity.os.environ))
     shim_only = {
         "Path": f'{win_ps};"{shim_dir}";{shim_dir}',
         "PATHEXT": ".COM;.EXE;.BAT;.CMD",
