@@ -28,6 +28,7 @@ DEFAULT_FAILURE_COOLDOWN_SECONDS = 900.0
 _HINTS = {
     "quota_rate_limit": "out of quota or rate limited: wait for the reset{reset}, or clear once it has reset",
     "authentication_failure": "not logged in or credentials rejected: log in to the provider CLI, then clear the cooldown",
+    "provider_permission_denied": "provider access denied: configure a writable provider state directory, then clear the cooldown",
     "provider_unavailable": "the provider CLI is missing or unavailable: install it or fix PATH, then clear the cooldown",
     "transient_provider_failure": "temporary provider outage: it retries automatically at the deadline",
     REPEATED_NO_PROGRESS: "the provider keeps returning without changes: other providers are used meanwhile; it retries at the deadline",

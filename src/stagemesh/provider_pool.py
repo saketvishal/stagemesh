@@ -94,6 +94,7 @@ _CAPACITY_OUTCOMES = frozenset(
         "quota_rate_limit",
         PROVIDER_UNAVAILABLE,
         "authentication_failure",
+        "provider_permission_denied",
         "transient_provider_failure",
         "provider_failure",
     }
