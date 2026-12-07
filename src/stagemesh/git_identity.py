@@ -280,6 +280,45 @@ def is_tool_email(email: str) -> bool:
     return domain in AI_PROVIDER_EMAIL_DOMAINS or "+local-worker" in local
 
 
+def _first_pwsh_extension(directory: Path, exts: list[str]) -> str | None:
+    for ext in exts:
+        suffix = ext if ext.startswith(".") else f".{ext}"
+        try:
+            if (directory / f"pwsh{suffix}").is_file():
+                return suffix
+        except OSError:
+            return None
+    return None
+
+
+def _strip_codex_batch_pwsh_entries(env: dict[str, str]) -> None:
+    """Drop PATH entries that resolve `pwsh` to a `.cmd`/`.bat` wrapper before any native `pwsh.exe`.
+
+    Codex on Windows probes `pwsh` across PATH before falling back to `powershell.exe`, then launches
+    unified-exec commands via `CreateProcess` directly against the resolved path. Rust rejects quoted
+    command strings passed to `.cmd`/`.bat` shims (`batch file arguments are invalid`), breaking
+    read-only workspace inspection when a batch shim such as `WindowsApps\\pwsh.cmd` is on PATH.
+    """
+    path_key = next((key for key in env if key.upper() == "PATH"), None)
+    if path_key is None or not env[path_key]:
+        return
+    pathext_key = next((key for key in env if key.upper() == "PATHEXT"), None)
+    raw_exts = env[pathext_key] if pathext_key and env[pathext_key] else ".COM;.EXE;.BAT;.CMD"
+    exts = [ext.strip().lower() for ext in raw_exts.split(";") if ext.strip()]
+    kept: list[str] = []
+    native_pwsh_found = False
+    for raw_entry in env[path_key].split(";"):
+        cleaned = raw_entry.strip().strip('"')
+        if not native_pwsh_found and cleaned:
+            hit_ext = _first_pwsh_extension(Path(cleaned), exts)
+            if hit_ext in {".exe", ".com"}:
+                native_pwsh_found = True
+            elif hit_ext in {".bat", ".cmd"}:
+                continue
+        kept.append(raw_entry)
+    env[path_key] = ";".join(kept)
+
+
 def provider_environment(
     path: Path | None = None,
     base: dict[str, str] | None = None,
@@ -298,6 +337,8 @@ def provider_environment(
         # the project registry, never unrelated browser/computer-use skills,
         # hooks or MCP servers from the operator's interactive agent homes.
         env.update(_GROK_EXTERNAL_COMPAT_ENV)
+    if os.name == "nt" and provider_name and provider_name.casefold() == "codex":
+        _strip_codex_batch_pwsh_entries(env)
     # Marks the process tree of an implementation or review provider. Commands that record operator decisions (finding
     # dispositions, delivery unblocking, follow-up cancellation) refuse to run inside it.
     env["STAGEMESH_PROVIDER_PROCESS"] = "1"

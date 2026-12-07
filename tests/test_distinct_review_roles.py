@@ -16,7 +16,7 @@ from stagemesh.coordinator import Coordinator
 from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionKind, ExecutionStatus, Stage
 from stagemesh.persistence import Store
 from stagemesh.provider_pool import IMPLEMENT, REVIEW, ProviderLog, ProviderPool
-from stagemesh.review import Reviewer, adverse_gate
+from stagemesh.review import Reviewer, adverse_gate, independent_review_verified
 from stagemesh.review_identity import (
     IMPLEMENTATION_DERIVATION,
     IMPLEMENTATION_IDENTITY,
@@ -61,9 +61,12 @@ class ControlledAdapter:
     def check_stage_capacity(self, _capability):
         return CapacityKind.AVAILABLE
 
+    def review_command_identity(self):
+        return command_snapshot(self.name, self.command_for("review"), self.all_commands())
+
     def review_candidate(self, prompt, _project, _candidate):
         self.calls.append(prompt)
-        note_review_identity(command_snapshot(self.name, self.command, self.all_commands()))
+        note_review_identity(self.review_command_identity())
         return self.response
 
 
@@ -94,6 +97,53 @@ def _run(rig):
 def _gate(rig):
     _, store, candidate, policy, _, _, bound = rig
     return adverse_gate(store, TASK, candidate, bound.digest, policy)
+
+
+@pytest.mark.parametrize("actual_model", ["review-model", "implementation-model"])
+def test_same_provider_review_uses_candidate_bound_command_and_actual_actor(tmp_path, actual_model):
+    class Codex(ControlledAdapter):
+        def command_for(self, capability):
+            return (("codex", "exec", "--model", "implementation-model")
+                    if capability == "code" else self.command)
+
+        def review_candidate(self, prompt, _project, _candidate):
+            self.calls.append(prompt)
+            note_review_identity(command_snapshot(self.name, ("codex", "exec", "--model", actual_model)))
+            return self.response
+
+    project, store, candidate = _project_with_candidate(tmp_path)
+    with closing(store):
+        policy = AdverseReviewPolicy()
+        codex = Codex("codex", command=("codex", "exec", "--model", "review-model"))
+        adverse = ControlledAdapter("claude")
+        execution = store.start_execution(task_id=TASK, claim_id=None, kind=ExecutionKind.IMPLEMENTATION,
+                                          candidate_sha=candidate, actor="codex")
+        store.finish_execution(execution, ExecutionStatus.SUCCEEDED, candidate)
+        record_implementation_identity(store, TASK, candidate, execution,
+                                       command_snapshot("codex", codex.command_for("code")))
+        pool = ProviderPool([codex, adverse], {IMPLEMENT: ("codex",), REVIEW: ("codex", "claude")},
+                            policy="priority", log=ProviderLog(echo=False))
+        reviewer = Reviewer(review_pool=pool, require_independent=True, separate_roles=True, adverse_policy=policy)
+        bound = contract_for_candidate(store, TASK, candidate, project)
+
+        result = reviewer.review(store, TASK, candidate, project)
+
+        assert len(codex.calls) == 1
+        if actual_model == "implementation-model":
+            assert result is EvidenceStatus.CAPACITY
+            assert not store.has_bound_evidence(TASK, candidate, EvidenceKind.REVIEW, bound.digest)
+        else:
+            assert result is EvidenceStatus.PASSED
+            [normal] = store.bound_evidence_payloads(TASK, candidate, EvidenceKind.REVIEW, bound.digest)
+            assert independent_review_verified(normal)
+            assert not independent_review_verified({**normal, "review_command_identity": None})
+            pool.pools[REVIEW] = ("codex",)
+            assert reviewer.review(store, TASK, candidate, project) is EvidenceStatus.CAPACITY
+            assert len(codex.calls) == 1
+            pool.pools[REVIEW] = ("codex", "claude")
+            assert reviewer.review(store, TASK, candidate, project) is EvidenceStatus.PASSED
+            assert len(adverse.calls) == 1
+            assert adverse_gate(store, TASK, candidate, bound.digest, policy).allowed
 
 
 def test_scope_wrapped_pool_preserves_distinct_role_selection(role_rig):

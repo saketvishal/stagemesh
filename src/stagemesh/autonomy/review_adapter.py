@@ -55,6 +55,10 @@ class ScopedReviewAdapter:
     def review(self, prompt: str) -> str:
         return self.inner.review(prompt)
 
+    def review_command_identity(self) -> dict | None:
+        identity = getattr(self.inner, "review_command_identity", None)
+        return identity() if callable(identity) else None
+
     def reject_last_response(self, reason: str) -> None:
         reject = getattr(self.inner, "reject_last_response", None)
         if callable(reject):

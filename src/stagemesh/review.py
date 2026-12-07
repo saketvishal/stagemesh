@@ -406,7 +406,7 @@ def validate_role_evidence(
     *,
     candidate_sha: str,
     policy: AdverseReviewPolicy,
-    implementer: dict[str, str],
+    implementer: dict[str, object],
 ) -> list[str]:
     """Reject review evidence that is not distinct, independent, and bound to this candidate and policy digest.
 
@@ -431,8 +431,10 @@ def validate_role_evidence(
     actors = {"implementer": implementer, **evidence}
     for role, item in actors.items():
         for other, other_item in actors.items():
-            if role < other and _same_provider(str(item.get("provider")), str(other_item.get("provider"))):
-                errors.append(f"{role} and {other} must be different providers")
+            if role < other and not _independent_commands(
+                str(item.get("provider")), str(other_item.get("provider")), item, other_item,
+            ):
+                errors.append(f"{role} and {other} must have distinct command identities")
     errors.extend(command_alias_errors({role: str(item.get("command")) for role, item in actors.items()}))
     return errors
 
@@ -498,7 +500,7 @@ def _review_pair_verified(
     if set(normal["alias_digests"]) & set(adverse["alias_digests"]):
         return False
     if validate_role_evidence(roles, candidate_sha=candidate_sha, policy=policy,
-                              implementer={"provider": payload["implementer_provider"], "command": payload["implementer_command"]}):
+                              implementer={**frozen, "command": payload["implementer_command"]}):
         return False
     # A copied execution ID cannot relabel a previous adverse invocation as normal.
     return any(p.get("review_role") == ROLE_NORMAL and _payload_role(p, ROLE_NORMAL) == normal
@@ -811,8 +813,23 @@ def _same_provider(left: str, right: str) -> bool:
     return left.strip().casefold() == right.strip().casefold()
 
 
+def _independent_commands(
+    implementer: str | None, reviewer: str, implementation_identity: object, review_identity: object,
+) -> bool:
+    if not implementer or not reviewer:
+        return False
+    if (
+        isinstance(implementation_identity, dict) and valid_command_snapshot(implementation_identity)
+        and isinstance(review_identity, dict) and valid_command_snapshot(review_identity)
+        and _same_provider(implementation_identity["provider"], implementer)
+        and _same_provider(review_identity["provider"], reviewer)
+    ):
+        return not set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"])
+    return not _same_provider(implementer, reviewer)
+
+
 def independent_review_verified(payload: dict[str, object]) -> bool:
-    """True only when a distinct provider's review was actually executed (not a label or a fallback)."""
+    """Accept executed review by an independent command, including proof for a shared provider."""
     implementer = payload.get("implementer_provider")
     reviewer = payload.get("review_provider")
     return bool(
@@ -822,7 +839,8 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
         and isinstance(reviewer, str)
         and implementer
         and reviewer
-        and not _same_provider(implementer, reviewer)
+        and _independent_commands(implementer, reviewer, payload.get("implementation_command_identity"),
+                                  payload.get("review_command_identity"))
     )
 
 
@@ -845,9 +863,11 @@ class Reviewer:
         max_incomplete_retries: int = REVIEW_INCOMPLETE_RETRIES,
         adverse_policy: AdverseReviewPolicy | None = None,
         separate_roles: bool = False,
+        local_single_review: bool = False,
     ):
         self.adverse_policy = adverse_policy or AdverseReviewPolicy()
         self.separate_roles = separate_roles
+        self.local_single_review = local_single_review
         self.max_incomplete_retries = max(0, max_incomplete_retries)
         self.review_pool = review_pool
         self.require_independent = require_independent
@@ -926,7 +946,7 @@ class Reviewer:
                 "SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (task_id, candidate_sha)
             ).fetchone()
             implementer = str(produced["produced_by"]) if produced is not None else None
-            frozen_implementer = implementation_identity(store, task_id, candidate_sha) if role is not None else None
+            frozen_implementer = implementation_identity(store, task_id, candidate_sha)
             adapter = self.adapter
             considered: list[dict[str, object]] = []
             if self.review_pool is not None and (role is None or frozen_implementer is not None):
@@ -960,7 +980,6 @@ class Reviewer:
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
                             **_pool_project_context(selection_pool, project),
-                            excluded_providers=(normal["provider"],) if normal else (),
                             excluded_command_digests=tuple(excluded_commands),
                             preferred_providers=preferred_providers,
                         )
@@ -981,7 +1000,11 @@ class Reviewer:
             adapter_name = getattr(adapter, "name", None)
             reviewer_provider = adapter_name or self.provider_name
             same_provider = bool(implementer and _same_provider(reviewer_provider, implementer))
-            independent = bool(adapter is not None and reviewer_provider and implementer and not same_provider)
+            command_identity = getattr(adapter, "review_command_identity", None)
+            independent = adapter is not None and _independent_commands(
+                implementer, reviewer_provider, frozen_implementer,
+                command_identity() if callable(command_identity) else None,
+            )
             findings = list(self.findings)
             infrastructure_failure: str | None = None
             review_payload: dict[str, object] = {
@@ -995,6 +1018,8 @@ class Reviewer:
                 "review_execution_invoked": False,
                 "independent_review_required": self.require_independent,
             }
+            if self.local_single_review:
+                review_payload["local_single_review"] = True
             role_findings: list[dict[str, str]] = []
             final_identity: dict | None = None
             reviewer_candidates = _reviewer_candidates(adapter, considered, reviewer_provider)
@@ -1025,7 +1050,7 @@ class Reviewer:
                     infrastructure_failure = "independent_review_unavailable"
             if considered:
                 review_payload["review_providers_considered"] = considered
-            if same_provider and not self.require_independent:
+            if same_provider and not independent and not self.require_independent:
                 findings.append(
                     ReviewFinding(
                         finding_identity(candidate_sha, "review provider must differ from implementer"),
@@ -1063,7 +1088,7 @@ class Reviewer:
                     )
                     for item in evaluation.findings
                 )
-                if adapter is not None and infrastructure_failure is None and not findings and not (same_provider and self.require_independent):
+                if adapter is not None and infrastructure_failure is None and not findings and (independent or not self.require_independent):
                     planning_context = ""
                     try:
                         planning_config = load_config(project)
@@ -1253,11 +1278,11 @@ class Reviewer:
                             review_payload["review_provider"] = final_provider
                             review_payload["review_execution_provider"] = final_provider
                             same_provider = bool(implementer and _same_provider(final_provider, implementer))
-                            independent = bool(final_provider and implementer and not same_provider)
-                            review_payload["independent_reviewer"] = independent
                         review_payload["review_attempts"] = attempt + 1
                         if not valid_command_snapshot(final_identity) or not _same_provider(str(final_identity.get("provider", "")), str(final_provider)):
                             final_identity = None
+                        independent = _independent_commands(implementer, final_provider, frozen_implementer, final_identity)
+                        review_payload["independent_reviewer"] = independent
                         verdict = classify_review_response(response)
                         if verdict.kind in {VERDICT_PASS, VERDICT_FAIL_WITH_FINDINGS} and browser_requirement is not None:
                             receipt = browser_review_receipt(response, browser_requirement)
@@ -1292,6 +1317,11 @@ class Reviewer:
                         if verdict.kind != VERDICT_REVIEW_INCOMPLETE or verdict.provider_failure:
                             break  # a provider outage was already walked through every eligible reviewer
                     review_payload["review_verdict"] = verdict.kind
+                    if frozen_implementer is not None and final_identity is not None:
+                        review_payload["implementation_command_identity"] = {
+                            key: frozen_implementer[key] for key in ("provider", "command_digest", "alias_digests")
+                        }
+                        review_payload["review_command_identity"] = final_identity
                     role_findings = [dict(item) for item in verdict.findings]
                     if self.require_independent and not independent:
                         # The answering provider is (or fell back to) the implementer: its verdict, PASS or FAIL, is void.
@@ -1359,7 +1389,7 @@ class Reviewer:
                 if role == ROLE_ADVERSE and infrastructure_failure is None:
                     errors = validate_role_evidence(
                         review_payload["review_roles"], candidate_sha=candidate_sha, policy=self.adverse_policy,
-                        implementer={"provider": implementer or "", "command": review_payload["implementer_command"]},
+                        implementer={**(frozen_implementer or {}), "command": review_payload["implementer_command"]},
                     )
                     if errors:
                         review_payload["role_evidence_errors"] = errors

@@ -597,6 +597,95 @@ def test_agy_review_patch_is_exact_and_fails_closed_when_oversized(
     assert error is not None and "exceeds the bounded prompt limit" in error
 
 
+@pytest.mark.parametrize("oversized", [False, True])
+def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path, monkeypatch, oversized):
+    import hashlib
+
+    from stagemesh import providers
+    from stagemesh.contracts import CONTRACT_VERSION, ChangeContract, canonical_contract_json
+    from stagemesh.git import GitWorkspace
+
+    project = tmp_path / "repo"
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    git.run("config", "user.email", "test@example.invalid")
+    git.run("config", "user.name", "StageMesh Test")
+    readme = project / "README.md"
+    source = project / "classification.py"
+    initial = "def classify():\n    # Surrounding classification rule\n" + "    # Supporting context\n" * 12
+    readme.write_text("base\n", encoding="utf-8")
+    source.write_text(initial + "    return 'old'\n", encoding="utf-8")
+    baseline = git.commit_all("test baseline")
+    readme.write_text("first change\n", encoding="utf-8")
+    git.commit_all("first change")
+    source.write_text(initial + "    return 'new'\n", encoding="utf-8")
+    candidate = git.commit_all("second change")
+    with contextlib.closing(Store(tmp_path / "review.sqlite3")) as store:
+        store.migrate()
+        task = store.upsert_task("Check classification")
+        store.add_candidate(task, candidate, "codex", durable_handoff=True)
+        contract = ChangeContract(objective="Check classification", allowed_files=("README.md", "classification.py"))
+        canonical = canonical_contract_json(contract)
+        store.bind_contract(task, candidate, baseline, CONTRACT_VERSION, hashlib.sha256(canonical.encode()).hexdigest(), canonical)
+        fake_codex = tmp_path / "codex_review.py"
+        fake_codex.write_text(
+            "import json, sys\n"
+            "lines = sys.stdin.read().splitlines()\n"
+            "patch = next((json.loads(line) for line in lines if line.startswith('{\"baseline_sha\":')), None)\n"
+            "if patch is None:\n"
+            "    print(json.dumps({'decision': 'REVIEW_INCOMPLETE', 'reason': 'Shell access unavailable'}))\n"
+            "    sys.exit(0)\n"
+            "assert patch['baseline_sha'] == sys.argv[1] and patch['candidate_sha'] == sys.argv[2]\n"
+            "assert '-base' in patch['diff'].splitlines() and '+first change' in patch['diff'].splitlines()\n"
+            "assert \"+    return 'new'\" in patch['diff'].splitlines()\n"
+            "assert 'Surrounding classification rule' in patch['diff']\n"
+            "assert '<bundled-skill id=\"verification-before-completion\">' in lines\n"
+            "assert 'NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE' in lines\n"
+            "print(json.dumps({'decision': 'PASS'}))\n",
+            encoding="utf-8",
+        )
+        # The fixture launches Python instead of a real signed-in Codex CLI.
+        monkeypatch.setattr(providers, "_authorization_refusal", lambda *_args, **_kwargs: None)
+        if oversized:
+            monkeypatch.setattr(providers, "MAX_CODEX_REVIEW_PATCH_BYTES", 10)
+        adapter = RuntimeCommandAdapter("codex", (sys.executable, str(fake_codex), baseline, candidate))
+
+        response = adapter.review_candidate("Review the exact candidate.", project, candidate, store=store, task_id=task)
+
+        assert json.loads(response)["decision"] == ("REVIEW_INCOMPLETE" if oversized else "PASS"), response
+
+
+@pytest.mark.parametrize("probe_mode", ["unread", "stripped", "raw"])
+def test_codex_review_smoke_requires_checkout_read(tmp_path, monkeypatch, probe_mode):
+    from stagemesh import providers
+
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "prompt = sys.stdin.read()\n"
+        "verdict = {'decision': 'PASS'}\n"
+        "if sys.argv[1] != 'unread':\n"
+        "    assert 'provider-smoke-review.txt' in prompt\n"
+        "    raw = Path('provider-smoke-review.txt').read_text(encoding='utf-8')\n"
+        "    marker = raw.strip()\n"
+        "    assert marker and marker not in prompt\n"
+        "    verdict['review_probe'] = marker if sys.argv[1] == 'stripped' else raw\n"
+        "print(json.dumps(verdict))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(providers, "_authorization_refusal", lambda *_args, **_kwargs: None)
+    adapter = RuntimeCommandAdapter("codex", (sys.executable, str(reviewer), probe_mode), frozenset({"review"}))
+
+    result = run_live_provider_smoke(adapter)
+    reads_checkout = probe_mode != "unread"
+
+    assert result.review_json_ok is True
+    assert result.review_ready is reads_checkout
+    assert result.status == ("PASS" if reads_checkout else "FAIL")
+    assert result.failure_reason == (None if reads_checkout else "review_workspace_read_unverified")
+
+
 def test_provider_smoke_runs_selected_provider_in_temporary_fixture(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime = project / ".stagemesh"

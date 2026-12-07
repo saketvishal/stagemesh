@@ -215,6 +215,16 @@ def with_focused_gates(contract: ChangeContract, discovered: tuple[GateCommand, 
             continue
         if any(_covers_suite(g, gate) for g in existing):
             continue
+        declared_pytest = {target for g in existing for target in _plain_pytest_targets(g.command)}
+        if gate.name.startswith("auto-focused:pytest:") and declared_pytest:
+            py_targets = [arg for arg in gate.command if arg.endswith(".py")]
+            if py_targets and all(target in declared_pytest for target in py_targets):
+                continue
+            if any(target in declared_pytest for target in py_targets):
+                gate = replace(
+                    gate,
+                    command=[arg for arg in gate.command if not (arg.endswith(".py") and arg in declared_pytest)],
+                )
         targets = [arg for arg in gate.command if arg.endswith((".py", ".js", ".jsx", ".ts", ".tsx"))]
         if targets and all(any(target in _plain_pytest_targets(g.command) for g in existing) for target in targets):
             continue

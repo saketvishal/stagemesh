@@ -672,9 +672,10 @@ def test_cli_defaults_to_pr_mode_and_passes_the_staging_ref_to_the_child_run(tmp
 
     monkeypatch.setattr(survivor_wave.subprocess, "run", fake_run)
     survivor_wave.subprocess_task_runner(tmp_path, integration_ref=survivor_wave.STAGING_REF)("7", 3)
-    survivor_wave.subprocess_task_runner(tmp_path)("7", 3)
+    survivor_wave.subprocess_task_runner(tmp_path, local_integration=True)("7", 3)
 
     assert seen[0][-2:] == ["--integration-ref", "refs/heads/wave/staging"] and "--integration-ref" not in seen[1]
+    assert "--local-integration" not in seen[0] and "--local-integration" in seen[1]
     assert parser.parse_args(["continue", "--task", "7", "--integration-ref", "refs/heads/x"]).integration_ref == "refs/heads/x"
 
 
