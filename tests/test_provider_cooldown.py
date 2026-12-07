@@ -4,6 +4,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shlex
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -116,7 +118,17 @@ def test_invalid_recorded_deadline_uses_bounded_backoff_consistently(tmp_path, m
 
 
 def _rig(tmp_path: Path, modes: dict[str, str]) -> Rig:
-    return Rig(tmp_path, modes, pools={IMPLEMENT: tuple(modes), REVIEW: tuple(modes)})
+    rig = Rig(tmp_path, modes, pools={IMPLEMENT: tuple(modes), REVIEW: tuple(modes)})
+    (rig.project / ".stagemesh" / "config.json").write_text(
+        json.dumps({
+            "providers": {
+                name: shlex.join([sys.executable, str(tmp_path / "provider.py"), mode, name]) for name, mode in modes.items()
+            },
+            "authorization": {"unattended_providers": list(modes)},
+        }),
+        encoding="utf-8",
+    )
+    return rig
 
 
 def _cli(rig: Rig, *argv: str) -> tuple[int, str]:
@@ -134,6 +146,7 @@ def _cli(rig: Rig, *argv: str) -> tuple[int, str]:
         ("Your session has expired, please sign in again", "authentication_failure"),
         ("429 Too Many Requests: rate limit exceeded", "quota_rate_limit"),
         ("authentication_error: not logged in", "authentication_failure"),
+        ("HTTP 401", "authentication_failure"),
         ("503 Service Unavailable", "transient_provider_failure"),
         ("API error (status 402 Payment Required): Grok Build usage balance exhausted", "quota_rate_limit"),
     ],
@@ -142,9 +155,37 @@ def test_provider_level_failures_are_classified_for_cooldown(message: str, expec
     assert classify_failure(1, stderr=message) == (True, expected)
 
 
+def test_read_only_codex_startup_rests_provider_across_tasks(tmp_path: Path) -> None:
+    from test_provider_outage_recovery import pool_for
+
+    from stagemesh.persistence import Store
+
+    stderr = (
+        "2026-12-05T12:00:00.401Z WARN codex: could not update provider state\n"
+        "Error: failed to initialize in-process app-server client: Read-only file system (os error 30)"
+    )
+    is_capacity, reason = classify_failure(1, stderr=stderr)
+    assert (is_capacity, reason) == (True, "provider_permission_denied")
+
+    with contextlib.closing(Store(tmp_path / "cooldown.db")) as store:
+        store.migrate()
+        pool = pool_for(cooldown=COOLDOWN)
+        assert pool.evaluate(store, IMPLEMENT, "other-task")[0].eligible
+        pool.record_failure(store, IMPLEMENT, TASK, "scripted", reason, provider_output=stderr)
+        (verdict,) = pool.evaluate(store, IMPLEMENT, "other-task")
+        assert not verdict.eligible
+        assert verdict.reason.startswith("provider_cooldown: provider_permission_denied")
+        (entry,) = active_cooldowns(store, COOLDOWN)
+
+    assert entry["failure_class"] == "provider_permission_denied"
+    assert "writable provider state" in entry["action"]
+    assert "clear the cooldown" in entry["action"]
+
+
 def test_ordinary_code_failures_are_not_provider_cooldown_material() -> None:
     assert classify_failure(1, stderr="AssertionError: expected 1 got 2") == (False, "implementation_failure")
     assert classify_failure(1, stderr='npm ERR! Missing script: "e2e"') == (False, "tool_execution_failure")
+    assert classify_failure(1, stderr="OSError: Read-only file system") == (False, "implementation_failure")
 
 
 def test_auth_failure_enters_cooldown_with_a_full_record_and_the_other_provider_carries_on(tmp_path: Path) -> None:
