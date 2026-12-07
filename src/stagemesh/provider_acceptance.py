@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,11 +26,12 @@ from .provider_cooldown import DEFAULT_FAILURE_COOLDOWN_SECONDS, DEFAULT_QUOTA_C
 from .provider_pause import is_provider_paused
 from .provider_readiness_time import valid_acceptance_time
 from .providers import _setup_executable_digest, record_provider_capacity
-from .review import VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, classify_review_response
+from .review import VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, classify_review_response, parse_review_response
 from .routing import Provider, Router
 
 LIVE_PROVIDER_ACCEPTANCE_EVENT = "provider.live_acceptance"
 PROVIDER_QUALIFICATION_COMMAND_CHANGED = "provider_qualification_command_changed"
+_REVIEW_PROBE_FILE = "provider-smoke-review.txt"
 DEFAULT_LIVE_SMOKE_TIMEOUT_SECONDS = 180.0
 DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS = 7 * 24 * 60 * 60  # same default as config.DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS
 
@@ -420,7 +422,7 @@ def _run_live_provider_smoke(
     should_stop: Callable[[], bool] = lambda: False,
     is_paused: Callable[[], bool] = lambda: False,
 ) -> LiveProviderSmokeResult:
-    """Run one configured provider against a throwaway one-file repository."""
+    """Run one configured provider against a throwaway fixture repository."""
     import dataclasses
 
     effective_timeout = provider_smoke_timeout_seconds(
@@ -454,6 +456,10 @@ def _run_live_provider_smoke(
     temp = tempfile.TemporaryDirectory(prefix="stagemesh-provider-smoke-", ignore_cleanup_errors=True)
     project = Path(temp.name)
     try:
+        review_probe = None
+        if adapter.name.casefold() == "codex" and "review" in adapter.capabilities:
+            review_probe = secrets.token_hex(16)
+            (project / _REVIEW_PROBE_FILE).write_text(review_probe + "\n", encoding="utf-8")
         _prepare_smoke_project(project)
         store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
         store.migrate()
@@ -526,13 +532,19 @@ def _run_live_provider_smoke(
                     if (interrupted := interruption()) is not None:
                         return interrupted
                 review_checked = True
-                try:
-                    response = adapter.review_candidate(
-                        "Review candidate for StageMesh provider acceptance. Reply with one JSON verdict: "
-                        '{"decision":"PASS"} or {"decision":"FAIL_WITH_FINDINGS","findings":[{"severity":"error","message":"concrete defect"}]}.',
-                        project,
-                        candidate_sha,
+                prompt = (
+                    "Review candidate for StageMesh provider acceptance. Reply with one JSON verdict: "
+                    '{"decision":"PASS"} or {"decision":"FAIL_WITH_FINDINGS","findings":[{"severity":"error","message":"concrete defect"}]}. '
+                )
+                if review_probe is not None:
+                    prompt += (
+                        f"Read {_REVIEW_PROBE_FILE} in the review checkout using a read-only file inspection tool. "
+                        "Include its exact value in the JSON string field review_probe. "
+                        'If you cannot read the file, return {"decision":"REVIEW_INCOMPLETE","reason":"the file-read error"}. '
+                        "Include the tool error and its numeric error code when available."
                     )
+                try:
+                    response = adapter.review_candidate(prompt, project, candidate_sha)
                 except (subprocess.TimeoutExpired, TimeoutError):
                     kill_active_provider_processes()
                     response = json.dumps({"decision": "INFRASTRUCTURE_FAILURE", "reason": PROVIDER_TIMEOUT})
@@ -553,6 +565,11 @@ def _run_live_provider_smoke(
                     review_ready = review_json_ok
                     if not review_ready and failure_reason is None:
                         failure_reason = verdict.reason or "invalid_review_json"
+                    if review_ready and review_probe is not None:
+                        answer = parse_review_response(response)
+                        review_ready = answer is not None and answer.get("review_probe") == review_probe
+                        if not review_ready and failure_reason is None:
+                            failure_reason = "review_workspace_read_unverified"
         finally:
             store.close()
         status = "PASS" if implementation_ready and review_ready and not timed_out else "FAIL"

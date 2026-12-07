@@ -68,6 +68,7 @@ jobs:
           tests/test_installed_runtime.py::test_freshness_probes_the_launched_install
           tests/test_provider_pool.py::test_local_window_integrates_after_one_independent_review_command
           tests/test_provider_acceptance.py::test_codex_review_receives_complete_bound_diff_without_shell_access
+          tests/test_provider_acceptance.py::test_codex_review_smoke_requires_checkout_read
       - name: Audited component tests
         if: ${{ steps.validation-plan.outputs.mode == 'component' }}
         run: .stagemesh\tooling\venv\Scripts\python.exe scripts/run_ci_component_tests.py --plan .stagemesh-ci-plan.json --os windows
@@ -134,6 +135,7 @@ jobs:
           tests/test_installed_runtime.py::test_freshness_probes_the_launched_install
           tests/test_provider_pool.py::test_local_window_integrates_after_one_independent_review_command
           tests/test_provider_acceptance.py::test_codex_review_receives_complete_bound_diff_without_shell_access
+          tests/test_provider_acceptance.py::test_codex_review_smoke_requires_checkout_read
       - name: Audited component tests
         if: ${{ steps.validation-plan.outputs.mode == 'component' }}
         run: .stagemesh/tooling/venv/bin/python scripts/run_ci_component_tests.py --plan .stagemesh-ci-plan.json --os linux

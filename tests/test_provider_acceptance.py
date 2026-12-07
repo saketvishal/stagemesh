@@ -655,6 +655,35 @@ def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path
         assert json.loads(response)["decision"] == ("REVIEW_INCOMPLETE" if oversized else "PASS"), response
 
 
+@pytest.mark.parametrize("reads_checkout", [False, True])
+def test_codex_review_smoke_requires_checkout_read(tmp_path, monkeypatch, reads_checkout):
+    from stagemesh import providers
+
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "prompt = sys.stdin.read()\n"
+        "verdict = {'decision': 'PASS'}\n"
+        "if sys.argv[1] == 'True':\n"
+        "    assert 'provider-smoke-review.txt' in prompt\n"
+        "    marker = Path('provider-smoke-review.txt').read_text(encoding='utf-8').strip()\n"
+        "    assert marker and marker not in prompt\n"
+        "    verdict['review_probe'] = marker\n"
+        "print(json.dumps(verdict))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(providers, "_authorization_refusal", lambda *_args, **_kwargs: None)
+    adapter = RuntimeCommandAdapter("codex", (sys.executable, str(reviewer), str(reads_checkout)), frozenset({"review"}))
+
+    result = run_live_provider_smoke(adapter)
+
+    assert result.review_json_ok is True
+    assert result.review_ready is reads_checkout
+    assert result.status == ("PASS" if reads_checkout else "FAIL")
+    assert result.failure_reason == (None if reads_checkout else "review_workspace_read_unverified")
+
+
 def test_provider_smoke_runs_selected_provider_in_temporary_fixture(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime = project / ".stagemesh"
