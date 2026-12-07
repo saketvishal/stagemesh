@@ -344,12 +344,17 @@ def test_product_tasks_need_a_plannable_contract_to_be_selected(tmp_path: Path) 
 # --- gate cwd / env -----------------------------------------------------------------------------------
 
 
-def test_gate_runs_in_its_cwd_with_its_env(tmp_path: Path) -> None:
+def test_gate_runs_in_its_cwd_with_its_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "sub").mkdir()
-    code = "import os,sys; print(os.getcwd().replace(chr(92), '/').rsplit('/', 1)[-1], os.environ['GATE_VAR']); sys.exit(0 if os.environ['GATE_VAR'] == 'on' else 1)"
+    monkeypatch.setenv("STAGEMESH_UNATTENDED", "1")
+    code = (
+        "import os,sys; print(os.getcwd().replace(chr(92), '/').rsplit('/', 1)[-1], "
+        "os.environ['GATE_VAR'], os.environ.get('STAGEMESH_UNATTENDED', 'absent')); "
+        "sys.exit(0 if os.environ['GATE_VAR'] == 'on' and 'STAGEMESH_UNATTENDED' not in os.environ else 1)"
+    )
     gate = GateCommand("g", [PY, "-c", code], 30, cwd="sub", env=(("GATE_VAR", "on"),))
     result = run_gate(tmp_path, gate)
-    assert result.status == "PASSED" and result.stdout.strip() == "sub on"
+    assert result.status == "PASSED" and result.stdout.strip() == "sub on absent"
 
 
 @pytest.mark.parametrize("cwd", ["../escape", "/abs", "C:/abs", "a/../../b"])
