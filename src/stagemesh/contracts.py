@@ -1016,7 +1016,10 @@ def _gate_runtime_command(command: list[str], run_dir: Path | None = None) -> li
 
 
 def _gate_environment(run_dir: Path, gate: GateCommand) -> dict[str, str] | None:
-    environment = {**os.environ, **dict(gate.env)}
+    from .provider_authorization import UNATTENDED_ENV
+
+    inherited = {key: value for key, value in os.environ.items() if key != UNATTENDED_ENV}
+    environment = {**inherited, **dict(gate.env)}
     # A child that buffers its stdout in a pipe prints nothing before a timeout, which makes every hang look identical.
     environment.setdefault("PYTHONUNBUFFERED", "1")
     src = run_dir / "src"

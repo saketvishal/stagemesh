@@ -5,6 +5,7 @@ import hashlib
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_run_ready import _project
@@ -381,6 +382,46 @@ def test_grok_provider_environment_disables_unattached_agent_home_capabilities()
     )
     assert claude["GROK_CLAUDE_SKILLS_ENABLED"] == "true"
     assert claude["GROK_CURSOR_MCPS_ENABLED"] == "true"
+
+
+def test_codex_windows_provider_environment_drops_batch_pwsh_shims_until_native_pwsh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from stagemesh import git_identity
+
+    win_ps = tmp_path / "WindowsPowerShell"
+    win_ps.mkdir()
+    (win_ps / "powershell.exe").write_bytes(b"")
+    shim_dir = tmp_path / "WindowsApps"
+    shim_dir.mkdir()
+    (shim_dir / "pwsh.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    pwsh7_dir = tmp_path / "PowerShell7"
+    pwsh7_dir.mkdir()
+    (pwsh7_dir / "pwsh.exe").write_bytes(b"")
+
+    monkeypatch.setattr(git_identity, "os", SimpleNamespace(name="nt", environ=git_identity.os.environ))
+    shim_only = {
+        "Path": f'{win_ps};"{shim_dir}";{shim_dir}',
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+    }
+    codex_env = git_identity.provider_environment(None, shim_only, provider_name="codex")
+    claude_env = git_identity.provider_environment(None, shim_only, provider_name="claude")
+    assert codex_env["Path"] == str(win_ps)
+    assert claude_env["Path"] == shim_only["Path"]
+
+    native_first = {
+        "PATH": f"{pwsh7_dir};{shim_dir};{win_ps}",
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+    }
+    preserved = git_identity.provider_environment(None, native_first, provider_name="codex")
+    assert preserved["PATH"] == native_first["PATH"]
+
+    shim_before_native = {
+        "PATH": f"{shim_dir};{pwsh7_dir};{win_ps}",
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+    }
+    promoted = git_identity.provider_environment(None, shim_before_native, provider_name="codex")
+    assert promoted["PATH"] == f"{pwsh7_dir};{win_ps}"
 
 
 def test_doctor_reports_the_effective_identity(tmp_path: Path) -> None:
