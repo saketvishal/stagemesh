@@ -411,6 +411,7 @@ def skill_prompt(
     project: Path | None = None,
     provider_name: str | None = None,
     capability_audit: list[dict[str, object]] | None = None,
+    inline_bundled: bool = False,
 ) -> str:
     selected = select_skills(title, contract, remediation=remediation, stage=stage)
     files = _resolve_resources(selected)
@@ -437,7 +438,7 @@ def skill_prompt(
     lines = [
         "\n" + _ADAPTER_POLICY,
         (
-            "Read the selected full standalone SKILL.md files below before starting this stage. "
+            "Read the selected full standalone SKILL.md content below before starting this stage. "
             "For a registered Claude plugin package, select and read at least one listed component relevant to the bounded task; "
             "do not load unrelated plugin skills. "
             "Use the provider's native filesystem/read-file tool when available. "
@@ -452,10 +453,19 @@ def skill_prompt(
         lines.append(
             "Review is read-only: do not implement fixes, run mutating checks, or refresh snapshots. Preserve the requested structured response format."
         )
-    lines.extend(
-        f"- Skill {name}: {json.dumps(str(path), ensure_ascii=False)}"
-        for name, path in files.items()
-    )
+    if inline_bundled:
+        lines.append("Read the supplied bundled skill text directly. Read workspace files for the remaining skills listed by path.")
+        for name, path in files.items():
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise SkillPackError(f"cannot read bundled skill {name}: {exc}") from exc
+            lines.append(f"<bundled-skill id=\"{name}\">\n{content}\n</bundled-skill>")
+    else:
+        lines.extend(
+            f"- Skill {name}: {json.dumps(str(path), ensure_ascii=False)}"
+            for name, path in files.items()
+        )
     for name in selected:
         lines.extend(
             f"- Companion for {name} ({relative}): "

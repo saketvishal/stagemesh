@@ -32,6 +32,7 @@ from .browser_evidence import (
     verify_browser_review_bundle,
 )
 from .capabilities import (
+    ATTACHMENT_REQUIRED,
     OBSERVED_LOAD_REQUIRED,
     CapabilityRegistryError,
     capability_policy_report,
@@ -1087,6 +1088,7 @@ class RuntimeCommandAdapter:
                 )
                 return _review_infrastructure_failure(f"capability_unavailable: {exc}")
             try:
+                evidence_mode = skill_evidence_mode(review_path)
                 review_prompt = prompt
                 if browser_bundle is not None:
                     review_prompt += (
@@ -1107,6 +1109,7 @@ class RuntimeCommandAdapter:
                     project=review_path,
                     provider_name=self.name,
                     capability_audit=capability_audit,
+                    inline_bundled=self.name.casefold() == "codex" and evidence_mode == ATTACHMENT_REQUIRED,
                 )
             except SkillPackError as exc:
                 return _review_infrastructure_failure(f"skill_pack_unavailable: {exc}")
@@ -1131,7 +1134,6 @@ class RuntimeCommandAdapter:
             elif self.name.casefold() == "codex" and review_baseline:
                 review_prompt += _codex_review_patch_context(review_path, review_baseline, candidate_sha)
             configured_command = self.command_for("review")
-            evidence_mode = skill_evidence_mode(review_path)
             mcp_requested = any(item.get("kind") == "mcp" for item in capability_audit)
             plugin_requested = any(
                 item.get("kind") == "claude-plugin" for item in capability_audit
@@ -2608,17 +2610,24 @@ def _codex_review_patch_context(review_path: Path, baseline_sha: str, candidate_
         return ""
     try:
         with tempfile.TemporaryFile(dir=review_path.parent) as output:
-            result = subprocess.run(
-                ["git", "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                 "--ignore-submodules=none", "--unified=6", baseline_sha, candidate_sha, "--"],
-                cwd=review_path, stdout=output, stderr=subprocess.DEVNULL, check=False,
-                timeout=provider_timeout_seconds(15),
-            )
-            if result.returncode:
+            for scope in ("--function-context", "--no-function-context"):
+                output.seek(0)
+                output.truncate()
+                result = subprocess.run(
+                    ["git", "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                     "--ignore-submodules=none", "--unified=6", scope, baseline_sha, candidate_sha, "--"],
+                    cwd=review_path, stdout=output, stderr=subprocess.DEVNULL, check=False,
+                    timeout=provider_timeout_seconds(15),
+                )
+                if result.returncode:
+                    return ""
+                output.seek(0)
+                patch = output.read(MAX_CODEX_REVIEW_PATCH_BYTES + 1)
+                if len(patch) <= MAX_CODEX_REVIEW_PATCH_BYTES:
+                    break
+            else:
                 return ""
-            output.seek(0)
-            patch = output.read(MAX_CODEX_REVIEW_PATCH_BYTES + 1)
-        if not patch or len(patch) > MAX_CODEX_REVIEW_PATCH_BYTES or b"\nBinary files " in patch:
+        if not patch or b"\nBinary files " in patch:
             return ""
         diff = patch.decode("utf-8")
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):

@@ -599,22 +599,34 @@ def test_agy_review_patch_is_exact_and_fails_closed_when_oversized(
 
 @pytest.mark.parametrize("oversized", [False, True])
 def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path, monkeypatch, oversized):
-    from test_review_terminalization import TASK, _project_with_candidate
+    import hashlib
 
     from stagemesh import providers
+    from stagemesh.contracts import CONTRACT_VERSION, ChangeContract, canonical_contract_json
     from stagemesh.git import GitWorkspace
 
-    project, store, _ = _project_with_candidate(tmp_path)
-    with contextlib.closing(store):
-        (project / "README.md").write_text("changed\nsecond change\n", encoding="utf-8")
-        git = GitWorkspace(project)
-        git.run("add", "--", "README.md")
-        git.run("commit", "-m", "follow-up change")
-        candidate = git.head()
-        store.add_candidate(TASK, candidate, "codex", durable_handoff=True)
-        record = store.task_contract(TASK)
-        baseline = record["baseline_sha"]
-        store.bind_contract(TASK, candidate, baseline, record["version"], record["digest"], record["canonical_json"])
+    project = tmp_path / "repo"
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    git.run("config", "user.email", "test@example.invalid")
+    git.run("config", "user.name", "StageMesh Test")
+    readme = project / "README.md"
+    source = project / "classification.py"
+    initial = "def classify():\n    # Surrounding classification rule\n" + "    # Supporting context\n" * 12
+    readme.write_text("base\n", encoding="utf-8")
+    source.write_text(initial + "    return 'old'\n", encoding="utf-8")
+    baseline = git.commit_all("test baseline")
+    readme.write_text("first change\n", encoding="utf-8")
+    git.commit_all("first change")
+    source.write_text(initial + "    return 'new'\n", encoding="utf-8")
+    candidate = git.commit_all("second change")
+    with contextlib.closing(Store(tmp_path / "review.sqlite3")) as store:
+        store.migrate()
+        task = store.upsert_task("Check classification")
+        store.add_candidate(task, candidate, "codex", durable_handoff=True)
+        contract = ChangeContract(objective="Check classification", allowed_files=("README.md", "classification.py"))
+        canonical = canonical_contract_json(contract)
+        store.bind_contract(task, candidate, baseline, CONTRACT_VERSION, hashlib.sha256(canonical.encode()).hexdigest(), canonical)
         fake_codex = tmp_path / "codex_review.py"
         fake_codex.write_text(
             "import json, sys\n"
@@ -624,7 +636,11 @@ def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path
             "    print(json.dumps({'decision': 'REVIEW_INCOMPLETE', 'reason': 'Shell access unavailable'}))\n"
             "    sys.exit(0)\n"
             "assert patch['baseline_sha'] == sys.argv[1] and patch['candidate_sha'] == sys.argv[2]\n"
-            "assert '-base\\n+changed\\n+second change\\n' in patch['diff']\n"
+            "assert '-base' in patch['diff'].splitlines() and '+first change' in patch['diff'].splitlines()\n"
+            "assert \"+    return 'new'\" in patch['diff'].splitlines()\n"
+            "assert 'Surrounding classification rule' in patch['diff']\n"
+            "assert '<bundled-skill id=\"verification-before-completion\">' in lines\n"
+            "assert 'NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE' in lines\n"
             "print(json.dumps({'decision': 'PASS'}))\n",
             encoding="utf-8",
         )
@@ -634,7 +650,7 @@ def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path
             monkeypatch.setattr(providers, "MAX_CODEX_REVIEW_PATCH_BYTES", 10)
         adapter = RuntimeCommandAdapter("codex", (sys.executable, str(fake_codex), baseline, candidate))
 
-        response = adapter.review_candidate("Review the exact candidate.", project, candidate, store=store, task_id=TASK)
+        response = adapter.review_candidate("Review the exact candidate.", project, candidate, store=store, task_id=task)
 
         assert json.loads(response)["decision"] == ("REVIEW_INCOMPLETE" if oversized else "PASS"), response
 
