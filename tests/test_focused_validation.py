@@ -126,6 +126,22 @@ def test_declared_coverage_avoids_duplicate_checks_without_removing_required_gat
     assert result.spec_refs == ("spec.md",)
 
 
+def test_declared_exact_target_is_removed_from_conventional_focused_pytest_gate(tmp_path):
+    source_a, test_a = python_repo(tmp_path)
+    source_b, test_b = "app/other.py", "tests/unit/test_other.py"
+    write(tmp_path, source_b, "OTHER = 1\n")
+    write(tmp_path, test_b, "def test_other(): pass\n")
+    required = GateCommand("required-widget", ["python", "-m", "pytest", "-q", test_a])
+    contract = ChangeContract("Task", required_tests=(required,))
+
+    discovered = discover_focused_gates(tmp_path, (source_a, source_b), contract)
+    result = with_focused_gates(contract, discovered)
+
+    assert result.required_tests[0] == required
+    assert len(result.required_tests) == 2
+    assert result.required_tests[1].command == ["python", "-m", "pytest", "-q", test_b]
+
+
 def test_audited_component_targets_become_distinct_additive_gates() -> None:
     required = GateCommand(
         "required-review", [".venv/Scripts/python.exe", "-m", "pytest", "-k", "legacy"],
