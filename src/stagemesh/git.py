@@ -142,10 +142,10 @@ class GitWorkspace:
                 _validate_non_empty_string(key, "git environment key", 200)
                 _validate_non_empty_string(value, f"git environment value for {key}", 1000)
         merged_env = os.environ.copy()
-        merged_env.update(env or {})
         # An unattended run must never wait on a credential prompt; a missing credential is an error, not a hang.
-        merged_env.setdefault("GIT_TERMINAL_PROMPT", "0")
-        merged_env.setdefault("GCM_INTERACTIVE", "never")
+        # Inherited prompt settings are overridden; only an explicit per-call env may opt back in.
+        merged_env.update({"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"})
+        merged_env.update(env or {})
         if _subcommand(validated_args) in _HISTORY_WRITING and not _sets_identity_inline(validated_args):
             merged_env.update(identity_env_for(self.path, merged_env))  # fills only what is unset; raises on a placeholder identity
         for attempt in range(_TRANSIENT_RETRIES + 1):

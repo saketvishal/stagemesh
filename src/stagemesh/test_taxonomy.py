@@ -1,4 +1,4 @@
-﻿"""Explicit test taxonomy and machine-enforced catalog for StageMesh regression.
+"""Explicit test taxonomy and machine-enforced catalog for StageMesh regression.
 
 Every test collected by pytest belongs to exactly one tier. Missing, duplicate,
 unknown, malformed, or conflicting classifications fail closed.
@@ -529,7 +529,7 @@ FILE_TEST_COUNTS: dict[str, int] = {
     "tests/test_gate_timeout_diagnosis.py": 4,
     "tests/test_git_identity_policy.py": 41,
     "tests/test_git_init_encoding.py": 4,
-    "tests/test_git_noninteractive.py": 2,
+    "tests/test_git_noninteractive.py": 3,
     "tests/test_github_task_sources.py": 24,
     "tests/test_governance_profile.py": 14,
     "tests/test_grok_provider_command.py": 10,

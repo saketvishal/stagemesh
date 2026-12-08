@@ -1118,13 +1118,15 @@ def classify_unstructured_child_output(stdout: str, stderr: str, returncode: int
 
     A plain-text refusal keeps its real cause instead of being reported as an infrastructure crash.
     """
-    text = (stderr or stdout or "no output").strip()
-    if "Traceback (most recent call last)" not in text and text != "no output":
-        lowered = text.lower()
-        for marker, stop_reason in _CHILD_REFUSAL_MARKERS:
-            if marker in lowered:
-                return RunResult(stop_reason, text[-300:], returncode)
-    return RunResult("RUNNER_CRASH", text[-300:], returncode)
+    primary = (stderr or stdout or "no output").strip()
+    combined = "\n".join(part for part in ((stderr or "").strip(), (stdout or "").strip()) if part) or "no output"
+    if "Traceback (most recent call last)" not in combined and combined != "no output":
+        for stream in ((stderr or "").strip(), (stdout or "").strip()):
+            lowered = stream.lower()
+            for marker, stop_reason in _CHILD_REFUSAL_MARKERS:
+                if marker in lowered:
+                    return RunResult(stop_reason, stream[-300:], returncode)
+    return RunResult("RUNNER_CRASH", primary[-300:], returncode)
 
 
 def subprocess_task_runner(

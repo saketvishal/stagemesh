@@ -679,9 +679,11 @@ def live_acceptance_capacity_retry_at(store: Store, adapter: Any, capability: st
 
 def _command_requalification_due(payload: dict[str, Any], adapter: Any, project: Path) -> bool:
     """A passing check whose recorded command no longer matches the configured one needs a fresh smoke, not a wait."""
-    fingerprints = payload.get("command_fingerprints")
-    if payload.get("status") != "PASS" or not isinstance(fingerprints, dict):
+    if payload.get("status") != "PASS":
         return False
+    fingerprints = payload.get("command_fingerprints")
+    if not isinstance(fingerprints, dict):
+        return True  # a passing record bound to no command is rejected at dispatch; requalify it instead of refusing every window
     for capability in ("code", "review"):
         if capability not in adapter.capabilities:
             continue

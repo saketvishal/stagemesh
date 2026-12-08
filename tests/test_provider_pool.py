@@ -1409,3 +1409,12 @@ def test_changed_command_makes_a_passing_check_due_for_refresh(tmp_path: Path) -
         capabilities=frozenset({"code", "review"}),
     )
     assert _command_requalification_due(current, review_enabled, tmp_path)
+
+
+def test_passing_check_bound_to_no_command_is_due_for_requalification(tmp_path: Path) -> None:
+    from stagemesh.provider_acceptance import _command_requalification_due
+
+    adapter = RuntimeCommandAdapter("synthetic", (sys.executable, "-c", "pass"), capabilities=frozenset({"code"}))
+    assert _command_requalification_due({"status": "PASS"}, adapter, tmp_path)
+    assert _command_requalification_due({"status": "PASS", "command_fingerprints": None}, adapter, tmp_path)
+    assert not _command_requalification_due({"status": "FAIL"}, adapter, tmp_path)

@@ -4,6 +4,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from stagemesh.block_kinds import (
     BlockKind,
     classify_block,
@@ -256,17 +258,37 @@ class _InfrastructureFailureReviewer:
         return EvidenceStatus.CAPACITY
 
 
-def test_an_unlisted_review_infrastructure_failure_blocks_with_its_real_reason(tmp_path: Path):
+@pytest.mark.parametrize("reason", [
+    "capability_unavailable: browser runtime missing",
+    "agy_settings_unavailable",
+    "review candidate checkout failed: detached HEAD",
+    "review object import failed: bad pack",
+    "review object validation failed: missing commit",
+])
+def test_an_unlisted_review_infrastructure_failure_blocks_with_its_real_reason(tmp_path: Path, reason: str):
     rig = _setup_rig(tmp_path, review_pool_modes={"codex": "ok", "claude": "ok"}, require_independent=False)
     coordinator, store = rig["coordinator"], rig["store"]
     coordinator.tick()  # IMPLEMENT
     coordinator.tick()  # VALIDATE
     assert store.get_task(TASK)["stage"] == Stage.REVIEW
-    coordinator.reviewer = _InfrastructureFailureReviewer("capability_unavailable: browser runtime missing")
+    coordinator.reviewer = _InfrastructureFailureReviewer(reason)
 
     coordinator.tick()
 
     assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
     block = classify_block(store, TASK)
     assert block is not None and block.kind == BlockKind.RECOVERABLE_OPERATIONAL
-    assert "capability_unavailable: browser runtime missing" in block.reason
+    assert reason in block.reason
+
+
+@pytest.mark.parametrize("reason", ["review object import timed out", "provider_permission_denied"])
+def test_retryable_or_fallback_review_failures_stay_open_instead_of_blocking(tmp_path: Path, reason: str):
+    rig = _setup_rig(tmp_path, review_pool_modes={"codex": "ok", "claude": "ok"}, require_independent=False)
+    coordinator, store = rig["coordinator"], rig["store"]
+    coordinator.tick()  # IMPLEMENT
+    coordinator.tick()  # VALIDATE
+    coordinator.reviewer = _InfrastructureFailureReviewer(reason)
+
+    coordinator.tick()
+
+    assert store.get_task(TASK)["status"] != TaskStatus.BLOCKED and store.get_task(TASK)["stage"] == Stage.REVIEW

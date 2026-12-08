@@ -1542,3 +1542,6 @@ def test_unstructured_child_refusal_keeps_its_cause_and_only_tracebacks_are_cras
     assert classify("", "Traceback (most recent call last):\n  ...\nprovider_qualification_x", 1).stop_reason == "RUNNER_CRASH"
     assert classify("", "", 3).stop_reason == "RUNNER_CRASH"
     assert classify("", "boom", 3).stop_reason == "RUNNER_CRASH"
+    warned = classify("target selection error: no such task", "warning: sign-in ends soon", 2)
+    assert warned.stop_reason == "REFUSED:target_selection" and "no such task" in warned.message
+    assert classify("provider_qualification_x", "Traceback (most recent call last):\n  boom", 1).stop_reason == "RUNNER_CRASH"

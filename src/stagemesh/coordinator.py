@@ -175,9 +175,13 @@ _UNRECOVERABLE_REVIEW_FAILURES = (
     "capability_unavailable",
     "skill_pack_unavailable",
     "agent_policy_unavailable",
+    "agy_settings_unavailable",
     "provider_not_authorized",
     "invalid_contract",
     "review workspace",
+    "review candidate",
+    "review object import failed",
+    "review object validation failed",
 )
 
 

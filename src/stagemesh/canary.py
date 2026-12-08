@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import TypedDict
 
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not args.tasks:
             parser.error("--tasks is required unless --from-report is given")
-        report_path = args.project / ".stagemesh" / "canary" / f"report-{int(time.time())}.json"
+        report_path = args.project / ".stagemesh" / "canary" / f"report-{int(time.time())}-{uuid.uuid4().hex[:8]}.json"
         report_path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(run_window_argv(args.project, args.tasks, args.duration, report_path), check=False)
     try:
