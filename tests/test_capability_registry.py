@@ -1329,9 +1329,9 @@ def test_observed_load_policy_enforces_review_skill_reads_and_records_redacted_r
     def prepare_review(_source: Path, target: Path, _candidate: str) -> None:
         shutil.copytree(project, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
 
-    def popen(command: list[str], *_args: object, **_kwargs: object) -> SimpleNamespace:
+    def launch_provider(command: list[str], *_args: object, **_kwargs: object) -> tuple[SimpleNamespace, None]:
         seen_commands.append(command)
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0), None
 
     def communicate(_proc: object, prompt: str, _timeout: float) -> tuple[str, str, bool]:
         paths = [
@@ -1379,7 +1379,7 @@ def test_observed_load_policy_enforces_review_skill_reads_and_records_redacted_r
     monkeypatch.setattr(providers_module.shutil, "which", lambda _command: "codex")
     # This synthetic checkout has no remote; keep Git discovery outside the provider process stub.
     monkeypatch.setattr("stagemesh.config.detect_github_repository", lambda _project: None)
-    monkeypatch.setattr(providers_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(providers_module, "_launch_provider_process", launch_provider)
     monkeypatch.setattr(providers_module, "communicate_bounded", communicate)
     try:
         response = RuntimeCommandAdapter("codex", ("codex", "exec")).review_candidate(

@@ -134,6 +134,9 @@ def classify_failure(
     if _PAYMENT_MARKER.search(combined) and _PAYMENT_EXHAUSTED.search(combined):
         return True, "quota_rate_limit"
 
+    if re.search(r"failed to initialize in-process app-server client[^\n]*read-only file system", combined):
+        return True, "provider_permission_denied"
+
     if any(m in combined for m in [
         "unauthorized", "authentication", "not logged in", "login required",
         "invalid api key", "auth failure", "missing credentials", "authenticate",

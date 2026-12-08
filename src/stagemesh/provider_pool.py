@@ -57,7 +57,7 @@ from .review import (
     classify_review_response,
     parse_review_response,
 )
-from .review_identity import command_digest, command_snapshot, take_review_identity
+from .review_identity import command_digest, command_snapshot, implementation_identity, take_review_identity
 from .routing import RoutingMode
 from .workspace_guard import EXTERNAL_WORKSPACE_MUTATION, WorkspaceMutation, owned_workspace
 from .workspaces import (
@@ -94,6 +94,7 @@ _CAPACITY_OUTCOMES = frozenset(
         "quota_rate_limit",
         PROVIDER_UNAVAILABLE,
         "authentication_failure",
+        "provider_permission_denied",
         "transient_provider_failure",
         "provider_failure",
     }
@@ -152,7 +153,7 @@ def _governed_review_problem(
             return "paused_by_operator"
         if adapter.denied:
             return "not_authorized"
-        command = command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands())
+        command = command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review"))
         # Match retained readiness from the current project. Dispatch must still prove the actual review checkout.
         require_review_dispatch_independence(store, root, task_id, str(candidate["sha"]), command, adapter=adapter, launch_cwd=root)
     except OperationRefusal as exc:
@@ -439,8 +440,7 @@ class ProviderPool:
                 elif live_problem := self._live_acceptance_problem(store, adapter, capability):
                     verdicts.append(Verdict(name, False, live_problem, live_acceptance_blocked=True))
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
-                    why = "produced the candidate" if adapter.name == implementer else "uses the same command as the implementer"
-                    verdicts.append(Verdict(name, False, f"not_independent: {why}"))
+                    verdicts.append(Verdict(name, False, "not_independent: uses the implementation command identity"))
                 elif (stage == REVIEW and task_id is not None and (implementer is not None or candidate_sha is not None)
                         and (problem := _governed_review_problem(store, task_id, adapter, authority_project, candidate_sha))):
                     verdicts.append(Verdict(name, False, problem))
@@ -851,10 +851,10 @@ class ProviderPool:
             def names(items: list[RuntimeCommandAdapter]) -> str:
                 return ", ".join(adapter.name for adapter in items) or "none"
             message = (
-                "independent review is required but cannot be satisfied: no eligible reviewer is distinct from any "
-                f"eligible implementer (not_independent). Eligible implementers: {names(implementers)}; eligible reviewers: "
+                "independent review is required but cannot be satisfied: no eligible review command identity is distinct from any "
+                f"eligible implementation command identity (not_independent). Eligible implementers: {names(implementers)}; eligible reviewers: "
                 f"{names(reviewers)}. IMPLEMENT pool: {describe_verdicts(impl)}. REVIEW pool: {describe_verdicts(review)}. "
-                "Install/authenticate another provider or set routing.require_independent_review to false for diagnostics."
+                "Configure a distinct review command/model identity, add another provider, or set routing.require_independent_review to false for diagnostics."
             )
             return (
                 False,
@@ -924,7 +924,8 @@ class ProviderPool:
         if stage == REVIEW:
             reviewers = [self.adapters[v.provider] for v in review if v.eligible]
             if self.require_independent and implementer:
-                reviewers = [adapter for adapter in reviewers if adapter.name != implementer]
+                implementer_adapter = self.adapters.get(implementer)
+                reviewers = [adapter for adapter in reviewers if not _same(adapter, implementer, implementer_adapter)]
             if not reviewers:
                 suffix = f" for implementer {implementer}" if implementer and self.require_independent else ""
                 return False, f"no review provider is available{suffix}. REVIEW pool: {describe_verdicts(review)}", impl, review
@@ -937,12 +938,16 @@ class ProviderPool:
         project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
         verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha)
-        if excluded_providers or excluded_command_digests:
+        blocked_commands = set(excluded_command_digests)
+        if self.require_independent and implementer and not blocked_commands:
+            frozen = implementation_identity(store, task_id, candidate_sha)
+            if frozen is not None:
+                blocked_commands.update(frozen["alias_digests"])
+        if excluded_providers or blocked_commands:
             blocked_names = {name.casefold() for name in excluded_providers}
-            blocked_commands = set(excluded_command_digests)
             verdicts = [Verdict(v.provider, False, "not_independent: command/provider belongs to another role")
                         if v.eligible and (v.provider.casefold() in blocked_names or any(
-                            command_digest(cmd) in blocked_commands for cmd in _commands(self.adapters[v.provider])))
+                            command_digest(cmd) in blocked_commands for cmd in _commands(self.adapters[v.provider], "review")))
                         else v for v in verdicts]
         eligible = self.announce(store, REVIEW, task_id, verdicts, f" (candidate {candidate_sha[:10]}, implementer {implementer})")
         if not self.require_independent and implementer:
@@ -971,19 +976,23 @@ class ProviderPool:
         return FallbackReviewAdapter(self, store, task_id, eligible), verdicts
 
 
-def _commands(adapter: RuntimeCommandAdapter) -> set[tuple[str, ...]]:
-    return set(adapter.all_commands()) if hasattr(adapter, "all_commands") else {adapter.command}
+def _commands(adapter: RuntimeCommandAdapter, capability: str) -> set[tuple[str, ...]]:
+    identity_commands = getattr(adapter, "identity_commands", None)
+    if identity_commands is not None:
+        return set(identity_commands(capability))
+    command_for = getattr(adapter, "command_for", None)
+    return {command_for(capability) if command_for is not None else adapter.command}
 
 
 def _distinct(reviewer: RuntimeCommandAdapter, implementer: RuntimeCommandAdapter) -> bool:
-    """Independent means a different provider AND no command in common. Stage commands do not make a provider a different provider."""
-    return reviewer.name.casefold() != implementer.name.casefold() and not (_commands(reviewer) & _commands(implementer))
+    """Independent means the review command/model identity does not alias an implementation command/model identity."""
+    return not (_commands(reviewer, "review") & _commands(implementer, "code"))
 
 
 def _same(adapter: RuntimeCommandAdapter, implementer: str, implementer_adapter: RuntimeCommandAdapter | None) -> bool:
-    if adapter.name.casefold() == implementer.casefold():
-        return True
-    return implementer_adapter is not None and bool(_commands(adapter) & _commands(implementer_adapter))
+    if implementer_adapter is None:
+        return adapter.name.casefold() == implementer.casefold()
+    return not _distinct(adapter, implementer_adapter)
 
 
 class FallbackReviewAdapter:
@@ -1000,6 +1009,10 @@ class FallbackReviewAdapter:
         self.attempts: list[dict[str, str]] = []
         self.outages: set[str] = set()  # providers that reported infrastructure trouble; not asked again by outer retries
         self.last_response: str | None = None
+
+    def review_command_identity(self) -> dict | None:
+        identity = getattr(self.adapters[0], "review_command_identity", None)
+        return identity() if callable(identity) else None
 
     def reject_last_response(self, reason: str) -> None:
         """Make the next bounded retry use another provider after protocol-invalid output."""

@@ -52,7 +52,7 @@ def test_governed_review_requires_own_stage_readiness_before_intent(tmp_path, mo
         rig.store.close()
 
 
-@pytest.mark.parametrize("conflict", ["provider", "command", "unverified_implementation"])
+@pytest.mark.parametrize("conflict", ["command", "unverified_implementation"])
 def test_governed_review_refuses_unverified_independence_before_reservation(tmp_path, monkeypatch, conflict):
     rig = review_rig(tmp_path, {"impl": "ok", "reviewer": "ok"}, pools={IMPLEMENT: ("impl",), REVIEW: ("reviewer",)})
     try:
@@ -63,9 +63,7 @@ def test_governed_review_refuses_unverified_independence_before_reservation(tmp_
         bind_review_inputs(monkeypatch, rig)
         reviewer = command_snapshot("reviewer", ("synthetic-review",))
         code = "operation_review_not_independent"
-        if conflict == "provider":
-            reviewer["provider"] = identity["provider"].upper()
-        elif conflict == "command":
+        if conflict == "command":
             reviewer["alias_digests"].extend(identity["alias_digests"])
         else:
             rig.store.conn.execute("DELETE FROM audit_events WHERE event_type='candidate.implementation_identity'")
@@ -305,7 +303,7 @@ def test_review_wrappers_cannot_discard_protected_operation_context(tmp_path, mo
 
 
 @pytest.mark.parametrize('provider', ['first', 'second'])
-def test_reservation_rejects_prior_recorded_implementation_contributor(tmp_path, monkeypatch, provider):
+def test_reservation_rejects_unqualified_same_provider_command(tmp_path, monkeypatch, provider):
     from contextlib import closing
 
     from test_distinct_review_roles import recorded_repair_lineage
@@ -320,7 +318,7 @@ def test_reservation_rejects_prior_recorded_implementation_contributor(tmp_path,
         count = store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0]
         token = review_ops.enter_review(store, tmp_path, '1', 'e' * 40, 'normal')
         try:
-            with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
+            with pytest.raises(OperationRefusal, match='provider_qualification_identity_invalid'):
                 review_ops.reserve_review(store, tmp_path, '1', 'e' * 40, command_snapshot(provider, ['new']))
         finally:
             review_ops.leave_review(token)
@@ -329,7 +327,7 @@ def test_reservation_rejects_prior_recorded_implementation_contributor(tmp_path,
 
 @pytest.mark.parametrize('role', ['normal', 'adverse'])
 @pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
-def test_reservation_rejects_recorded_executable_collision(tmp_path, monkeypatch, role, origin):
+def test_reservation_allows_shared_executable_with_distinct_command_identity(tmp_path, monkeypatch, role, origin):
     from contextlib import closing
     from types import SimpleNamespace
 
@@ -337,7 +335,6 @@ def test_reservation_rejects_recorded_executable_collision(tmp_path, monkeypatch
     from test_provider_operations import inputs
 
     from stagemesh import config, provider_acceptance
-    from stagemesh.provider_operations import OperationRefusal
 
     with closing(recorded_repair_lineage(tmp_path)) as store:
         monkeypatch.setattr(provider_review_operations, 'current_review_inputs', lambda *args: inputs('REVIEW_NORMAL', candidate_sha='e' * 40))
@@ -347,13 +344,12 @@ def test_reservation_rejects_recorded_executable_collision(tmp_path, monkeypatch
             resolutions.append(True)
             return {'executable': str(tmp_path / (origin + '.exe'))}
         monkeypatch.setattr(provider_acceptance, 'require_dispatch_readiness', readiness)
-        before = list(store.conn.iterdump())
+        count = store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0]
         token = provider_review_operations.enter_review(store, tmp_path, '1', 'e' * 40, role)
         try:
-            with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-                provider_review_operations.reserve_review(store, tmp_path, '1', 'e' * 40,
-                    command_snapshot('different', ['different', '--review-model']))
+            provider_review_operations.reserve_review(store, tmp_path, '1', 'e' * 40,
+                command_snapshot('different', ['different', '--review-model']))
         finally:
             provider_review_operations.leave_review(token)
         assert resolutions == [True]
-        assert list(store.conn.iterdump()) == before
+        assert store.conn.execute('SELECT COUNT(*) FROM executions').fetchone()[0] == count + 1

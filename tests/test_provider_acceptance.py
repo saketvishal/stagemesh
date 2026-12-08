@@ -598,6 +598,95 @@ def test_agy_review_patch_is_exact_and_fails_closed_when_oversized(
     assert error is not None and "exceeds the bounded prompt limit" in error
 
 
+@pytest.mark.parametrize("oversized", [False, True])
+def test_codex_review_receives_complete_bound_diff_without_shell_access(tmp_path, monkeypatch, oversized):
+    import hashlib
+
+    from stagemesh import providers
+    from stagemesh.contracts import CONTRACT_VERSION, ChangeContract, canonical_contract_json
+    from stagemesh.git import GitWorkspace
+
+    project = tmp_path / "repo"
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    git.run("config", "user.email", "test@example.invalid")
+    git.run("config", "user.name", "StageMesh Test")
+    readme = project / "README.md"
+    source = project / "classification.py"
+    initial = "def classify():\n    # Surrounding classification rule\n" + "    # Supporting context\n" * 12
+    readme.write_text("base\n", encoding="utf-8")
+    source.write_text(initial + "    return 'old'\n", encoding="utf-8")
+    baseline = git.commit_all("test baseline")
+    readme.write_text("first change\n", encoding="utf-8")
+    git.commit_all("first change")
+    source.write_text(initial + "    return 'new'\n", encoding="utf-8")
+    candidate = git.commit_all("second change")
+    with contextlib.closing(Store(tmp_path / "review.sqlite3")) as store:
+        store.migrate()
+        task = store.upsert_task("Check classification")
+        store.add_candidate(task, candidate, "codex", durable_handoff=True)
+        contract = ChangeContract(objective="Check classification", allowed_files=("README.md", "classification.py"))
+        canonical = canonical_contract_json(contract)
+        store.bind_contract(task, candidate, baseline, CONTRACT_VERSION, hashlib.sha256(canonical.encode()).hexdigest(), canonical)
+        fake_codex = tmp_path / "codex_review.py"
+        fake_codex.write_text(
+            "import json, sys\n"
+            "lines = sys.stdin.read().splitlines()\n"
+            "patch = next((json.loads(line) for line in lines if line.startswith('{\"baseline_sha\":')), None)\n"
+            "if patch is None:\n"
+            "    print(json.dumps({'decision': 'REVIEW_INCOMPLETE', 'reason': 'Shell access unavailable'}))\n"
+            "    sys.exit(0)\n"
+            "assert patch['baseline_sha'] == sys.argv[1] and patch['candidate_sha'] == sys.argv[2]\n"
+            "assert '-base' in patch['diff'].splitlines() and '+first change' in patch['diff'].splitlines()\n"
+            "assert \"+    return 'new'\" in patch['diff'].splitlines()\n"
+            "assert 'Surrounding classification rule' in patch['diff']\n"
+            "assert '<bundled-skill id=\"verification-before-completion\">' in lines\n"
+            "assert 'NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE' in lines\n"
+            "print(json.dumps({'decision': 'PASS'}))\n",
+            encoding="utf-8",
+        )
+        # The fixture launches Python instead of a real signed-in Codex CLI.
+        monkeypatch.setattr(providers, "_authorization_refusal", lambda *_args, **_kwargs: None)
+        if oversized:
+            monkeypatch.setattr(providers, "MAX_CODEX_REVIEW_PATCH_BYTES", 10)
+        adapter = RuntimeCommandAdapter("codex", (sys.executable, str(fake_codex), baseline, candidate))
+
+        response = adapter.review_candidate("Review the exact candidate.", project, candidate, store=store, task_id=task)
+
+        assert json.loads(response)["decision"] == ("REVIEW_INCOMPLETE" if oversized else "PASS"), response
+
+
+@pytest.mark.parametrize("probe_mode", ["unread", "stripped", "raw"])
+def test_codex_review_smoke_requires_checkout_read(tmp_path, monkeypatch, probe_mode):
+    from stagemesh import providers
+
+    reviewer = tmp_path / "reviewer.py"
+    reviewer.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "prompt = sys.stdin.read()\n"
+        "verdict = {'decision': 'PASS'}\n"
+        "if sys.argv[1] != 'unread':\n"
+        "    assert 'provider-smoke-review.txt' in prompt\n"
+        "    raw = Path('provider-smoke-review.txt').read_text(encoding='utf-8')\n"
+        "    marker = raw.strip()\n"
+        "    assert marker and marker not in prompt\n"
+        "    verdict['review_probe'] = marker if sys.argv[1] == 'stripped' else raw\n"
+        "print(json.dumps(verdict))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(providers, "_authorization_refusal", lambda *_args, **_kwargs: None)
+    adapter = RuntimeCommandAdapter("codex", (sys.executable, str(reviewer), probe_mode), frozenset({"review"}))
+
+    result = run_live_provider_smoke(adapter)
+    reads_checkout = probe_mode != "unread"
+
+    assert result.review_json_ok is True
+    assert result.review_ready is reads_checkout
+    assert result.status == ("PASS" if reads_checkout else "FAIL")
+    assert result.failure_reason == (None if reads_checkout else "review_workspace_read_unverified")
+
+
 def test_provider_smoke_runs_selected_provider_in_temporary_fixture(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime = project / ".stagemesh"
@@ -1629,12 +1718,11 @@ def test_executable_byte_snapshot_fails_closed(tmp_path, monkeypatch, defect):
 
 
 @pytest.mark.parametrize('origin', ['first', 'second', 'repair'])
-def test_dispatch_rechecks_executable_independence_after_reservation(tmp_path, monkeypatch, origin):
+def test_dispatch_allows_shared_executable_with_distinct_command_identity_after_reservation(tmp_path, monkeypatch, origin):
     from test_distinct_review_roles import recorded_repair_lineage
     from test_provider_operations import inputs, reserve
 
     from stagemesh import provider_acceptance as acceptance
-    from stagemesh.provider_operations import OperationRefusal
     from stagemesh.review_identity import (
         command_snapshot,
         require_independent_implementation_lineage,
@@ -1646,17 +1734,17 @@ def test_dispatch_rechecks_executable_independence_after_reservation(tmp_path, m
             executable=str(tmp_path / 'independent.exe'), require_executable=True)
         intent = reserve(store, inputs('REVIEW_NORMAL', candidate_sha='e' * 40), provider=adapter.name)
         monkeypatch.setattr(acceptance, 'require_dispatch_readiness', lambda *args, **kwargs: {'executable': str(tmp_path / (origin + '.exe'))})
-        before = list(store.conn.iterdump())
-        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-            acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
-        assert list(store.conn.iterdump()) == before
+        before = store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'").fetchone()[0]
+        qualified = acceptance.record_dispatch_qualification(store, intent, adapter=adapter, capability='review')
+        assert qualified['implementation_identity']['reviewer_executable'] == str(tmp_path / (origin + '.exe'))
+        assert store.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'").fetchone()[0] == before + 1
 
 
 def test_failed_started_candidate_contributor_can_use_bound_qualification_executable(tmp_path, monkeypatch):
     from test_provider_operations import inputs, reserve
 
     from stagemesh import provider_acceptance as acceptance
-    from stagemesh.provider_operations import OperationRefusal, finish_attempt
+    from stagemesh.provider_operations import finish_attempt
     from stagemesh.review_identity import (
         command_snapshot,
         record_implementation_identity,
@@ -1683,14 +1771,14 @@ def test_failed_started_candidate_contributor_can_use_bound_qualification_execut
         proof = require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
             executable=str(tmp_path / 'reviewer.exe'), require_executable=True)
         assert len(proof['executable_origins']) == 2
-        with pytest.raises(OperationRefusal, match='operation_review_not_independent'):
-            require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
-                executable=str(tmp_path / 'first.exe'), require_executable=True)
+        shared = require_independent_implementation_lineage(store, '1', 'd' * 40, reviewer,
+            executable=str(tmp_path / 'first.exe'), require_executable=True)
+        assert shared['reviewer_executable'] == str(tmp_path / 'first.exe')
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows launches batch files through cmd.exe")
 @pytest.mark.parametrize("batch_suffix", [".bat", ".cmd"])
-def test_governed_review_refuses_distinct_windows_batch_files_with_same_process_host(tmp_path, monkeypatch, batch_suffix):
+def test_governed_review_preserves_shared_windows_batch_host_provenance(tmp_path, monkeypatch, batch_suffix):
     from test_provider_operations import inputs
 
     from stagemesh import provider_acceptance as acceptance
@@ -1744,20 +1832,19 @@ def test_governed_review_refuses_distinct_windows_batch_files_with_same_process_
         monkeypatch.setattr(review_operations, "current_review_inputs", current_review_inputs)
         token = review_operations.enter_review(store, tmp_path, "1", candidate, "normal")
         try:
-            with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
-                review_operations.reserve_review(store, tmp_path, "1", candidate, review_command,
-                    adapter=checker, launch_cwd=tmp_path)
-            assert all(row["execution_id"] == operation.execution_id for row in operations._history(store) if row["event"] == "intent")
+            review = review_operations.reserve_review(
+                store, tmp_path, "1", candidate, review_command, adapter=checker, launch_cwd=tmp_path,
+            )
+            assert review is not None and review.execution_id != operation.execution_id
+            qualification = acceptance.record_dispatch_qualification(
+                store, review, adapter=checker, capability="review", launch_cwd=tmp_path,
+            )
+            identity = qualification["implementation_identity"]
+            assert any(Path(path).samefile(review_process.executable) for path in identity["reviewer_executables"])
+            assert any(Path(path).samefile(implementation_process.executable)
+                       for path in identity["executable_origins"][0]["executables"])
         finally:
             review_operations.leave_review(token)
-
-        # Recheck an intent that already exists, such as one persisted by the former policy.
-        review = operations.reserve_attempt(store, review_inputs, claim_id=None, command=review_command)
-        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
-            acceptance.record_dispatch_qualification(store, review, adapter=checker, capability="review", launch_cwd=tmp_path)
-        assert store.conn.execute(
-            "SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'"
-        ).fetchone()[0] == 1
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux kernel shebang handling and procfs")
@@ -1765,7 +1852,7 @@ def test_governed_review_refuses_distinct_windows_batch_files_with_same_process_
     ("builder_is_script", "bind_builder_process"), [(True, True), (False, True), (True, False)],
     ids=["script-to-script", "direct-to-script", "qualified-script-after-file-change"],
 )
-def test_governed_review_refuses_known_direct_linux_script_host(
+def test_governed_review_preserves_shared_linux_script_host_provenance(
     tmp_path, monkeypatch, builder_is_script, bind_builder_process,
 ):
     from test_provider_operations import inputs
@@ -1828,20 +1915,18 @@ def test_governed_review_refuses_known_direct_linux_script_host(
         monkeypatch.setattr(review_operations, "current_review_inputs", current_review_inputs)
         token = review_operations.enter_review(store, tmp_path, "1", candidate, "normal")
         try:
-            with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
-                review_operations.reserve_review(store, tmp_path, "1", candidate, reviewer_command,
-                    adapter=reviewer, launch_cwd=tmp_path)
-            assert [row["execution_id"] for row in operations._history(store) if row["event"] == "intent"] == [implementation.execution_id]
+            review = review_operations.reserve_review(
+                store, tmp_path, "1", candidate, reviewer_command, adapter=reviewer, launch_cwd=tmp_path,
+            )
+            assert review is not None and review.execution_id != implementation.execution_id
+            qualification = acceptance.record_dispatch_qualification(
+                store, review, adapter=reviewer, capability="review", launch_cwd=tmp_path,
+            )
+            identity = qualification["implementation_identity"]
+            assert str(interpreter) in identity["reviewer_executables"]
+            assert str(interpreter) in identity["executable_origins"][0]["executables"]
         finally:
             review_operations.leave_review(token)
-
-        # Previously persisted review reservations must pass the same pre-launch fence.
-        review = operations.reserve_attempt(store, review_inputs, claim_id=None, command=reviewer_command)
-        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
-            acceptance.record_dispatch_qualification(store, review, adapter=reviewer, capability="review", launch_cwd=tmp_path)
-        assert store.conn.execute(
-            "SELECT COUNT(*) FROM audit_events WHERE event_type='provider.dispatch_qualification'"
-        ).fetchone()[0] == 1
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux interpreter path resolution")

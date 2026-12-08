@@ -69,10 +69,14 @@ Use strict live checks before treating a provider pool as release-ready.
 A provider may use different commands for different stages while remaining one logical provider. For example, the same provider can use an
 implementation command for `IMPLEMENT` and a read-only review command for `REVIEW` through `implement_command` and `review_command`.
 
-StageMesh still judges independence by the provider name, so a provider that implemented a candidate cannot review that same candidate
-under a different stage command. `stagemesh capacity`, `stagemesh config` and `stagemesh doctor` show which command applies to each stage
-and whether it is the default command or a stage override. See the provider configuration section in the README for the full command
-syntax.
+StageMesh judges independence by the stage command/model identity, not by provider name alone. The same logical provider
+may implement and review when its implementation and review commands are distinct identities (for example, two explicitly pinned Codex
+models). Reusing the same command identity is still rejected. `stagemesh capacity`, `stagemesh config` and `stagemesh doctor` show which
+command applies to each stage and whether it is the default command or a stage override. See the provider configuration section in the
+README for the full command syntax.
+
+For ordinary local integration, StageMesh requires one independent review when independent review is enabled. PR and governed runs
+require normal and adverse reviews with distinct command identities. Provider acceptance checks each configured command's availability.
 
 Receipts are bound separately to implementation and review commands. Changing only the review command leaves valid implementation
 evidence intact. Strict doctor readiness checks both served stages, so a passing implementation check cannot hide stale review evidence.

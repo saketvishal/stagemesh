@@ -44,7 +44,7 @@ _EXACT: dict[str, StopClassification] = {
     "REFUSED:stage_dispatch_ineligible": StopClassification(SYSTEM, True, "the task is no longer eligible; the next window reselects"),
     "REFUSED:active_execution": StopClassification(SYSTEM, True, "a live execution owns this task; wait for it to finish"),
     "REFUSED:approval_missing": StopClassification(
-        OWNER, False, "review the frozen plan, then run: stagemesh approve-planning --task <id> (add --standing to cover later plans in scope)",
+        OWNER, False, "review the frozen plan, then run: stagemesh approve-planning --task <id>",
     ),
     "REFUSED:planning_gate": StopClassification(OWNER, False, "the plan challenge needs a decision or a revised spec; see the task reason"),
     "REFUSED:planning_execution": StopClassification(PROVIDER, False, "configure distinct authorized planning providers in .stagemesh/config.json"),

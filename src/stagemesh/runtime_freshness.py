@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,7 +45,7 @@ class RuntimeFreshness:
 
 
 def installed_cli_path(project: Path) -> Path | None:
-    """The CLI the project actually runs: an editable development venv, else the standalone runtime, else a legacy copy, else PATH.
+    """Find the default launcher when the process runs from source or has no associated launcher.
 
     A non-editable `.stagemesh/tooling/venv` is a leftover from before the standalone runtime; the project shim no longer points at it,
     so it must not win over the standalone runtime (it would stay stale however often the runtime is refreshed).
@@ -63,6 +64,15 @@ def installed_cli_path(project: Path) -> Path | None:
         return legacy[0]
     found = shutil.which("stagemesh")
     return Path(found) if found else None
+
+
+def _running_cli_path(package_file: Path) -> Path | None:
+    """Find the launcher from the Python environment that supplied the loaded StageMesh package."""
+    libraries = (Path(sysconfig.get_path(kind)).resolve() for kind in ("purelib", "platlib"))
+    if not any(package_file.is_relative_to(library) for library in libraries):
+        return None
+    launcher = Path(sysconfig.get_path("scripts")) / ("stagemesh.exe" if os.name == "nt" else "stagemesh")
+    return launcher if launcher.is_file() else None
 
 
 def _help_commands(argv: list[str], runner: Runner, env: dict[str, str] | None = None) -> list[str] | None:
@@ -116,7 +126,8 @@ def check_runtime(project: Path, *, runner: Runner = subprocess.run, running_fil
     result = RuntimeFreshness(running_from=str(here.parent), running_from_source=src.is_dir() and src in here.parents)
     if (src / "stagemesh" / "cli.py").is_file():
         result.source_cli = str(src / "stagemesh" / "cli.py")
-    cli = installed_cli_path(project)
+    running_cli = _running_cli_path(here)
+    cli = running_cli or installed_cli_path(project)
     if cli is not None:
         result.installed_cli = str(cli)
     if not (src / "stagemesh" / "cli.py").is_file():
@@ -128,7 +139,6 @@ def check_runtime(project: Path, *, runner: Runner = subprocess.run, running_fil
     if cli is None:
         result.message = "no installed `stagemesh` found; run from source: PYTHONPATH=src python -c \"from stagemesh.cli import main; main()\" ..."
         return result
-    result.installed_cli = str(cli)
     clean = {key: value for key, value in os.environ.items() if key.upper() not in ("PYTHONPATH", "PYTHONHOME")}
     installed = _catalog_commands([str(cli)], runner, clean)  # an inherited PYTHONPATH=src would make the install look current
     if installed is None or not result.source_commands:
@@ -141,9 +151,14 @@ def check_runtime(project: Path, *, runner: Runner = subprocess.run, running_fil
         result.message = f"installed CLI {cli} has every command in source"
         return result
     bootstrap = project / "scripts" / "bootstrap_stagemesh.py"
-    result.refresh_command = (
-        f'python "{bootstrap}"' if bootstrap.is_file() else f'"{_python_for(cli)}" -m pip install --upgrade "{project}"'
-    )
+    from .runtime_info import runtime_cli
+
+    if running_cli is not None and running_cli.resolve() != runtime_cli().resolve():
+        result.refresh_command = f'uv pip install --python "{sys.executable}" --reinstall "{project}"'
+    else:
+        result.refresh_command = (
+            f'python "{bootstrap}"' if bootstrap.is_file() else f'"{_python_for(cli)}" -m pip install --upgrade "{project}"'
+        )
     using = (
         "this process is running from source, so it is not using the stale install"
         if result.running_from_source

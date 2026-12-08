@@ -1238,7 +1238,6 @@ def next_command(report: WindowReport, store: Store | None = None) -> str:
         return (
             f"operator approval required for task {approvals[0]}; review the frozen plan, then run: "
             f"stagemesh approve-planning --task {approvals[0]}"
-            f"  # add --standing to approve this task's exact contract once, so later plans inside its file scope reuse it"
         )
     if approvals:
         return "review and approve each frozen plan: " + ", ".join(
@@ -1330,6 +1329,10 @@ def _resume_argv(options: WindowOptions) -> list[str]:
         str(options.max_tasks),
         "--integration",
         options.integration_mode,
+        "--verification-concurrency",
+        str(options.verification_concurrency),
+        "--ci-mode",
+        options.ci_mode,
     ]
     if options.tasks:
         argv.extend(("--tasks", ",".join(options.tasks)))

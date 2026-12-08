@@ -608,7 +608,7 @@ def _prompt_provider_authorization(project: Path, available: tuple[str, ...]) ->
     print("This permits project edits through the configured agent commands; StageMesh still enforces project scope and review policy.")
     for number, name in enumerate(candidates, start=1):
         print(f"  {number}. {name} (installed adapter plugin)")
-    print("Independent review normally needs at least two distinct authorized agents.")
+    print("Independent review needs distinct implementation and review command identities.")
     try:
         answer = input(
             f"Activate all installed provider plugins ({', '.join(candidates)})? "
@@ -746,26 +746,18 @@ def _init_readiness(
         ),
         "install or configure at least one provider, remove the empty providers snapshot if present, then rerun `stagemesh init`",
     )
-    authorized = tuple(config.authorized_providers or ())
-    adapters = {adapter.name: adapter for adapter in adapters_from_config(config)}
-    available_implementation = tuple(
-        name
-        for name in authorized
-        if name in adapters
-        and "code" in adapters[name].capabilities
-        and adapters[name].check_stage_capacity("code") == CapacityKind.AVAILABLE
-    )
-    available_review = tuple(
-        name
-        for name in authorized
-        if name in adapters
-        and "review" in adapters[name].capabilities
-        and adapters[name].check_stage_capacity("review") == CapacityKind.AVAILABLE
-    )
-    provider_routing_ready = bool(available_implementation) and (
-        not config.require_independent_review
-        or any(implementer != reviewer for implementer in available_implementation for reviewer in available_review)
-    )
+    from .baseline import resolve_integration_ref
+    from .planning_execution import governed_planning_error, planning_role_error
+    from .run_window import INTEGRATION_PR, _window_provider_pool, repository_preflight_checks
+
+    store = Store(db_path(project))
+    try:
+        pool = _window_provider_pool(config, strict_live=False)
+        provider_routing_ready, provider_error, implementation, review = pool.preflight(store)
+    finally:
+        store.close()
+    available_implementation = [verdict.provider for verdict in implementation if verdict.eligible]
+    available_review = [verdict.provider for verdict in review if verdict.eligible]
     add(
         "provider_authorization",
         provider_routing_ready,
@@ -773,24 +765,16 @@ def _init_readiness(
             f"available implementation providers: {', '.join(available_implementation)}; "
             f"available review providers: {', '.join(available_review) or 'not required'}"
             if provider_routing_ready
-            else (
-                "no distinct available implementation/review provider pair satisfies the independent-review policy"
-                if config.require_independent_review and authorized
-                else "no available provider is explicitly authorized for implementation"
-            )
+            else provider_error
         ),
         (
             "rerun `stagemesh init` in a terminal to choose from detected agents "
             f"({', '.join(registered_providers)}), or pass `--authorize-provider NAME` once per agent; "
-            "independent review needs two distinct agents"
+            "configure distinct implementation and review commands if independent review is required"
             if registered_providers
             else "install at least one coding-agent CLI, then rerun `stagemesh init`"
         ),
     )
-    from .baseline import resolve_integration_ref
-    from .planning_execution import governed_planning_error, planning_role_error
-    from .run_window import INTEGRATION_PR, repository_preflight_checks
-
     if config.planner_provider or config.challenger_provider:
         if config.governance_profile == "governed-sdd":
             planning_store = Store(db_path(project))
@@ -1263,6 +1247,7 @@ def _build_coordinator(
     chosen_review_provider = "builtin-deterministic-fallback"
     independent_review_configured = False
     require_independent_review = False
+    local_single_review = False
     integrator = None
     guard = None
     integration_ref = None
@@ -1348,11 +1333,22 @@ def _build_coordinator(
         review_eligible = [adapter_by_name[v.provider] for v in review_verdicts if v.eligible]
         chosen_provider = pool.order(store, IMPLEMENT, impl_eligible)[0][0].name if impl_eligible else "deferred"
         if staged:
+            if (
+                require_independent_review and target is not None and getattr(args, "local_integration", False)
+                and not getattr(args, "integration_ref", None) and not config.require_approved_spec
+                and config.approval_authority is None and not autonomy.enabled
+            ):
+                from .provider_operations import delivery_operation_required
+
+                local_single_review = not delivery_operation_required(
+                    store, project, target.task_id, governance_profile=config.governance_profile,
+                )
             reviewer = Reviewer(
                 require_independent=require_independent_review,
                 review_pool=pool,
                 adverse_policy=config.adverse_review,
-                separate_roles=require_independent_review,
+                separate_roles=require_independent_review and not local_single_review,
+                local_single_review=local_single_review,
             )
             ordered_reviewers = [a.name for a in pool.order(store, REVIEW, review_eligible)[0]]
             chosen_review_provider = "dynamic-pool:" + ",".join(ordered_reviewers)
@@ -1425,7 +1421,7 @@ def _build_coordinator(
         integrator=integrator,
         target=target,
         require_independent_review=require_independent_review,
-        adverse_policy=config.adverse_review if require_independent_review else None,
+        adverse_policy=config.adverse_review if require_independent_review and not local_single_review else None,
         diagnosis_policy=_diagnosis_policy(config, project, {} if getattr(args, "dry_run", False) else adapter_by_name),
         budget_policy=BudgetPolicy.from_config(config.budgets),
         guard=guard,
@@ -2031,7 +2027,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
     def task_runner(*, retained_stage_only: bool = False):
         return subprocess_task_runner(
             project, integration_ref=staging_ref, live_acceptance=live_acceptance, scope_id=scope_id, providers=providers,
-            unattended=unattended, retained_stage_only=retained_stage_only,
+            unattended=unattended, retained_stage_only=retained_stage_only, local_integration=local,
         )
 
     return WaveHooks(
@@ -7039,6 +7035,7 @@ def build_parser() -> argparse.ArgumentParser:
     cont.add_argument("--task", dest="task", help="Run exactly one selected task id")
     cont.add_argument("--task-id", dest="task", help=argparse.SUPPRESS)
     cont.add_argument("--integration-ref", dest="integration_ref", help=argparse.SUPPRESS)  # survivor-wave PR mode: land on the staging ref
+    cont.add_argument("--local-integration", action="store_true", help=argparse.SUPPRESS)
     cont.add_argument("--live-acceptance", choices=(LIVE_ACCEPTANCE_SKIP_FAILED, LIVE_ACCEPTANCE_REQUIRED), help=argparse.SUPPRESS)
     cont.add_argument("--providers", help=argparse.SUPPRESS)
     cont.add_argument("--retained-stage-only", action="store_true", help=argparse.SUPPRESS)
