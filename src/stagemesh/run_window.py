@@ -1226,6 +1226,13 @@ def next_command(report: WindowReport, store: Store | None = None) -> str:
             + paths
             + " and revise the governing task/spec before rerunning"
         )
+    qualification = [t.task_id for t in actionable if t.stop_reason == "REFUSED:provider_qualification"]
+    if qualification:
+        return (
+            "provider qualification was refused for task(s) " + ", ".join(qualification)
+            + "; the next window refreshes it automatically when only the provider command changed. If it is refused again, "
+            "run: stagemesh provider-acceptance --live --provider <name>  # then inspect: stagemesh capacity"
+        )
     approvals = [t.task_id for t in actionable if t.stop_reason == "REFUSED:approval_missing"]
     if len(approvals) == 1:
         return (

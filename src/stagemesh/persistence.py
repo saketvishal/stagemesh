@@ -247,6 +247,7 @@ class Store:
                 payload TEXT NOT NULL,
                 created_at REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS audit_events_type_time ON audit_events(event_type, created_at);
             CREATE TABLE IF NOT EXISTS retry_attempts (
                 retry_event_id TEXT PRIMARY KEY REFERENCES audit_events(id),
                 task_id TEXT NOT NULL REFERENCES tasks(id),

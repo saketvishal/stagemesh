@@ -3259,7 +3259,10 @@ def command_continue(args: argparse.Namespace) -> int:
         try:
             progressed = coord.tick()
         except TargetSelectionError as exc:
-            print(f"target selection error: {exc}", file=sys.stderr)
+            if args.json:
+                print(json.dumps({"stop_reason": "REFUSED:target_selection", "message": f"target selection error: {exc}"}))
+            else:
+                print(f"target selection error: {exc}", file=sys.stderr)
             store.close()
             return 2
         count += progressed

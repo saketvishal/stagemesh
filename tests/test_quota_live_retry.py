@@ -10,6 +10,7 @@ from stagemesh.capacity import CapacityKind
 from stagemesh.execution import ExecutionResult
 from stagemesh.provider_acceptance import (
     LiveProviderSmokeResult,
+    _smoke_command_fingerprints,
     live_acceptance_status,
     live_provider_readiness,
     record_live_provider_acceptance,
@@ -44,7 +45,10 @@ def test_expired_quota_check_requires_fresh_probe_before_routing(tmp_path, monke
         probes = []
         def smoke(adapter, **kwargs):
             probes.append(adapter.name)
-            return _live_result(adapter.name, True)
+            return replace(
+                _live_result(adapter.name, True),
+                command_fingerprints=_smoke_command_fingerprints(adapter),
+            )
         monkeypatch.setattr("stagemesh.provider_acceptance.run_live_provider_smoke", smoke)
         refresh_expired_quota_checks(rig.store, rig.project, list(rig.pool.adapters.values()))
         refresh_expired_quota_checks(rig.store, rig.project, list(rig.pool.adapters.values()))

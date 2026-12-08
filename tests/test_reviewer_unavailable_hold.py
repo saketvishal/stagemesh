@@ -4,6 +4,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from stagemesh.block_kinds import (
     BlockKind,
     classify_block,
@@ -237,3 +239,56 @@ def test_independent_review_unavailable_still_blocks_and_does_not_pass(tmp_path:
     fingerprint = runtime_fingerprint(project)
     assert reenter_blocked_task(store, TASK, fingerprint) is None
     assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
+
+
+class _InfrastructureFailureReviewer:
+    """A reviewer whose only outcome is an infrastructure failure with a given reason, as providers.py produces many."""
+
+    separate_roles = False
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def review(self, store, task_id, candidate_sha, project, **_kwargs):
+        bound = contract_for_candidate(store, task_id, candidate_sha, project)
+        store.add_evidence(
+            task_id, candidate_sha, EvidenceKind.REVIEW, EvidenceStatus.CAPACITY,
+            {"review_infrastructure_failure": self.reason, "contract_hash": bound.digest},
+        )
+        return EvidenceStatus.CAPACITY
+
+
+@pytest.mark.parametrize("reason", [
+    "capability_unavailable: browser runtime missing",
+    "agy_settings_unavailable",
+    "review candidate checkout failed: detached HEAD",
+    "review object import failed: bad pack",
+    "review object validation failed: missing commit",
+])
+def test_an_unlisted_review_infrastructure_failure_blocks_with_its_real_reason(tmp_path: Path, reason: str):
+    rig = _setup_rig(tmp_path, review_pool_modes={"codex": "ok", "claude": "ok"}, require_independent=False)
+    coordinator, store = rig["coordinator"], rig["store"]
+    coordinator.tick()  # IMPLEMENT
+    coordinator.tick()  # VALIDATE
+    assert store.get_task(TASK)["stage"] == Stage.REVIEW
+    coordinator.reviewer = _InfrastructureFailureReviewer(reason)
+
+    coordinator.tick()
+
+    assert store.get_task(TASK)["status"] == TaskStatus.BLOCKED
+    block = classify_block(store, TASK)
+    assert block is not None and block.kind == BlockKind.RECOVERABLE_OPERATIONAL
+    assert reason in block.reason
+
+
+@pytest.mark.parametrize("reason", ["review object import timed out", "provider_permission_denied"])
+def test_retryable_or_fallback_review_failures_stay_open_instead_of_blocking(tmp_path: Path, reason: str):
+    rig = _setup_rig(tmp_path, review_pool_modes={"codex": "ok", "claude": "ok"}, require_independent=False)
+    coordinator, store = rig["coordinator"], rig["store"]
+    coordinator.tick()  # IMPLEMENT
+    coordinator.tick()  # VALIDATE
+    coordinator.reviewer = _InfrastructureFailureReviewer(reason)
+
+    coordinator.tick()
+
+    assert store.get_task(TASK)["status"] != TaskStatus.BLOCKED and store.get_task(TASK)["stage"] == Stage.REVIEW

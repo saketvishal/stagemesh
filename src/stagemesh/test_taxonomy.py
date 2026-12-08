@@ -154,6 +154,9 @@ TIER_ISOLATION_CONTRACTS: dict[TestTier, IsolationContract] = {
 # Explicit file classification: Every test file is mapped to exactly one tier.
 # Filenames are stored with forward slashes, relative to repo root.
 FILE_TIER_MAP: dict[str, TestTier] = {
+    "tests/test_canary.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_git_noninteractive.py": TestTier.COMPONENT_CONTRACT,
+    "tests/test_stop_taxonomy.py": TestTier.COMPONENT_CONTRACT,
     "tests/test_objective_attachment.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_objective_delivery.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_provider_operations.py": TestTier.INTEGRATION_PROCESS,
@@ -476,6 +479,7 @@ FILE_TEST_COUNTS: dict[str, int] = {
     "tests/test_bootstrap_stagemesh.py": 10,
     "tests/test_bounded_execution.py": 15,
     "tests/test_builtin_execution_ownership.py": 8,
+    "tests/test_canary.py": 4,
     "tests/test_canary_regression.py": 48,
     "tests/test_candidate_binding_hardening.py": 17,
     "tests/test_candidate_environments.py": 20,
@@ -525,6 +529,7 @@ FILE_TEST_COUNTS: dict[str, int] = {
     "tests/test_gate_timeout_diagnosis.py": 4,
     "tests/test_git_identity_policy.py": 41,
     "tests/test_git_init_encoding.py": 4,
+    "tests/test_git_noninteractive.py": 3,
     "tests/test_github_task_sources.py": 24,
     "tests/test_governance_profile.py": 14,
     "tests/test_grok_provider_command.py": 10,
@@ -622,6 +627,7 @@ FILE_TEST_COUNTS: dict[str, int] = {
     "tests/test_stage_dispatch_identity.py": 3,
     "tests/test_stagemesh_validation_profile.py": 6,
     "tests/test_step_progress.py": 4,
+    "tests/test_stop_taxonomy.py": 12,
     "tests/test_survivor_wave.py": 47,
     "tests/test_task_detail_api.py": 10,
     "tests/test_task_recovery.py": 66,
