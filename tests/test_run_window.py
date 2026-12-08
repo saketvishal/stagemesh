@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from stagemesh import readiness
 from stagemesh.autonomy.gitfacts import GitFacts
 from stagemesh.block_kinds import BlockKind, record_block
 from stagemesh.contract_binding import bind_task_contract
+from stagemesh.delivery_followup import follow_up_argv
 from stagemesh.diagnosis import TOOL_FAILURE_EVENT
 from stagemesh.domain import ExecutionKind, Stage
 from stagemesh.runtime_freshness import RuntimeFreshness
@@ -2080,6 +2082,24 @@ def test_step_cap_tasks_are_resumable_and_the_report_says_how_to_resume(tmp_path
     assert report.ok and report.tasks[0].resumable and report.next_command.startswith("stagemesh run-window")
     assert "--tasks 1" in report.next_command and "--no-advance-baselines" in report.next_command
     assert "--integration pr" in report.next_command and "--pr-only" in report.next_command
+
+
+def test_resume_commands_preserve_verification_concurrency_and_ci_mode(tmp_path: Path) -> None:
+    report, _store, rig, options = go(
+        tmp_path,
+        ["1"],
+        {"1": RunResult("MAX_STEPS", "stopped after 4 steps")},
+        tasks=["1"],
+        verification_concurrency=1,
+        ci_mode="batch",
+    )
+
+    parser = cli_module.build_parser()
+    resume = parser.parse_args(shlex.split(report.next_command, comments=True)[1:])
+    follow_up = parser.parse_args(follow_up_argv(rw._resume_argv(options), rig.project, "1", duration_seconds=60)[3:])
+
+    assert (resume.verification_concurrency, resume.ci_mode) == (1, "batch")
+    assert (follow_up.verification_concurrency, follow_up.ci_mode) == (1, "batch")
 
 
 def test_local_mode_does_not_prepare_staging_or_open_prs(tmp_path: Path) -> None:

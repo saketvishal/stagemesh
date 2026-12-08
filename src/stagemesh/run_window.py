@@ -1322,6 +1322,10 @@ def _resume_argv(options: WindowOptions) -> list[str]:
         str(options.max_tasks),
         "--integration",
         options.integration_mode,
+        "--verification-concurrency",
+        str(options.verification_concurrency),
+        "--ci-mode",
+        options.ci_mode,
     ]
     if options.tasks:
         argv.extend(("--tasks", ",".join(options.tasks)))
