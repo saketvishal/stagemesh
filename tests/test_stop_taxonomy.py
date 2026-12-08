@@ -47,3 +47,40 @@ def test_task_record_reports_the_stop_owner_only_for_stopped_tasks() -> None:
     stopped = TaskRecord(task_id="1", stop_reason="REFUSED:provider_qualification", outcome="open").to_dict()
     assert stopped["stop"]["owner"] == SYSTEM and stopped["stop"]["auto_recoverable"] is True
     assert "stop" not in TaskRecord(task_id="2", stop_reason="DONE", outcome="done").to_dict()
+
+
+def test_continue_json_reports_a_typed_target_selection_refusal(tmp_path: Path, monkeypatch, capsys) -> None:
+    import argparse
+    import json
+    import sys
+
+    import stagemesh.cli as cli_module
+    from stagemesh.coordinator import Coordinator, TargetSelectionError
+    from stagemesh.git import GitWorkspace
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    git = GitWorkspace(project)
+    git.init_if_needed()
+    (project / "a.txt").write_text("a\n", encoding="utf-8")
+    git.commit_all("base")
+    runtime = project / ".stagemesh"
+    runtime.mkdir()
+    (runtime / "backlog.json").write_text(json.dumps({"tasks": [{"id": "t1", "title": "t"}]}), encoding="utf-8")
+    first, second = tmp_path / "first.py", tmp_path / "second.py"
+    first.write_text("pass\n", encoding="utf-8")
+    second.write_text("pass\n", encoding="utf-8")
+    (runtime / "config.json").write_text(json.dumps({
+        "routing": {"mode": "STAGED", "pools": {"IMPLEMENT": ["codex"], "REVIEW": ["claude"]}},
+        "providers": {"codex": f'"{sys.executable}" "{first}"', "claude": f'"{sys.executable}" "{second}"'},
+    }), encoding="utf-8")
+
+    def refuse(self):
+        raise TargetSelectionError("no such task")
+
+    monkeypatch.setattr(Coordinator, "tick", refuse)
+    args = argparse.Namespace(project=str(project), once=True, json=True, provider=None, dry_run=False, task="t1")
+
+    assert cli_module.command_continue(args) == 2
+    envelope = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert envelope["stop_reason"] == "REFUSED:target_selection" and "no such task" in envelope["message"]
