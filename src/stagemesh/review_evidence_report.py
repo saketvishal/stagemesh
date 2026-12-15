@@ -343,6 +343,9 @@ def _distinct(
                         authorized_models.get(actor.provider) or authorized_models.get(prov_key) or ()
                         if authorized_models else ()
                     )
+                    if not allowed:
+                        _add(failures, "same_provider")
+                        continue
                     distinct, _ = models_are_distinct(
                         actor.requested_model,
                         actor.verified_effective_model,

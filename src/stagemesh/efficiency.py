@@ -1008,8 +1008,16 @@ def _recorded_role_matches(
 
 
 def _recorded_adverse_completion(
-    payload: dict[str, Any], adverse: dict[str, Any], normal: dict[str, Any], outcome: str,
+    payload: dict[str, Any],
+    adverse: dict[str, Any],
+    normal: dict[str, Any],
+    outcome: str,
+    *,
+    allow_same_provider_model_independence: bool = False,
+    model_aliases: dict[str, dict[str, str]] | None = None,
+    authorized_models: dict[str, tuple[str, ...]] | None = None,
 ) -> bool:
+    from .provider_models import models_are_distinct
     from .review import LEGACY_FAIL, VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, _complete_findings, _same_provider
 
     verdict = adverse.get("verdict")
@@ -1020,18 +1028,24 @@ def _recorded_adverse_completion(
             return False
     elif verdict not in (VERDICT_FAIL_WITH_FINDINGS, LEGACY_FAIL) or not _complete_findings(adverse.get("findings")):
         return False
-    from .provider_models import models_are_distinct
-
     same_provider = _same_provider(adverse["provider"], normal["provider"])
     if same_provider:
-        if payload.get("independence_basis") != "same_provider_distinct_verified_model":
+        if not allow_same_provider_model_independence or payload.get("independence_basis") != "same_provider_distinct_verified_model":
+            return False
+        prov = str(adverse["provider"])
+        prov_key = prov.casefold()
+        aliases = (model_aliases.get(prov) or model_aliases.get(prov_key)) if model_aliases else None
+        allowed = (authorized_models.get(prov) or authorized_models.get(prov_key) or ()) if authorized_models else ()
+        if not allowed:
             return False
         distinct, _ = models_are_distinct(
             normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None,
             normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None,
             adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None,
             adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None,
+            aliases=aliases,
             require_verified_effective=True,
+            authorized_models=allowed,
         )
         if not distinct:
             return False
@@ -1057,8 +1071,26 @@ def _recorded_review_implementation(
 
 
 def _recorded_review_pairs(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
-    from .exact_delivery import _unique_object
+    from .config import ConfigValidationError, load_config
+    from .exact_delivery import _unique_object, project_root
     from .review import ROLE_ADVERSE, ROLE_NORMAL, VERDICT_PASS
+
+    allow_same_provider_models = False
+    model_aliases: dict[str, dict[str, str]] | None = None
+    authorized_models: dict[str, tuple[str, ...]] | None = None
+    root = project_root(store, None)
+    if root is not None:
+        try:
+            cfg = load_config(root, detect_remote=False)
+            allow_same_provider_models = cfg.allow_same_provider_model_independence
+            if allow_same_provider_models:
+                model_aliases = {name: spec.alias_map() for name, spec in cfg.provider_specs.items()}
+                authorized_models = {
+                    name: tuple(dict.fromkeys([*spec.models, *(m for _, ms in spec.role_models for m in ms)]))
+                    for name, spec in cfg.provider_specs.items()
+                }
+        except (ConfigValidationError, OSError, ValueError):
+            allow_same_provider_models = False
 
     normal_records = {}
     completed = {}
@@ -1094,7 +1126,12 @@ def _recorded_review_pairs(store: Store, task_id: str, since: float, until: floa
             expected_execution = "SUCCEEDED" if row["status"] == "PASSED" else "FAILED"
             if (isinstance(proof_id, str) and normal_records.get(proof_id) == (scope, normal, implementation)
                 and _recorded_role_matches(store, task_id, scope, ROLE_ADVERSE, adverse, expected_execution)
-                and _recorded_adverse_completion(payload, adverse, normal, row["status"])
+                and _recorded_adverse_completion(
+                    payload, adverse, normal, row["status"],
+                    allow_same_provider_model_independence=allow_same_provider_models,
+                    model_aliases=model_aliases,
+                    authorized_models=authorized_models,
+                )
                 and _recorded_review_implementation(store, task_id, scope[0], implementation, normal, adverse)):
                 completion = adverse["execution_id"]
                 if completion in observed_completions or completion in normal_records:

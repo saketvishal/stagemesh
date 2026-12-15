@@ -845,12 +845,13 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     })
     assert extract_verified_effective_model(empty_stop) is None
 
-    # Suppressed raw model field must NOT be bypassed by modelUsage fallback
-    suppressed = json.dumps({
-        "type": "result", "result": "ok", "model": "bad/secret/path",
-        "usage": {"input_tokens": 1}, "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
+    # Explicit provenance denying model identity must NOT be bypassed by modelUsage
+    denied_prov = json.dumps({
+        "type": "result", "result": "ok",
+        "usage": {"input_tokens": 1, "provenance": {"model": "unverified"}},
+        "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
     })
-    assert extract_verified_effective_model(suppressed) is None
+    assert extract_verified_effective_model(denied_prov) is None
 
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
@@ -896,7 +897,12 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         adverse_payload = payloads[-1]
         normal_role = adverse_payload["review_roles"]["normal"]
         adverse_role = adverse_payload["review_roles"]["adverse"]
-        assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is True
+        assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is False
+        assert _recorded_adverse_completion(
+            adverse_payload, adverse_role, normal_role, "PASSED",
+            allow_same_provider_model_independence=True,
+            authorized_models={"solo": ("model-impl", "model-normal", "model-adverse")},
+        ) is True
 
         impl_id = implementation_identity(store, "task-d2", res.candidate_sha)
         assert impl_id is not None
@@ -959,6 +965,22 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
             signing_key=key,
         )
         assert rejected.accepted is False and "same_provider" in rejected.failures
+
+        # Opt-in without an authorized_models allowlist must still fail closed
+        no_allowlist = verify_review_evidence(
+            envelope,
+            approved_requirement=REQUIREMENT_ADVERSE,
+            expected_repository="acme/demo",
+            expected_task_id="task-d2",
+            expected_head_sha=res.candidate_sha,
+            expected_candidate_sha=res.candidate_sha,
+            expected_contract_hash=contract_hash,
+            expected_baseline_sha=baseline,
+            expected_policy_digest=adverse_payload["adverse_policy_digest"],
+            signing_key=key,
+            allow_same_provider_model_independence=True,
+        )
+        assert no_allowlist.accepted is False and "same_provider" in no_allowlist.failures
 
         # Explicitly authorized policy with authorized models accepts distinct verified models
         report = verify_review_evidence(

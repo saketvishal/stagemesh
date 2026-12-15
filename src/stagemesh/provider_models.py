@@ -417,6 +417,22 @@ def _has_raw_model_field(envelope: Mapping[str, object]) -> bool:
     return any(k in envelope for k in ("model", "model_id"))
 
 
+def _model_provenance_denied(envelope: Mapping[str, object]) -> bool:
+    """Return True when the envelope or usage block explicitly marks model identity unavailable/unverified."""
+    usage = envelope.get("usage")
+    if isinstance(usage, dict) and usage.get("reported") is False:
+        return True
+    for container in (envelope, usage):
+        if not isinstance(container, dict):
+            continue
+        prov = container.get("provenance")
+        if isinstance(prov, dict) and "model" in prov:
+            val = prov["model"]
+            if val is False or val is None or (isinstance(val, str) and val.strip().casefold() != "provider"):
+                return True
+    return False
+
+
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
@@ -431,6 +447,8 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
         return None
     models: list[str] = []
     for env in envelopes:
+        if _model_provenance_denied(env):
+            return None
         usage = _usage_from(env.get("usage"), env)
         usage_model = safe_model_id(usage.model) if (usage is not None and usage.model) else None
         if _has_raw_model_field(env) and usage_model is None:
