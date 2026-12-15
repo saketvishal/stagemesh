@@ -876,6 +876,10 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     )
     assert extract_verified_effective_model(denied_null_usage) is None
 
+    # Unhashable type field (list/dict) with or without usage must fail closed without TypeError
+    assert extract_verified_effective_model(json.dumps({"type": ["result"], "usage": {"input_tokens": 1}})) is None
+    assert extract_verified_effective_model(json.dumps({"type": {"nested": 1}, "usage": None})) is None
+
     # Explicit null provenance must fail closed; scalar PROVIDER_REPORTED with top-level model succeeds
     null_prov = json.dumps({
         "type": "result", "result": "ok",
@@ -943,6 +947,12 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
 
         impl_id = implementation_identity(store, "task-d2", res.candidate_sha)
         assert impl_id is not None
+        solo_policy = {
+            "allow_same_provider_model_independence": True,
+            "provider": "solo",
+            "authorized_models": ["model-impl", "model-normal", "model-adverse"],
+            "model_aliases": {},
+        }
         doc = {
             "schema": SCHEMA,
             "repository": "acme/demo",
@@ -960,6 +970,7 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
                 "execution_id": impl_id["execution_ids"][0],
                 "requested_model": impl_id["requested_model"],
                 "verified_effective_model": impl_id["verified_effective_model"],
+                "model_policy": solo_policy,
             },
             "reviews": {
                 "normal": {
@@ -969,6 +980,7 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
                     "execution_id": normal_role["execution_id"],
                     "requested_model": normal_role["requested_model"],
                     "verified_effective_model": normal_role["verified_effective_model"],
+                    "model_policy": normal_role["model_policy"],
                     "verdict": "PASS",
                     "findings": [],
                     "completed": True,
@@ -980,6 +992,7 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
                     "execution_id": adverse_role["execution_id"],
                     "requested_model": adverse_role["requested_model"],
                     "verified_effective_model": adverse_role["verified_effective_model"],
+                    "model_policy": adverse_role["model_policy"],
                     "verdict": "PASS",
                     "findings": [],
                     "completed": True,

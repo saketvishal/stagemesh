@@ -409,7 +409,8 @@ def _provenance_allows_model(prov: object) -> bool:
 def _is_provider_telemetry_envelope(obj: object) -> bool:
     if not isinstance(obj, dict) or not isinstance(obj.get("usage"), dict):
         return False
-    if obj.get("type") in {"result", "turn.completed"}:
+    event_type = obj.get("type")
+    if isinstance(event_type, str) and event_type in {"result", "turn.completed"}:
         return True
     # Headless CLI JSON result envelopes (e.g. grok --output-format json) carry non-empty stopReason + sessionId/requestId + modelUsage.
     has_stop = _nonempty_str(obj.get("stopReason")) or _nonempty_str(obj.get("stop_reason"))

@@ -540,7 +540,7 @@ def same_provider_role_pair_verified(
     Always enforces the frozen per-role `model_policy` recorded at execution time; never allows callers to
     retroactively authorize a pair lacking frozen policy evidence, and evaluates both roles' policies independently.
     """
-    from .provider_models import models_are_distinct
+    from .provider_models import canonical_model_id, models_are_distinct
 
     provider = str(adverse.get("provider") or "")
     if not _same_provider(str(normal.get("provider") or ""), provider):
@@ -571,7 +571,21 @@ def same_provider_role_pair_verified(
         require_verified_effective=True,
         authorized_models=adverse_allowed,
     )
-    return ok_adverse
+    if not ok_adverse:
+        return False
+    # Also ensure each role's own resolved canonical model (under its own frozen policy) does not collide with the other's.
+    own_norm_eff = canonical_model_id(norm_eff, normal_aliases)
+    own_adv_eff = canonical_model_id(adv_eff, adverse_aliases)
+    own_norm_req = canonical_model_id(norm_req, normal_aliases)
+    own_adv_req = canonical_model_id(adv_req, adverse_aliases)
+    if None in (own_norm_eff, own_adv_eff, own_norm_req, own_adv_req):
+        return False
+    return (
+        own_norm_eff != own_adv_eff
+        and own_norm_req != own_adv_req
+        and own_norm_eff != own_adv_req
+        and own_adv_eff != own_norm_req
+    )
 
 
 def adverse_outcome(adverse: dict[str, object], policy: AdverseReviewPolicy) -> str:
