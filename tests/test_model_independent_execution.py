@@ -946,13 +946,7 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_without_policy, "PASSED") is False
 
         impl_id = implementation_identity(store, "task-d2", res.candidate_sha)
-        assert impl_id is not None
-        solo_policy = {
-            "allow_same_provider_model_independence": True,
-            "provider": "solo",
-            "authorized_models": ["model-impl", "model-normal", "model-adverse"],
-            "model_aliases": {},
-        }
+        assert impl_id is not None and isinstance(impl_id.get("model_policy"), dict)
         doc = {
             "schema": SCHEMA,
             "repository": "acme/demo",
@@ -970,7 +964,7 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
                 "execution_id": impl_id["execution_ids"][0],
                 "requested_model": impl_id["requested_model"],
                 "verified_effective_model": impl_id["verified_effective_model"],
-                "model_policy": solo_policy,
+                "model_policy": impl_id["model_policy"],
             },
             "reviews": {
                 "normal": {

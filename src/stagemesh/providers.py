@@ -928,10 +928,26 @@ class RuntimeCommandAdapter:
             from .provider_authorization import pinned_model
             from .provider_models import extract_verified_effective_model
 
+            impl_model_policy: dict[str, object] | None = None
+            auth_models = list(dict.fromkeys([*self.models, *(m for _, ms in self.role_models for m in ms)]))
+            if auth_models:
+                from .config import ConfigValidationError, load_config
+                try:
+                    proj_cfg = load_config(project, detect_remote=False)
+                    if proj_cfg.allow_same_provider_model_independence:
+                        impl_model_policy = {
+                            "allow_same_provider_model_independence": True,
+                            "provider": self.name,
+                            "authorized_models": auth_models,
+                            "model_aliases": self.alias_map(),
+                        }
+                except (ConfigValidationError, OSError, ValueError):
+                    impl_model_policy = None
             impl_model_identity = attach_model_evidence(
                 command_identity,
                 requested_model=pinned_model(command),
                 verified_effective_model=extract_verified_effective_model(stdout, stderr),
+                model_policy=impl_model_policy,
             )
             store.add_candidate(task_id, sha, self.name, durable_handoff=True)
             record_implementation_identity(store, task_id, sha, execution_id, impl_model_identity)
