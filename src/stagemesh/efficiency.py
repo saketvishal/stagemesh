@@ -1012,10 +1012,6 @@ def _recorded_adverse_completion(
     adverse: dict[str, Any],
     normal: dict[str, Any],
     outcome: str,
-    *,
-    allow_same_provider_model_independence: bool = False,
-    model_aliases: dict[str, dict[str, str]] | None = None,
-    authorized_models: dict[str, tuple[str, ...]] | None = None,
 ) -> bool:
     from .review import (
         LEGACY_FAIL,
@@ -1035,14 +1031,7 @@ def _recorded_adverse_completion(
     elif verdict not in (VERDICT_FAIL_WITH_FINDINGS, LEGACY_FAIL) or not _complete_findings(adverse.get("findings")):
         return False
     same_provider = _same_provider(adverse["provider"], normal["provider"])
-    if same_provider and not same_provider_role_pair_verified(
-        normal,
-        adverse,
-        payload,
-        allow_same_provider_model_independence=allow_same_provider_model_independence,
-        model_aliases=model_aliases,
-        authorized_models=authorized_models,
-    ):
+    if same_provider and not same_provider_role_pair_verified(normal, adverse, payload):
         return False
     return (
         adverse["execution_id"] != normal["execution_id"]

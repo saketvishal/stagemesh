@@ -534,48 +534,44 @@ def same_provider_role_pair_verified(
     normal: Mapping[str, object],
     adverse: Mapping[str, object],
     payload: Mapping[str, object] | None = None,
-    *,
-    allow_same_provider_model_independence: bool = False,
-    model_aliases: Mapping[str, Mapping[str, str]] | None = None,
-    authorized_models: Mapping[str, Sequence[str]] | None = None,
 ) -> bool:
-    """Shared verification for same-provider normal+adverse pairs used by both adverse_gate and efficiency."""
+    """Shared verification for same-provider normal+adverse pairs used by both adverse_gate and efficiency.
+
+    Always enforces the frozen per-role `model_policy` recorded at execution time; never allows callers to
+    retroactively authorize a pair lacking frozen policy evidence, and evaluates both roles' policies independently.
+    """
     from .provider_models import models_are_distinct
 
     provider = str(adverse.get("provider") or "")
     if not _same_provider(str(normal.get("provider") or ""), provider):
         return True
-    if allow_same_provider_model_independence:
-        prov_key = provider.casefold()
-        aliases = dict(model_aliases.get(provider) or model_aliases.get(prov_key) or {}) if model_aliases else {}
-        allowed = tuple(authorized_models.get(provider) or authorized_models.get(prov_key) or ()) if authorized_models else ()
-        if not allowed:
-            return False
-    else:
-        if payload is None or payload.get("adverse_role_independence_basis") != "same_provider_distinct_verified_model":
-            return False
-        normal_pol = _valid_role_model_policy(normal.get("model_policy"), provider)
-        adverse_pol = _valid_role_model_policy(adverse.get("model_policy"), provider)
-        if normal_pol is None or adverse_pol is None:
-            return False
-        normal_allowed, normal_aliases = normal_pol
-        adverse_allowed, adverse_aliases = adverse_pol
-        # Both roles must authorize their respective effective models under the policy in force when each role ran.
-        common_allowed = tuple(m for m in normal_allowed if m in set(adverse_allowed))
-        if not common_allowed:
-            return False
-        aliases = {**normal_aliases, **adverse_aliases}
-        allowed = common_allowed
-    distinct, _ = models_are_distinct(
-        normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None,
-        normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None,
-        adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None,
-        adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None,
-        aliases=aliases,
+    if payload is None or payload.get("adverse_role_independence_basis") != "same_provider_distinct_verified_model":
+        return False
+    normal_pol = _valid_role_model_policy(normal.get("model_policy"), provider)
+    adverse_pol = _valid_role_model_policy(adverse.get("model_policy"), provider)
+    if normal_pol is None or adverse_pol is None:
+        return False
+    normal_allowed, normal_aliases = normal_pol
+    adverse_allowed, adverse_aliases = adverse_pol
+    norm_req = normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None
+    norm_eff = normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None
+    adv_req = adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None
+    adv_eff = adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None
+    ok_normal, _ = models_are_distinct(
+        norm_req, norm_eff, adv_req, adv_eff,
+        aliases=normal_aliases,
         require_verified_effective=True,
-        authorized_models=allowed,
+        authorized_models=normal_allowed,
     )
-    return distinct
+    if not ok_normal:
+        return False
+    ok_adverse, _ = models_are_distinct(
+        norm_req, norm_eff, adv_req, adv_eff,
+        aliases=adverse_aliases,
+        require_verified_effective=True,
+        authorized_models=adverse_allowed,
+    )
+    return ok_adverse
 
 
 def adverse_outcome(adverse: dict[str, object], policy: AdverseReviewPolicy) -> str:

@@ -472,7 +472,8 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     objects = _json_objects(stdout)
     # Any typed turn/result event that denies model provenance invalidates the entire execution.
     for obj in objects:
-        if isinstance(obj, dict) and obj.get("type") in {"result", "turn.completed"} and _model_provenance_denied(obj):
+        event_type = obj.get("type") if isinstance(obj, dict) else None
+        if isinstance(event_type, str) and event_type in {"result", "turn.completed"} and _model_provenance_denied(obj):
             return None
     envelopes = [o for o in objects if _is_provider_telemetry_envelope(o)]
     if not envelopes:
