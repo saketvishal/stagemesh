@@ -941,6 +941,14 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         # Frozen per-role policies allow valid pair and adverse_gate; stripping normal role policy fails closed
         from stagemesh.review import adverse_gate
         assert adverse_gate(store, "task-d2", res.candidate_sha, bound.digest, reviewer.adverse_policy).allowed is True
+        assert independent_review_verified(adverse_payload) is True
+        assert isinstance(adverse_payload["implementation_command_identity"].get("model_policy"), dict)
+        assert isinstance(adverse_payload["review_command_identity"].get("model_policy"), dict)
+        # Stripping frozen model_policy from implementer or reviewer identity must fail closed
+        impl_no_pol = {k: v for k, v in adverse_payload["implementation_command_identity"].items() if k != "model_policy"}
+        rev_no_pol = {k: v for k, v in adverse_payload["review_command_identity"].items() if k != "model_policy"}
+        assert independent_review_verified({**adverse_payload, "implementation_command_identity": impl_no_pol}) is False
+        assert independent_review_verified({**adverse_payload, "review_command_identity": rev_no_pol}) is False
         assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is True
         normal_without_policy = {k: v for k, v in normal_role.items() if k != "model_policy"}
         assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_without_policy, "PASSED") is False
@@ -1111,3 +1119,54 @@ def test_defect_4_non_governed_planning_with_provider_models_uses_model_pool(tmp
         calls = _read_calls(log_file)
         assert any(c["stub"] == "prov_a" and c["model"] == "alpha-good" for c in calls)
         assert any(c["stub"] == "prov_b" and c["model"] == "beta-good" for c in calls)
+
+
+def test_defect_2_retroactive_same_provider_policy_cannot_authorize_prior_candidate(tmp_path: Path) -> None:
+    """A candidate implemented when allow_same_provider_model_independence=False cannot be accepted
+    by a later same-provider review after the policy is toggled on."""
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_off = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": False,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "providers": {
+            "solo": {"command": _cmd(stub_solo), "models": ["model-impl", "model-review"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_off)
+    with closing(store):
+        _create_task(store, project, "task-retro", baseline)
+        cfg_off = load_config(project, detect_remote=False)
+        adapters_off = adapters_from_config(cfg_off, unattended=True)
+        pool_off = ProviderPool(
+            adapters_off, configured_stage_pools(cfg_off, adapters_off), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=False,
+        )
+        res = PooledExecutor(pool_off).run(store, "task-retro", None, project)
+        assert res.status is ExecutionStatus.SUCCEEDED and res.candidate_sha is not None
+        impl_id = implementation_identity(store, "task-retro", res.candidate_sha)
+        assert impl_id is not None and "model_policy" not in impl_id
+
+        # Now toggle allow_same_provider_model_independence=True and attempt same-provider review
+        config_on = {
+            **config_off,
+            "routing": {**config_off["routing"], "allow_same_provider_model_independence": True},
+        }
+        (project / ".stagemesh" / "config.json").write_text(json.dumps(config_on), encoding="utf-8")
+        cfg_on = load_config(project, detect_remote=False)
+        adapters_on = adapters_from_config(cfg_on, unattended=True)
+        pool_on = ProviderPool(
+            adapters_on, configured_stage_pools(cfg_on, adapters_on), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        reviewer = Reviewer(review_pool=pool_on, require_independent=True)
+        status = reviewer.review(store, "task-retro", res.candidate_sha, project)
+        assert status is EvidenceStatus.CAPACITY
+        bound = contract_for_candidate(store, "task-retro", res.candidate_sha, project)
+        assert store.bound_evidence_payloads("task-retro", res.candidate_sha, EvidenceKind.REVIEW, bound.digest) == []

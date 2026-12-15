@@ -5,6 +5,7 @@ import inspect
 import json
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -499,9 +500,10 @@ def _review_pair_verified(
         return False
     if set(normal["alias_digests"]) & set(adverse["alias_digests"]):
         return False
-    if _same_provider(str(normal.get("provider", "")), str(adverse.get("provider", ""))):
-        if not same_provider_role_pair_verified(normal, adverse, payload):
-            return False
+    if _same_provider(str(normal.get("provider", "")), str(adverse.get("provider", ""))) and not same_provider_role_pair_verified(
+        normal, adverse, payload
+    ):
+        return False
     if validate_role_evidence(roles, candidate_sha=candidate_sha, policy=policy,
                               implementer={**frozen, "command": payload["implementer_command"]}):
         return False
@@ -917,20 +919,68 @@ def _independent_commands(
         if set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"]):
             return False
         if _same_provider(implementer, reviewer) and require_verified_model_for_same_provider:
+            from .provider_models import canonical_model_id
+
+            impl_pol = _valid_role_model_policy(implementation_identity.get("model_policy"), implementer)
+            rev_pol = _valid_role_model_policy(review_identity.get("model_policy"), reviewer)
+            if impl_pol is None or rev_pol is None:
+                return False
+            impl_allowed, impl_aliases = impl_pol
+            rev_allowed, rev_aliases = rev_pol
             impl_req = implementation_identity.get("requested_model")
             impl_eff = implementation_identity.get("verified_effective_model")
             rev_req = review_identity.get("requested_model")
             rev_eff = review_identity.get("verified_effective_model")
-            distinct, _ = models_are_distinct(
-                impl_req if isinstance(impl_req, str) else None,
-                impl_eff if isinstance(impl_eff, str) else None,
-                rev_req if isinstance(rev_req, str) else None,
-                rev_eff if isinstance(rev_eff, str) else None,
-                aliases=aliases,
+            impl_req_s = impl_req if isinstance(impl_req, str) else None
+            impl_eff_s = impl_eff if isinstance(impl_eff, str) else None
+            rev_req_s = rev_req if isinstance(rev_req, str) else None
+            rev_eff_s = rev_eff if isinstance(rev_eff, str) else None
+            ok_impl, _ = models_are_distinct(
+                impl_req_s,
+                impl_eff_s,
+                rev_req_s,
+                rev_eff_s,
+                aliases=impl_aliases,
                 require_verified_effective=True,
-                authorized_models=authorized_models,
+                authorized_models=impl_allowed,
             )
-            return distinct
+            if not ok_impl:
+                return False
+            ok_rev, _ = models_are_distinct(
+                impl_req_s,
+                impl_eff_s,
+                rev_req_s,
+                rev_eff_s,
+                aliases=rev_aliases,
+                require_verified_effective=True,
+                authorized_models=rev_allowed,
+            )
+            if not ok_rev:
+                return False
+            if authorized_models:
+                ok_live, _ = models_are_distinct(
+                    impl_req_s,
+                    impl_eff_s,
+                    rev_req_s,
+                    rev_eff_s,
+                    aliases=aliases,
+                    require_verified_effective=True,
+                    authorized_models=authorized_models,
+                )
+                if not ok_live:
+                    return False
+            own_impl_eff = canonical_model_id(impl_eff_s, impl_aliases)
+            own_rev_eff = canonical_model_id(rev_eff_s, rev_aliases)
+            own_impl_req = canonical_model_id(impl_req_s, impl_aliases)
+            own_rev_req = canonical_model_id(rev_req_s, rev_aliases)
+            if None in (own_impl_eff, own_rev_eff, own_impl_req, own_rev_req):
+                return False
+            return (
+                own_impl_eff != own_rev_eff
+                and own_impl_req != own_rev_req
+                and own_impl_eff != own_rev_req
+                and own_rev_eff != own_impl_req
+            )
         return True
     return not _same_provider(implementer, reviewer)
 
@@ -1135,6 +1185,9 @@ class Reviewer:
                 review_payload["local_single_review"] = True
             role_findings: list[dict[str, str]] = []
             final_identity: dict | None = None
+            provider_aliases: dict[str, str] = {}
+            authorized_models: tuple[str, ...] = ()
+            model_routing_active = False
             reviewer_candidates = _reviewer_candidates(adapter, considered, reviewer_provider)
             approval = check_accountable_approval(
                 store, project, task_id, BOUNDARY_REVIEW, candidate_sha=candidate_sha, reviewers=reviewer_candidates
@@ -1465,7 +1518,14 @@ class Reviewer:
                     if frozen_implementer is not None and final_identity is not None:
                         impl_id_payload = {
                             key: frozen_implementer[key]
-                            for key in ("provider", "command_digest", "alias_digests", "requested_model", "verified_effective_model")
+                            for key in (
+                                "provider",
+                                "command_digest",
+                                "alias_digests",
+                                "requested_model",
+                                "verified_effective_model",
+                                "model_policy",
+                            )
                             if key in frozen_implementer
                         }
                         review_payload["implementation_command_identity"] = impl_id_payload
@@ -1588,6 +1648,12 @@ class Reviewer:
                                 "authorized_models": list(authorized_models),
                                 "model_aliases": dict(provider_aliases),
                             }
+                            if not same_provider_role_pair_verified(normal_role, adverse_role, review_payload):
+                                review_payload.pop("adverse_role_independence_basis", None)
+                                review_payload.pop("adverse_role_model_policy", None)
+                                errors = [*errors, "adverse_role_not_independent:frozen_role_policy_mismatch"]
+                        else:
+                            errors = [*errors, "adverse_role_not_independent:same_provider_policy_disabled"]
                     elif isinstance(normal_role, dict) and isinstance(adverse_role, dict):
                         review_payload["adverse_role_independence_basis"] = "independent_provider"
                     if errors:

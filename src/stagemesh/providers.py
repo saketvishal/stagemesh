@@ -1303,11 +1303,23 @@ class RuntimeCommandAdapter:
             from .provider_authorization import pinned_model
             from .provider_models import extract_verified_effective_model
 
+            auth_models = list(dict.fromkeys([*self.models, *(m for _, ms in self.role_models for m in ms)]))
+            rev_model_policy: dict[str, object] | None = (
+                {
+                    "allow_same_provider_model_independence": True,
+                    "provider": self.name,
+                    "authorized_models": auth_models,
+                    "model_aliases": self.alias_map(),
+                }
+                if (self.allow_same_provider_model_independence and auth_models)
+                else None
+            )
             note_review_identity(
                 attach_model_evidence(
                     command_identity,
                     requested_model=pinned_model(command),
                     verified_effective_model=extract_verified_effective_model(stdout, stderr),
+                    model_policy=rev_model_policy,
                 )
             )
             note_call_usage(extract_usage(stdout, stderr))  # the caller records the call (it owns the store and the purpose)
