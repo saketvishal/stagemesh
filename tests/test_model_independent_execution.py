@@ -868,13 +868,27 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     })
     assert extract_verified_effective_model(positive_prov) == "claude-sonnet-5"
 
-    # Denied turn.completed followed by valid result must still fail closed
-    denied_then_valid = (
-        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}, "provenance": {"model": "UNKNOWN"}})
+    # Denied turn.completed with null/missing usage followed by valid result must still fail closed
+    denied_null_usage = (
+        json.dumps({"type": "turn.completed", "usage": None, "provenance": {"model": "UNKNOWN"}})
         + "\n"
         + json.dumps({"type": "result", "result": "ok", "usage": {"input_tokens": 2, "model": "claude-sonnet-5"}, "provenance": "PROVIDER_REPORTED"})
     )
-    assert extract_verified_effective_model(denied_then_valid) is None
+    assert extract_verified_effective_model(denied_null_usage) is None
+
+    # Explicit null provenance must fail closed; scalar PROVIDER_REPORTED with top-level model succeeds
+    null_prov = json.dumps({
+        "type": "result", "result": "ok",
+        "usage": {"input_tokens": 1, "provenance": None},
+        "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
+    })
+    assert extract_verified_effective_model(null_prov) is None
+
+    top_level_model = json.dumps({
+        "type": "result", "result": "ok", "model": "claude-sonnet-5",
+        "usage": {"input_tokens": 1}, "provenance": "PROVIDER_REPORTED",
+    })
+    assert extract_verified_effective_model(top_level_model) == "claude-sonnet-5"
 
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
@@ -920,10 +934,12 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         adverse_payload = payloads[-1]
         normal_role = adverse_payload["review_roles"]["normal"]
         adverse_role = adverse_payload["review_roles"]["adverse"]
-        # Frozen policy on payload allows valid pair; stripping frozen policy fails closed
+        # Frozen per-role policies allow valid pair and adverse_gate; stripping normal role policy fails closed
+        from stagemesh.review import adverse_gate
+        assert adverse_gate(store, "task-d2", res.candidate_sha, bound.digest, reviewer.adverse_policy).allowed is True
         assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is True
-        without_policy = {k: v for k, v in adverse_payload.items() if k != "adverse_role_model_policy"}
-        assert _recorded_adverse_completion(without_policy, adverse_role, normal_role, "PASSED") is False
+        normal_without_policy = {k: v for k, v in normal_role.items() if k != "model_policy"}
+        assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_without_policy, "PASSED") is False
 
         impl_id = implementation_identity(store, "task-d2", res.candidate_sha)
         assert impl_id is not None

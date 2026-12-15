@@ -395,8 +395,7 @@ _POSITIVE_PROVENANCE = frozenset({"provider", "provider_reported"})
 
 
 def _provenance_allows_model(prov: object) -> bool:
-    if prov is None:
-        return True
+    """When a `provenance` key is present, it must positively substantiate model identity (null fails closed)."""
     if isinstance(prov, str):
         return prov.strip().casefold() in _POSITIVE_PROVENANCE
     if isinstance(prov, dict):
@@ -431,7 +430,7 @@ def _has_raw_model_field(envelope: Mapping[str, object]) -> bool:
 
 
 def _model_provenance_denied(envelope: Mapping[str, object]) -> bool:
-    """Return True when the envelope or usage block denies or fails to substantiate model provenance."""
+    """Return True when the envelope or usage block denies, nullifies, or fails to substantiate model provenance."""
     usage = envelope.get("usage")
     if isinstance(usage, dict) and usage.get("reported") is False:
         return True
@@ -441,15 +440,40 @@ def _model_provenance_denied(envelope: Mapping[str, object]) -> bool:
     return False
 
 
+def _envelope_raw_model(envelope: Mapping[str, object]) -> str | None:
+    """Read a consistent model ID from usage/envelope only after provenance has been validated."""
+    usage = envelope.get("usage")
+    found: list[str] = []
+    for container in (usage, envelope):
+        if not isinstance(container, dict):
+            continue
+        for key in ("model", "model_id"):
+            if key in container:
+                val = container.get(key)
+                if not isinstance(val, str):
+                    return None
+                safe = safe_model_id(val)
+                if safe is None:
+                    return None
+                found.append(safe)
+    if not found:
+        return None
+    unique = {m.casefold() for m in found}
+    return found[0] if len(unique) == 1 else None
+
+
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
-    Supports both `usage.model` and single-model `modelUsage` maps (used by Claude and Grok JSON envelopes).
-    Never lets `modelUsage` override a suppressed/untrusted `usage.model` attestation or a denied turn.
+    Checks denial across ALL typed `result`/`turn.completed` events (even with null/missing usage) before extraction.
     """
-    from .efficiency import _json_objects, _usage_from
+    from .efficiency import _json_objects
 
     objects = _json_objects(stdout)
+    # Any typed turn/result event that denies model provenance invalidates the entire execution.
+    for obj in objects:
+        if isinstance(obj, dict) and obj.get("type") in {"result", "turn.completed"} and _model_provenance_denied(obj):
+            return None
     envelopes = [o for o in objects if _is_provider_telemetry_envelope(o)]
     if not envelopes:
         return None
@@ -457,10 +481,10 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     for env in envelopes:
         if _model_provenance_denied(env):
             return None
-        usage = _usage_from(env.get("usage"), env)
-        usage_model = safe_model_id(usage.model) if (usage is not None and usage.model) else None
-        if _has_raw_model_field(env) and usage_model is None:
-            return None  # raw model field was suppressed by provenance/conflict check; never fall back to modelUsage
+        raw_present = _has_raw_model_field(env)
+        usage_model = _envelope_raw_model(env) if raw_present else None
+        if raw_present and usage_model is None:
+            return None  # malformed/conflicting raw model field fails closed
         model_usage_present = "modelUsage" in env
         mu_model = _model_usage_single_model(env) if model_usage_present else None
         if model_usage_present and mu_model is None:

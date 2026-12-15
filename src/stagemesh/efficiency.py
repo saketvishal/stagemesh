@@ -1017,8 +1017,14 @@ def _recorded_adverse_completion(
     model_aliases: dict[str, dict[str, str]] | None = None,
     authorized_models: dict[str, tuple[str, ...]] | None = None,
 ) -> bool:
-    from .provider_models import models_are_distinct
-    from .review import LEGACY_FAIL, VERDICT_FAIL_WITH_FINDINGS, VERDICT_PASS, _complete_findings, _same_provider
+    from .review import (
+        LEGACY_FAIL,
+        VERDICT_FAIL_WITH_FINDINGS,
+        VERDICT_PASS,
+        _complete_findings,
+        _same_provider,
+        same_provider_role_pair_verified,
+    )
 
     verdict = adverse.get("verdict")
     if adverse.get("provider") != payload.get("review_provider") or verdict != payload.get("review_verdict"):
@@ -1029,42 +1035,15 @@ def _recorded_adverse_completion(
     elif verdict not in (VERDICT_FAIL_WITH_FINDINGS, LEGACY_FAIL) or not _complete_findings(adverse.get("findings")):
         return False
     same_provider = _same_provider(adverse["provider"], normal["provider"])
-    if same_provider:
-        policy = payload.get("adverse_role_model_policy")
-        frozen_allow = (
-            payload.get("adverse_role_independence_basis") == "same_provider_distinct_verified_model"
-            and isinstance(policy, dict)
-            and policy.get("allow_same_provider_model_independence") is True
-            and isinstance(policy.get("provider"), str)
-            and _same_provider(policy["provider"], str(adverse["provider"]))
-            and isinstance(policy.get("authorized_models"), list)
-            and bool(policy["authorized_models"])
-            and all(isinstance(m, str) and m for m in policy["authorized_models"])
-        )
-        if allow_same_provider_model_independence:
-            prov = str(adverse["provider"])
-            prov_key = prov.casefold()
-            aliases = (model_aliases.get(prov) or model_aliases.get(prov_key)) if model_aliases else None
-            allowed = (authorized_models.get(prov) or authorized_models.get(prov_key) or ()) if authorized_models else ()
-        elif frozen_allow:
-            raw_aliases = policy.get("model_aliases")
-            aliases = raw_aliases if isinstance(raw_aliases, dict) else None
-            allowed = tuple(policy["authorized_models"])
-        else:
-            return False
-        if not allowed:
-            return False
-        distinct, _ = models_are_distinct(
-            normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None,
-            normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None,
-            adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None,
-            adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None,
-            aliases=aliases,
-            require_verified_effective=True,
-            authorized_models=allowed,
-        )
-        if not distinct:
-            return False
+    if same_provider and not same_provider_role_pair_verified(
+        normal,
+        adverse,
+        payload,
+        allow_same_provider_model_independence=allow_same_provider_model_independence,
+        model_aliases=model_aliases,
+        authorized_models=authorized_models,
+    ):
+        return False
     return (
         adverse["execution_id"] != normal["execution_id"]
         and not set(adverse["alias_digests"]).intersection(normal["alias_digests"])

@@ -499,12 +499,83 @@ def _review_pair_verified(
         return False
     if set(normal["alias_digests"]) & set(adverse["alias_digests"]):
         return False
+    if _same_provider(str(normal.get("provider", "")), str(adverse.get("provider", ""))):
+        if not same_provider_role_pair_verified(normal, adverse, payload):
+            return False
     if validate_role_evidence(roles, candidate_sha=candidate_sha, policy=policy,
                               implementer={**frozen, "command": payload["implementer_command"]}):
         return False
     # A copied execution ID cannot relabel a previous adverse invocation as normal.
     return any(p.get("review_role") == ROLE_NORMAL and _payload_role(p, ROLE_NORMAL) == normal
                for p in store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.REVIEW, contract_hash))
+
+
+def _valid_role_model_policy(policy: object, provider: str) -> tuple[tuple[str, ...], dict[str, str]] | None:
+    if (
+        not isinstance(policy, dict)
+        or policy.get("allow_same_provider_model_independence") is not True
+        or not isinstance(policy.get("provider"), str)
+        or not _same_provider(policy["provider"], provider)
+        or not isinstance(policy.get("authorized_models"), list)
+        or not policy["authorized_models"]
+        or not all(isinstance(m, str) and m.strip() for m in policy["authorized_models"])
+    ):
+        return None
+    raw_aliases = policy.get("model_aliases")
+    if raw_aliases is not None and (
+        not isinstance(raw_aliases, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_aliases.items())
+    ):
+        return None
+    return tuple(policy["authorized_models"]), dict(raw_aliases or {})
+
+
+def same_provider_role_pair_verified(
+    normal: Mapping[str, object],
+    adverse: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+    *,
+    allow_same_provider_model_independence: bool = False,
+    model_aliases: Mapping[str, Mapping[str, str]] | None = None,
+    authorized_models: Mapping[str, Sequence[str]] | None = None,
+) -> bool:
+    """Shared verification for same-provider normal+adverse pairs used by both adverse_gate and efficiency."""
+    from .provider_models import models_are_distinct
+
+    provider = str(adverse.get("provider") or "")
+    if not _same_provider(str(normal.get("provider") or ""), provider):
+        return True
+    if allow_same_provider_model_independence:
+        prov_key = provider.casefold()
+        aliases = dict(model_aliases.get(provider) or model_aliases.get(prov_key) or {}) if model_aliases else {}
+        allowed = tuple(authorized_models.get(provider) or authorized_models.get(prov_key) or ()) if authorized_models else ()
+        if not allowed:
+            return False
+    else:
+        if payload is None or payload.get("adverse_role_independence_basis") != "same_provider_distinct_verified_model":
+            return False
+        normal_pol = _valid_role_model_policy(normal.get("model_policy"), provider)
+        adverse_pol = _valid_role_model_policy(adverse.get("model_policy"), provider)
+        if normal_pol is None or adverse_pol is None:
+            return False
+        normal_allowed, normal_aliases = normal_pol
+        adverse_allowed, adverse_aliases = adverse_pol
+        # Both roles must authorize their respective effective models under the policy in force when each role ran.
+        common_allowed = tuple(m for m in normal_allowed if m in set(adverse_allowed))
+        if not common_allowed:
+            return False
+        aliases = {**normal_aliases, **adverse_aliases}
+        allowed = common_allowed
+    distinct, _ = models_are_distinct(
+        normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None,
+        normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None,
+        adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None,
+        adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None,
+        aliases=aliases,
+        require_verified_effective=True,
+        authorized_models=allowed,
+    )
+    return distinct
 
 
 def adverse_outcome(adverse: dict[str, object], policy: AdverseReviewPolicy) -> str:
@@ -1449,11 +1520,26 @@ class Reviewer:
                 review_payload["implementer_execution_id"] = frozen_implementer["execution_ids"][0] if frozen_implementer else None
                 review_payload["implementer_origin_candidate"] = frozen_implementer["origins"][0]["candidate_sha"] if frozen_implementer else None
                 digest = final_identity.get("command_digest", "") if final_identity else ""
+                role_model_policy = (
+                    {
+                        "allow_same_provider_model_independence": True,
+                        "provider": str(reviewer_provider),
+                        "authorized_models": list(authorized_models),
+                        "model_aliases": dict(provider_aliases),
+                    }
+                    if (
+                        authorized_models
+                        and self.review_pool is not None
+                        and getattr(self.review_pool, "allow_same_provider_model_independence", False)
+                    )
+                    else None
+                )
                 review_payload["review_roles"] = {**(prior_roles or {}), role: {
                     "role": role, "provider": reviewer_provider, "command": "sha256:" + digest,
                     "command_digest": digest, "alias_digests": final_identity.get("alias_digests", []) if final_identity else [],
                     **({"requested_model": final_identity["requested_model"]} if final_identity and final_identity.get("requested_model") else {}),
                     **({"verified_effective_model": final_identity["verified_effective_model"]} if final_identity and final_identity.get("verified_effective_model") else {}),
+                    **({"model_policy": role_model_policy} if role_model_policy is not None else {}),
                     "candidate_sha": candidate_sha, "contract_hash": review_payload.get("contract_hash"),
                     "policy_digest": self.adverse_policy.digest(),
                     "verdict": review_payload.get("review_verdict", VERDICT_REVIEW_INCOMPLETE), "findings": role_findings,
