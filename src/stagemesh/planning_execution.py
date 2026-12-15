@@ -960,12 +960,17 @@ def _restore_completed_revision(
         raise PlanningExecutionError(exc.code, str(exc)) from exc
     if result is None:
         return
+    chal_receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task, frozen.digest)
+    if chal_receipt is not None and _identities_overlap(chal_receipt, result.command):
+        raise PlanningExecutionError(
+            "planning_roles_not_independent",
+            "retained planner revision shares command identity with triggering challenger",
+        )
     rev_provider = str(result.command.get('provider') or '')
     chal_provider = str(frozen.challenge.challenger_provider or '')
     if rev_provider and chal_provider and rev_provider.casefold() == chal_provider.casefold():
         from .provider_models import models_are_distinct
 
-        chal_receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task, frozen.digest)
         spec_entry = config.provider_specs.get(rev_provider) if config is not None else None
         aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
         auth_models = (

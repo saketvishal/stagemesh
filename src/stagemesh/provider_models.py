@@ -495,7 +495,10 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
             out[key] = value
         return out
 
-    decoder = json.JSONDecoder(object_pairs_hook=_no_dupes)
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"non-JSON constant: {token}")
+
+    decoder = json.JSONDecoder(object_pairs_hook=_no_dupes, parse_constant=_reject_constant)
     objects: list[dict[str, object]] = []
     index = 0
     length = len(text)
@@ -507,7 +510,7 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
         if text[index] in "{[":
             try:
                 parsed, end = decoder.raw_decode(text, index)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 return [], True
             if isinstance(parsed, dict):
                 objects.append(parsed)
