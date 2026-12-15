@@ -537,17 +537,18 @@ class ProviderPool:
         frozen: dict[str, object] | None = None
         if task_id is not None and candidate_sha is not None:
             frozen = implementation_identity(store, task_id, candidate_sha)
-            if frozen is not None:
-                from .review import _valid_role_model_policy
+            if frozen is None:
+                return False, "not_independent: candidate implementation identity is missing", []
+            from .review import _valid_role_model_policy
 
-                if _valid_role_model_policy(frozen.get("model_policy"), adapter.name) is None:
-                    return False, "not_independent: candidate implementation lacks authorized same-provider model policy", []
-                if not isinstance(frozen.get("verified_effective_model"), str) or not str(frozen.get("verified_effective_model")).strip():
-                    return False, "not_independent: candidate implementation lacks verified effective model", []
-                for key in ("requested_model", "verified_effective_model"):
-                    val = frozen.get(key)
-                    if isinstance(val, str) and val:
-                        excluded.append(val)
+            if _valid_role_model_policy(frozen.get("model_policy"), adapter.name) is None:
+                return False, "not_independent: candidate implementation lacks authorized same-provider model policy", []
+            if not isinstance(frozen.get("verified_effective_model"), str) or not str(frozen.get("verified_effective_model")).strip():
+                return False, "not_independent: candidate implementation lacks verified effective model", []
+            for key in ("requested_model", "verified_effective_model"):
+                val = frozen.get(key)
+                if isinstance(val, str) and val:
+                    excluded.append(val)
         if frozen is None and implementer_adapter is not None and hasattr(implementer_adapter, "requested_model_for"):
             req = implementer_adapter.requested_model_for("code")
             if req:
@@ -641,7 +642,18 @@ class ProviderPool:
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
                     verdicts.append(Verdict(name, False, "not_independent: uses the implementation command identity"))
                 elif (stage == REVIEW and task_id is not None and (implementer is not None or candidate_sha is not None)
-                        and (problem := _governed_review_problem(store, task_id, adapter, authority_project, candidate_sha))):
+                        and (problem := _governed_review_problem(
+                            store,
+                            task_id,
+                            adapter,
+                            authority_project,
+                            candidate_sha,
+                            variants=(
+                                self.eligible_model_adapters(store, REVIEW, adapter, role=role)
+                                if (self._model_routing_enabled() and (getattr(adapter, "models", ()) or getattr(adapter, "role_models", ())))
+                                else None
+                            ),
+                        ))):
                     verdicts.append(Verdict(name, False, problem))
                 else:
                     verdicts.append(Verdict(name, True, "eligible"))

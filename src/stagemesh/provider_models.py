@@ -479,41 +479,17 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
     return has_stop and has_session
 
 
-def _skip_malformed_container(text: str, start: int) -> int:
-    """Advance past a malformed top-level JSON object/array without descending into interior lines."""
-    length = len(text)
-    opener = text[start]
-    closer = "}" if opener == "{" else "]"
-    depth = 0
-    in_string = False
-    escape = False
-    i = start
-    while i < length:
-        ch = text[i]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-        else:
-            if ch == '"':
-                in_string = True
-            elif ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth <= 0:
-                    return i + 1
-        i += 1
-    return length
+def _is_plain_bracket_log_line(text: str, start: int) -> bool:
+    """True only for plain-text log tags like `[INFO] message` that contain no JSON object syntax."""
+    nl = text.find("\n", start)
+    line = text[start:] if nl < 0 else text[start:nl]
+    return "]" in line and "{" not in line
 
 
 def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
     """Decode top-level JSON objects from whole-document or JSONL provider output, flagging duplicate keys.
 
-    Top-level JSON arrays (well-formed or malformed) are skipped whole rather than unwrapped.
+    Top-level JSON arrays are skipped whole; malformed top-level JSON objects/arrays fail closed immediately.
     """
     duplicate_detected = False
 
@@ -539,8 +515,11 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
             try:
                 parsed, end = decoder.raw_decode(text, index)
             except json.JSONDecodeError:
-                index = _skip_malformed_container(text, index)
-                continue
+                if text[index] == "[" and _is_plain_bracket_log_line(text, index):
+                    nl = text.find("\n", index)
+                    index = length if nl < 0 else nl + 1
+                    continue
+                return [], True
             if isinstance(parsed, dict):
                 objects.append(parsed)
             index = max(end, index + 1)
