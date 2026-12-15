@@ -195,6 +195,14 @@ def _planning_candidates(
                         priority_2.append(variant)
         expanded = priority_1 + priority_2
     else:
+        challenger_eligible = eligible
+        if require_pair:
+            try:
+                challenger_verdicts = pool.evaluate(store, REVIEW, task_id, project=project, role="CHALLENGER")
+            except WorkloadPreflightError as exc:
+                raise PlanningExecutionError(exc.code, str(exc)) from exc
+            challenger_eligible = [pool.adapters[v.provider] for v in challenger_verdicts if v.eligible]
+        challenger_names = {a.name.casefold() for a in challenger_eligible}
         priority_1_plan: list[RuntimeCommandAdapter] = []
         priority_2_plan: list[RuntimeCommandAdapter] = []
         for adapter in ordered:
@@ -202,7 +210,7 @@ def _planning_candidates(
             if require_pair:
                 cross_provider_variants = [
                     cv
-                    for other in eligible
+                    for other in challenger_eligible
                     if other.name.casefold() != adapter.name.casefold()
                     for cv in pool.eligible_model_adapters(store, REVIEW, other, role="CHALLENGER")
                 ]
@@ -215,7 +223,7 @@ def _planning_candidates(
                     if has_cross_provider_partner:
                         priority_1_plan.append(variant)
                         continue
-                    if allow_same:
+                    if allow_same and adapter.name.casefold() in challenger_names:
                         aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
                         challenger_variants = pool.eligible_model_adapters(store, REVIEW, adapter, role="CHALLENGER")
                         v_req = variant.requested_model_for("review") if hasattr(variant, "requested_model_for") else None

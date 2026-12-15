@@ -1043,15 +1043,32 @@ def _recorded_review_implementation(
     store: Store, task_id: str, candidate: str, implementation: tuple[Any, ...],
     normal: dict[str, Any], adverse: dict[str, Any],
 ) -> bool:
+    from .review import _independent_commands
     from .review_identity import implementation_identity
 
     actor, command, execution_id, origin = implementation
     identity = implementation_identity(store, task_id, candidate)
-    return bool(
+    if not (
         identity is not None and actor == identity["provider"] and command == f"sha256:{identity['command_digest']}"
         and {"execution_id": execution_id, "candidate_sha": origin} in identity["origins"]
         and set(identity["alias_digests"]).isdisjoint(set(normal["alias_digests"]).union(adverse["alias_digests"]))
-    )
+    ):
+        return False
+    model_keys = ("requested_model", "verified_effective_model", "model_policy")
+    impl_has_models = any(k in identity for k in model_keys)
+    for role_item in (normal, adverse):
+        role_provider = str(role_item.get("provider") or "")
+        if role_provider.casefold() == str(identity["provider"]).casefold():
+            role_has_models = any(k in role_item for k in model_keys)
+            if (impl_has_models or role_has_models) and not _independent_commands(
+                str(identity["provider"]),
+                role_provider,
+                identity,
+                role_item,
+                require_verified_model_for_same_provider=True,
+            ):
+                return False
+    return True
 
 
 def _recorded_review_pairs(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:

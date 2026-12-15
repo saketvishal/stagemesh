@@ -1261,9 +1261,16 @@ class ProviderPool:
                 blocked_commands.update(frozen["alias_digests"])
         if excluded_providers or blocked_commands:
             blocked_names = {name.casefold() for name in excluded_providers}
+            def _provider_blocked(provider_name: str) -> bool:
+                if provider_name.casefold() in blocked_names:
+                    return True
+                ad = self.adapters[provider_name]
+                if self._model_routing_enabled() and (getattr(ad, "models", ()) or getattr(ad, "role_models", ())):
+                    return False  # per-variant command blocking runs after model expansion below
+                return any(command_digest(cmd) in blocked_commands for cmd in _commands(ad, "review"))
+
             verdicts = [Verdict(v.provider, False, "not_independent: command/provider belongs to another role")
-                        if v.eligible and (v.provider.casefold() in blocked_names or any(
-                            command_digest(cmd) in blocked_commands for cmd in _commands(self.adapters[v.provider], "review")))
+                        if v.eligible and _provider_blocked(v.provider)
                         else v for v in verdicts]
         eligible = self.announce(store, REVIEW, task_id, verdicts, f" (candidate {candidate_sha[:10]}, implementer {implementer})")
         if not self.require_independent and implementer:

@@ -480,7 +480,10 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
 
 
 def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
-    """Decode JSON objects from provider output while flagging any duplicate JSON object keys."""
+    """Decode top-level JSON objects from whole-document or JSONL provider output, flagging duplicate keys.
+
+    Top-level JSON arrays (e.g. `[{"type": "result", ...}]`) are skipped whole rather than unwrapped.
+    """
     duplicate_detected = False
 
     def _no_dupes(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -497,17 +500,23 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
     index = 0
     length = len(text)
     while index < length:
-        brace = text.find("{", index)
-        if brace < 0:
+        while index < length and text[index].isspace():
+            index += 1
+        if index >= length:
             break
-        try:
-            parsed, end = decoder.raw_decode(text, brace)
-        except json.JSONDecodeError:
-            index = brace + 1
-            continue
-        if isinstance(parsed, dict):
-            objects.append(parsed)
-        index = max(end, brace + 1)
+        if text[index] in "{[":
+            try:
+                parsed, end = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                nl = text.find("\n", index)
+                index = length if nl < 0 else nl + 1
+                continue
+            if isinstance(parsed, dict):
+                objects.append(parsed)
+            index = max(end, index + 1)
+        else:
+            nl = text.find("\n", index)
+            index = length if nl < 0 else nl + 1
     return objects, duplicate_detected
 
 
