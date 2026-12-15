@@ -769,6 +769,32 @@ def _migrate_legacy_challenge(
     else:
         migrated = freeze_planning_challenge(retained.payload)
         execution = {**retained.command, "execution_id": retained.execution_id}
+        if str(execution.get("provider") or "").casefold() == str(planner.get("provider") or "").casefold():
+            from .provider_models import models_are_distinct
+
+            spec_entry = config.provider_specs.get(str(planner["provider"]))
+            aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
+            auth_models = (
+                tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
+                if spec_entry is not None
+                else ()
+            )
+            ok_retained = False
+            if config.planning_allow_same_provider_model_independence:
+                ok_retained, _ = models_are_distinct(
+                    planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
+                    planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
+                    execution.get("requested_model") if isinstance(execution.get("requested_model"), str) else None,
+                    execution.get("verified_effective_model") if isinstance(execution.get("verified_effective_model"), str) else None,
+                    aliases=aliases,
+                    require_verified_effective=True,
+                    authorized_models=auth_models,
+                )
+            if not ok_retained:
+                raise PlanningExecutionError(
+                    "planning_roles_not_independent",
+                    "retained same-provider challenge migration lacks verified distinct effective model evidence",
+                )
     if migrated.version != 2:
         raise PlanningExecutionError("planning_migration_result_invalid", "Migration requires a version-2 artifact")
     _record_receipt(
@@ -1138,6 +1164,8 @@ def _run_role_once(
     execution_id: str | None = None
     operation: provider_operations.DispatchIntent | None = None
     accepted_payload: dict[str, object] | None = None
+    requested_model: str | None = None
+    verified_effective_model: str | None = None
     call: CallRecorder | None = None
     status = ExecutionStatus.FAILED
     failure: str | None = f"{purpose}_interrupted"
@@ -1276,7 +1304,13 @@ def _run_role_once(
             )
         if operation is not None and cleanup_confirmed:
             if status == ExecutionStatus.SUCCEEDED and accepted_payload is not None:
-                provider_planning_operations.publish_planning_success(store, operation, accepted_payload)
+                provider_planning_operations.publish_planning_success(
+                    store,
+                    operation,
+                    accepted_payload,
+                    requested_model=requested_model,
+                    verified_effective_model=verified_effective_model,
+                )
             else:
                 provider_operations.finish_attempt(store, operation, ExecutionStatus.FAILED, result=failure)
         elif operation is not None:

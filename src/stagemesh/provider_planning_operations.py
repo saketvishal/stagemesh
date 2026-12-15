@@ -527,7 +527,17 @@ def _artifact(inputs: OperationInputs, command: JsonObject, payload: JsonObject)
     raise OperationRefusal("planning_result_role_invalid")
 
 
-def publish_planning_success(store: Store, receipt: DispatchIntent, payload: JsonObject) -> None:
+_OPTIONAL_RESULT_FIELDS = {"requested_model", "verified_effective_model"}
+
+
+def publish_planning_success(
+    store: Store,
+    receipt: DispatchIntent,
+    payload: JsonObject,
+    *,
+    requested_model: str | None = None,
+    verified_effective_model: str | None = None,
+) -> None:
     """After confirmed cleanup, publish accepted output and terminal receipt atomically."""
     history = _history(store)
     intent = _intent(history, receipt)
@@ -546,6 +556,10 @@ def publish_planning_success(store: Store, receipt: DispatchIntent, payload: Jso
         artifact_digest=digest,
         payload=payload,
     )
+    if isinstance(requested_model, str) and requested_model.strip():
+        value["requested_model"] = requested_model
+    if isinstance(verified_effective_model, str) and verified_effective_model.strip():
+        value["verified_effective_model"] = verified_effective_model
     value["result_digest"] = _digest(value)
     finish_attempt(
         store,
@@ -565,11 +579,15 @@ def _result_rows(store: Store, task: str) -> list[JsonObject]:
             value = json.loads(row["payload"], object_pairs_hook=_unique)
             if (
                 not isinstance(value, dict)
-                or set(value) != _FIELDS
+                or not _FIELDS <= set(value)
+                or not set(value) <= (_FIELDS | _OPTIONAL_RESULT_FIELDS)
                 or type(value["version"]) is not int
                 or value["version"] != 1
             ):
                 raise ValueError("fields")
+            for opt_key in _OPTIONAL_RESULT_FIELDS:
+                if opt_key in value and (not isinstance(value[opt_key], str) or not value[opt_key].strip()):
+                    raise ValueError("optional_model_field")
             if value["result_digest"] != _digest(
                 {key: item for key, item in value.items() if key != "result_digest"}
             ):
@@ -605,7 +623,11 @@ def _verified_result(value: JsonObject, intent: JsonObject, terminal: JsonObject
         or terminal["result"] != f"planning_result:{value['result_digest']}"
     ):
         raise OperationRefusal("planning_result_terminal_unproven")
-    return PlanningResult(dict(payload), digest, dict(command), str(intent["execution_id"]), inputs)
+    enriched_command = dict(command)
+    for opt_key in _OPTIONAL_RESULT_FIELDS:
+        if opt_key in value:
+            enriched_command[opt_key] = value[opt_key]
+    return PlanningResult(dict(payload), digest, enriched_command, str(intent["execution_id"]), inputs)
 
 
 def completed_planning_result(store: Store, inputs: OperationInputs) -> PlanningResult | None:
