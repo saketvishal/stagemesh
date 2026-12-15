@@ -430,12 +430,19 @@ def validate_role_evidence(
     if errors:
         return errors
     actors = {"implementer": implementer, **evidence}
+    model_keys = ("requested_model", "verified_effective_model", "model_policy")
     for role, item in actors.items():
         for other, other_item in actors.items():
-            if role < other and not _independent_commands(
-                str(item.get("provider")), str(other_item.get("provider")), item, other_item,
-            ):
-                errors.append(f"{role} and {other} must have distinct command identities")
+            if role < other:
+                require_verified = any(k in item or k in other_item for k in model_keys)
+                if not _independent_commands(
+                    str(item.get("provider")),
+                    str(other_item.get("provider")),
+                    item,
+                    other_item,
+                    require_verified_model_for_same_provider=require_verified,
+                ):
+                    errors.append(f"{role} and {other} must have distinct command identities")
     errors.extend(command_alias_errors({role: str(item.get("command")) for role, item in actors.items()}))
     return errors
 

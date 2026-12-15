@@ -479,11 +479,14 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
     return has_stop and has_session
 
 
+_BRACKET_LOG_PREFIX = re.compile(r"^\[[A-Za-z][A-Za-z0-9_.:/\- ]*\]\s")
+
+
 def _is_plain_bracket_log_line(text: str, start: int) -> bool:
     """True only for plain-text log tags like `[INFO] message` that contain no JSON object syntax."""
     nl = text.find("\n", start)
     line = text[start:] if nl < 0 else text[start:nl]
-    return "]" in line and "{" not in line
+    return bool(_BRACKET_LOG_PREFIX.match(line)) and "{" not in line
 
 
 def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:

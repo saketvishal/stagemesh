@@ -1361,13 +1361,12 @@ class ProviderPool:
                             v for v in variants
                             if not any(command_digest(cmd) in blocked_commands for cmd in _commands(v, "review"))
                         ]
-                    if authority_project is not None:
-                        variants = [
-                            v for v in variants
-                            if _governed_review_problem(
-                                store, task_id, v, authority_project, candidate_sha, variants=[v],
-                            ) is None
-                        ]
+                    variants = [
+                        v for v in variants
+                        if _governed_review_problem(
+                            store, task_id, v, authority_project, candidate_sha, variants=[v],
+                        ) is None
+                    ]
                     priority_2.extend(variants)
                 else:
                     variants = self.eligible_model_adapters(store, REVIEW, adapter)
@@ -1376,13 +1375,12 @@ class ProviderPool:
                             v for v in variants
                             if not any(command_digest(cmd) in blocked_commands for cmd in _commands(v, "review"))
                         ]
-                    if authority_project is not None:
-                        variants = [
-                            v for v in variants
-                            if _governed_review_problem(
-                                store, task_id, v, authority_project, candidate_sha, variants=[v],
-                            ) is None
-                        ]
+                    variants = [
+                        v for v in variants
+                        if _governed_review_problem(
+                            store, task_id, v, authority_project, candidate_sha, variants=[v],
+                        ) is None
+                    ]
                     priority_1.extend(variants)
             eligible = priority_1 + priority_2
         if not eligible:

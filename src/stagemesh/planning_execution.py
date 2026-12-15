@@ -344,15 +344,16 @@ def _projected_planning_state(store, project, task, current, baseline, contract,
                     if spec_entry is not None
                     else ()
                 )
-                ok_proj, _ = models_are_distinct(
-                    planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
-                    planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
-                    challenger.get("requested_model") if isinstance(challenger.get("requested_model"), str) else None,
-                    challenger.get("verified_effective_model") if isinstance(challenger.get("verified_effective_model"), str) else None,
-                    aliases=aliases,
-                    require_verified_effective=True,
-                    authorized_models=auth_models,
-                )
+                if auth_models:
+                    ok_proj, _ = models_are_distinct(
+                        planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
+                        planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
+                        challenger.get("requested_model") if isinstance(challenger.get("requested_model"), str) else None,
+                        challenger.get("verified_effective_model") if isinstance(challenger.get("verified_effective_model"), str) else None,
+                        aliases=aliases,
+                        require_verified_effective=True,
+                        authorized_models=auth_models,
+                    )
             if not ok_proj:
                 raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
         if (frozen.challenge.verdict != "revise" or frozen.challenge.required_decisions or
@@ -746,15 +747,16 @@ def _migrate_legacy_challenge(
             if spec_entry is not None
             else ()
         )
-        same_provider_ok, _ = models_are_distinct(
-            planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
-            planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
-            original_receipt.get("requested_model") if isinstance(original_receipt.get("requested_model"), str) else None,
-            original_receipt.get("verified_effective_model") if isinstance(original_receipt.get("verified_effective_model"), str) else None,
-            aliases=aliases,
-            require_verified_effective=True,
-            authorized_models=auth_models,
-        )
+        if auth_models:
+            same_provider_ok, _ = models_are_distinct(
+                planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
+                planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
+                original_receipt.get("requested_model") if isinstance(original_receipt.get("requested_model"), str) else None,
+                original_receipt.get("verified_effective_model") if isinstance(original_receipt.get("verified_effective_model"), str) else None,
+                aliases=aliases,
+                require_verified_effective=True,
+                authorized_models=auth_models,
+            )
     if (
         original.challenge.planner_provider != planner["provider"]
         or original.challenge.challenger_provider != original_receipt["provider"]
@@ -811,7 +813,7 @@ def _migrate_legacy_challenge(
                 else ()
             )
             ok_retained = False
-            if config.planning_allow_same_provider_model_independence:
+            if config.planning_allow_same_provider_model_independence and auth_models:
                 ok_retained, _ = models_are_distinct(
                     planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
                     planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
@@ -950,6 +952,7 @@ def _restore_completed_revision(
             config is not None
             and config.planning_allow_same_provider_model_independence
             and chal_receipt is not None
+            and auth_models
         ):
             ok, _ = models_are_distinct(
                 chal_receipt.get("requested_model") if isinstance(chal_receipt.get("requested_model"), str) else None,
