@@ -571,7 +571,7 @@ def _ensure_executed_planning_owned(
             providers = (
                 _planning_candidates(
                     store, pool, task_id, str(planner["provider"]), independent_of=challenger, require_pair=True,
-                    project=project,
+                    project=project, role="PLANNER",
                 )
                 if pool is not None else [_role_adapter(config, str(config.planner_provider), store=store, task_id=task_id)]
             )
@@ -890,7 +890,10 @@ def _run_planning_candidates(
                 store, pool, task_id, adapter.name, require_pair=require_pair and protocol_role == "planner",
                 project=project, role="PLANNER" if protocol_role == "planner" else "CHALLENGER",
             )
-            if not any(current.name == adapter.name for current in available):
+            if not any(
+                current.name == adapter.name and current.command_for("review") == adapter.command_for("review")
+                for current in available
+            ):
                 continue
         try:
             return _run_role(

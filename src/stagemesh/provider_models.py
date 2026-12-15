@@ -476,7 +476,7 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
         or _nonempty_str(obj.get("session_id"))
         or _nonempty_str(obj.get("requestId"))
     )
-    return has_stop and has_session and ("modelUsage" in obj or _has_raw_model_field(obj))
+    return has_stop and has_session
 
 
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:

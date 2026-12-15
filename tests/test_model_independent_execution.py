@@ -910,6 +910,14 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     )
     assert extract_verified_effective_model(headless_conflicting_null_usage) is None
 
+    # Headless result with null usage and explicit negative provenance (even without model/modelUsage) must fail closed
+    headless_denied_no_model = (
+        json.dumps({"stopReason": "end_turn", "sessionId": "s1", "usage": None, "provenance": {"model": "UNKNOWN"}})
+        + "\n"
+        + json.dumps({"type": "result", "result": "ok", "usage": {"input_tokens": 2, "model": "claude-sonnet-5"}, "provenance": "PROVIDER_REPORTED"})
+    )
+    assert extract_verified_effective_model(headless_denied_no_model) is None
+
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
     from stagemesh.efficiency import _recorded_adverse_completion
