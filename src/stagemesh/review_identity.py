@@ -158,9 +158,9 @@ def implementation_identity(store: Store, task_id: str, candidate_sha: str) -> d
                           "alias_digests": sorted({a for r in identities for a in r["alias_digests"]}),
                           "execution_ids": [execution for execution, _ in origins],
                           "origins": [{"execution_id": execution, "candidate_sha": origin} for execution, origin in origins]}
-                if req_models and len(set(req_models)) == 1:
+                if len(req_models) == len(identities) and len(set(req_models)) == 1:
                     result["requested_model"] = req_models[0]
-                if eff_models and len(set(eff_models)) == 1:
+                if len(eff_models) == len(identities) and len(set(eff_models)) == 1:
                     result["verified_effective_model"] = eff_models[0]
             memo[sha] = result
             return result

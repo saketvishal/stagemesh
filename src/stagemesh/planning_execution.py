@@ -107,7 +107,9 @@ _last_planning_model_evidence: ContextVar[tuple[str | None, str | None]] = Conte
 
 
 def _review_identity(adapter: RuntimeCommandAdapter) -> dict[str, Any]:
-    return command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review"))
+    if getattr(adapter, "models", ()) or getattr(adapter, "role_models", ()):
+        return command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review"))
+    return command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands())
 
 
 def _independent(

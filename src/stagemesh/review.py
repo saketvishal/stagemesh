@@ -1452,6 +1452,8 @@ class Reviewer:
                 review_payload["review_roles"] = {**(prior_roles or {}), role: {
                     "role": role, "provider": reviewer_provider, "command": "sha256:" + digest,
                     "command_digest": digest, "alias_digests": final_identity.get("alias_digests", []) if final_identity else [],
+                    **({"requested_model": final_identity["requested_model"]} if final_identity and final_identity.get("requested_model") else {}),
+                    **({"verified_effective_model": final_identity["verified_effective_model"]} if final_identity and final_identity.get("verified_effective_model") else {}),
                     "candidate_sha": candidate_sha, "contract_hash": review_payload.get("contract_hash"),
                     "policy_digest": self.adverse_policy.digest(),
                     "verdict": review_payload.get("review_verdict", VERDICT_REVIEW_INCOMPLETE), "findings": role_findings,
@@ -1462,6 +1464,26 @@ class Reviewer:
                         review_payload["review_roles"], candidate_sha=candidate_sha, policy=self.adverse_policy,
                         implementer={**(frozen_implementer or {}), "command": review_payload["implementer_command"]},
                     )
+                    normal_role = review_payload["review_roles"].get(ROLE_NORMAL)
+                    adverse_role = review_payload["review_roles"].get(ROLE_ADVERSE)
+                    if (
+                        isinstance(normal_role, dict) and isinstance(adverse_role, dict)
+                        and _same_provider(str(normal_role.get("provider", "")), str(adverse_role.get("provider", "")))
+                        and model_routing_active
+                    ):
+                        from .provider_models import models_are_distinct
+
+                        distinct_roles, role_reason = models_are_distinct(
+                            normal_role.get("requested_model"),
+                            normal_role.get("verified_effective_model"),
+                            adverse_role.get("requested_model"),
+                            adverse_role.get("verified_effective_model"),
+                            aliases=provider_aliases,
+                            require_verified_effective=True,
+                            authorized_models=authorized_models,
+                        )
+                        if not distinct_roles:
+                            errors = [*errors, f"adverse_role_not_independent:{role_reason}"]
                     if errors:
                         review_payload["role_evidence_errors"] = errors
                         infrastructure_failure = "review_role_identity_unavailable"

@@ -553,7 +553,7 @@ class ProviderPool:
                 )
                 if cooldown is not None:
                     verdicts.append(cooldown)
-                elif live_problem := self._live_acceptance_problem(store, adapter, capability):
+                elif live_problem := self._stage_live_acceptance_problem(store, stage, adapter, capability):
                     verdicts.append(Verdict(name, False, live_problem, live_acceptance_blocked=True))
                 elif stage == REVIEW and self.require_independent and implementer and (
                     adapter.name.casefold() == implementer.casefold() and self._model_routing_enabled()
@@ -585,6 +585,26 @@ class ProviderPool:
         if not ok and (self.block_unproven or not _optional_live_acceptance_reason(reason)):
             return reason
         return None
+
+    def _stage_live_acceptance_problem(
+        self, store: Store, stage: str, adapter: RuntimeCommandAdapter, capability: str,
+    ) -> str | None:
+        """Check live acceptance on expanded model variants when model routing is configured."""
+        if not self.require_live_acceptance:
+            return None
+        models_fn = getattr(adapter, "models_for_role", None)
+        configured = models_fn(stage) if callable(models_fn) else ()
+        if not configured:
+            return self._live_acceptance_problem(store, adapter, capability)
+        first_problem: str | None = None
+        for model in configured:
+            variant = adapter.with_model(model, capability)
+            problem = self._live_acceptance_problem(store, variant, capability)
+            if problem is None:
+                return None
+            if first_problem is None:
+                first_problem = problem
+        return first_problem
 
     @staticmethod
     def _apply_recovery_switch(store: Store, task_id: str, verdicts: list[Verdict]) -> list[Verdict]:
@@ -1442,6 +1462,19 @@ class PooledExecutor(Executor):
         walk: list[dict[str, str]] = []
         limiter = self.pool.limiter
         remaining = list(eligible)
+        if self.pool.require_independent and self.pool._model_routing_enabled() and len(remaining) > 1:
+            review_verdicts = self.pool.evaluate(store, REVIEW, task_id, project=project)
+            eligible_reviewers = [self.pool.adapters[v.provider] for v in review_verdicts if v.eligible]
+            cross = [
+                a for a in remaining
+                if any(r.name.casefold() != a.name.casefold() and _distinct(r, a) for r in eligible_reviewers)
+            ]
+            same_only = [
+                a for a in remaining
+                if a not in cross and self.pool._has_independent_pair(store, [a], eligible_reviewers)
+            ]
+            unpaired = [a for a in remaining if a not in cross and a not in same_only]
+            remaining = cross + same_only + unpaired
         index = 0
         previous_name = ""
         while remaining:

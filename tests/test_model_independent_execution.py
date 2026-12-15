@@ -254,9 +254,10 @@ def test_alias_and_unverified_effective_model_checks() -> None:
     assert ok_unverified is False
     assert reason_unverified == "effective_model_unverified"
 
-    assert extract_verified_effective_model('{"usage":{"model":"gpt-5-codex"},"provenance":"provider"}') == "gpt-5-codex"
+    assert extract_verified_effective_model('{"type":"result","result":"ok","usage":{"model":"gpt-5-codex"},"provenance":"provider"}') == "gpt-5-codex"
     assert extract_verified_effective_model("plain text without model telemetry") is None
-    # Arbitrary assistant JSON without valid provider usage envelope must NOT be accepted
+    # Standalone JSON without provider result/turn envelope must NOT be accepted
+    assert extract_verified_effective_model('{"usage":{"model":"spoofed-model"},"provenance":"provider"}') is None
     assert extract_verified_effective_model('{"effective_model":"spoofed-model"}') is None
 
     # Cyclic alias chains fail closed

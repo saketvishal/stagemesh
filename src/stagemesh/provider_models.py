@@ -366,13 +366,30 @@ def discover_provider_models(
 
 
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
-    """Extract a verified effective model ID from validated provider usage telemetry only.
+    """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
-    Never infers an effective model from requested CLI arguments or arbitrary assistant prose/JSON lines.
+    Rejects arbitrary assistant text or standalone JSON objects without provider envelope typing (`result` / `turn.completed`).
     """
-    from .efficiency import extract_usage
+    from .efficiency import _json_objects, _usage_from
 
-    usage = extract_usage(stdout, stderr)
-    if usage is not None and usage.model:
-        return safe_model_id(usage.model)
-    return None
+    objects = _json_objects(stdout)
+    envelopes = [
+        o for o in objects
+        if isinstance(o, dict)
+        and o.get("type") in {"result", "turn.completed"}
+        and "usage" in o
+        and (o.get("provenance") is None or o.get("provenance") == "provider")
+    ]
+    if not envelopes:
+        return None
+    models: list[str] = []
+    for env in envelopes:
+        usage = _usage_from(env.get("usage"), env)
+        if usage is None or not usage.model:
+            return None
+        safe = safe_model_id(usage.model)
+        if safe is None:
+            return None
+        models.append(safe)
+    unique = set(models)
+    return next(iter(unique)) if len(unique) == 1 else None
