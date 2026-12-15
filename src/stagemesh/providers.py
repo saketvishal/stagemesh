@@ -245,6 +245,7 @@ class RuntimeCommandAdapter:
     role_models: tuple[tuple[str, tuple[str, ...]], ...] = ()
     model_aliases: tuple[tuple[str, str], ...] = ()
     model_flag: str | None = None
+    allow_same_provider_model_independence: bool = False
 
     def models_for_role(self, role: str) -> tuple[str, ...]:
         key = role.strip().upper()
@@ -928,21 +929,17 @@ class RuntimeCommandAdapter:
             from .provider_authorization import pinned_model
             from .provider_models import extract_verified_effective_model
 
-            impl_model_policy: dict[str, object] | None = None
             auth_models = list(dict.fromkeys([*self.models, *(m for _, ms in self.role_models for m in ms)]))
-            if auth_models:
-                from .config import ConfigValidationError, load_config
-                try:
-                    proj_cfg = load_config(project, detect_remote=False)
-                    if proj_cfg.allow_same_provider_model_independence:
-                        impl_model_policy = {
-                            "allow_same_provider_model_independence": True,
-                            "provider": self.name,
-                            "authorized_models": auth_models,
-                            "model_aliases": self.alias_map(),
-                        }
-                except (ConfigValidationError, OSError, ValueError):
-                    impl_model_policy = None
+            impl_model_policy: dict[str, object] | None = (
+                {
+                    "allow_same_provider_model_independence": True,
+                    "provider": self.name,
+                    "authorized_models": auth_models,
+                    "model_aliases": self.alias_map(),
+                }
+                if (self.allow_same_provider_model_independence and auth_models)
+                else None
+            )
             impl_model_identity = attach_model_evidence(
                 command_identity,
                 requested_model=pinned_model(command),
@@ -2183,6 +2180,7 @@ def adapters_from_config(config: StageMeshConfig, *, unattended: bool | None = N
                 role_models=spec.role_models,
                 model_aliases=spec.model_aliases,
                 model_flag=spec.model_flag,
+                allow_same_provider_model_independence=config.allow_same_provider_model_independence,
             )
         if config.research is not None:
             adapter = dataclasses.replace(
