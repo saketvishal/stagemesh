@@ -456,7 +456,7 @@ def _ensure_executed_planning_owned(
         reconcile_planning_challenge_retirement(store, project, task_id)
     except (PlanningChallengeRefreshRefusal, PlanningRevisionRefusal) as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
-    _restore_completed_planning(store, project, task_id, baseline_sha, contract_hash)
+    _restore_completed_planning(store, project, task_id, baseline_sha, contract_hash, config=config)
     spec_payload, _approval = load_planning_artifacts(project, task_id)
     spec_path, _ = planning_artifact_paths(project, task_id)
     if spec_payload is None and spec_path.is_file():
@@ -703,10 +703,31 @@ def _migrate_legacy_challenge(
     """Retain the historical evidence until the independently executed replacement is durable."""
     if pool is None:
         return False
+    same_provider_pair = planner["provider"].casefold() == original_receipt["provider"].casefold()
+    same_provider_ok = False
+    if same_provider_pair and config.planning_allow_same_provider_model_independence:
+        from .provider_models import models_are_distinct
+
+        spec_entry = config.provider_specs.get(str(planner["provider"]))
+        aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
+        auth_models = (
+            tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
+            if spec_entry is not None
+            else ()
+        )
+        same_provider_ok, _ = models_are_distinct(
+            planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
+            planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
+            original_receipt.get("requested_model") if isinstance(original_receipt.get("requested_model"), str) else None,
+            original_receipt.get("verified_effective_model") if isinstance(original_receipt.get("verified_effective_model"), str) else None,
+            aliases=aliases,
+            require_verified_effective=True,
+            authorized_models=auth_models,
+        )
     if (
         original.challenge.planner_provider != planner["provider"]
         or original.challenge.challenger_provider != original_receipt["provider"]
-        or planner["provider"] == original_receipt["provider"]
+        or (same_provider_pair and not same_provider_ok)
         or _identities_overlap(planner, original_receipt)
     ):
         raise PlanningExecutionError("planning_roles_not_independent", "planning receipts are not independent")
@@ -738,11 +759,12 @@ def _migrate_legacy_challenge(
                 automatic_planning_revision_count(store, task_id, frozen_spec.digest),
                 typed_requests=True,
             ),
-            lambda adapter, payload: _freeze_challenge(
-                payload, frozen_spec.digest, str(planner["provider"]), adapter.name,
+            lambda adapter, payload: _freeze_challenge_with_independence(
+                payload, frozen_spec.digest, planner, adapter,
                 typed_requests=True,
+                allow_same_provider_models=config.planning_allow_same_provider_model_independence,
             ),
-            protocol_role="challenger", pool=pool,
+            protocol_role="challenger", pool=pool, independent_of=planner,
         )
     else:
         migrated = freeze_planning_challenge(retained.payload)
@@ -805,7 +827,10 @@ def planning_execution_receipts(store: Store, task_id: str) -> dict[str, dict[st
     return result
 
 
-def _restore_completed_planning(store: Store, project: Path, task: str, baseline: str, contract: str) -> None:
+def _restore_completed_planning(
+    store: Store, project: Path, task: str, baseline: str, contract: str,
+    *, config: StageMeshConfig | None = None,
+) -> None:
     """Reconcile durable success before asking whether a provider is available again."""
     if not (list(store.task_audit_events(provider_operations.EVENT, task))
             or list(store.task_audit_events(provider_planning_operations.RESULT_EVENT, task))):
@@ -829,10 +854,13 @@ def _restore_completed_planning(store: Store, project: Path, task: str, baseline
             planning_spec_hash=current.plan_digest if purpose == 'challenger' else None,
             review_protocol_version=(3 if result.payload.get('version') == 2 else 2) if purpose == 'challenger' else None)
         _write_new(path, json.dumps(result.payload, sort_keys=True, separators=(',', ':')))
-    _restore_completed_revision(store, project, task, baseline, contract)
+    _restore_completed_revision(store, project, task, baseline, contract, config=config)
 
 
-def _restore_completed_revision(store: Store, project: Path, task: str, baseline: str, contract: str) -> None:
+def _restore_completed_revision(
+    store: Store, project: Path, task: str, baseline: str, contract: str,
+    *, config: StageMeshConfig | None = None,
+) -> None:
     spec, approval = load_planning_artifacts(project, task)
     challenge = load_planning_challenge(project, task)
     if spec is None or challenge is None or approval is not None:
@@ -847,6 +875,39 @@ def _restore_completed_revision(store: Store, project: Path, task: str, baseline
         raise PlanningExecutionError(exc.code, str(exc)) from exc
     if result is None:
         return
+    rev_provider = str(result.command.get('provider') or '')
+    chal_provider = str(frozen.challenge.challenger_provider or '')
+    if rev_provider and chal_provider and rev_provider.casefold() == chal_provider.casefold():
+        from .provider_models import models_are_distinct
+
+        chal_receipt = _trusted_receipt(store, CHALLENGER_RECEIPT, task, frozen.digest)
+        spec_entry = config.provider_specs.get(rev_provider) if config is not None else None
+        aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
+        auth_models = (
+            tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
+            if spec_entry is not None
+            else ()
+        )
+        ok = False
+        if (
+            config is not None
+            and config.planning_allow_same_provider_model_independence
+            and chal_receipt is not None
+        ):
+            ok, _ = models_are_distinct(
+                chal_receipt.get("requested_model") if isinstance(chal_receipt.get("requested_model"), str) else None,
+                chal_receipt.get("verified_effective_model") if isinstance(chal_receipt.get("verified_effective_model"), str) else None,
+                result.command.get("requested_model") if isinstance(result.command.get("requested_model"), str) else None,
+                result.command.get("verified_effective_model") if isinstance(result.command.get("verified_effective_model"), str) else None,
+                aliases=aliases,
+                require_verified_effective=True,
+                authorized_models=auth_models,
+            )
+        if not ok:
+            raise PlanningExecutionError(
+                "planning_roles_not_independent",
+                "retained same-provider planner revision lacks verified distinct effective model evidence",
+            )
     _record_receipt(store, PLANNER_RECEIPT, task, baseline, contract, result.artifact_digest,
                     {**result.command, 'execution_id': result.execution_id})
     try:
@@ -854,7 +915,7 @@ def _restore_completed_revision(store: Store, project: Path, task: str, baseline
             challenge_payload=challenge, revised_spec_payload=result.payload)
     except PlanningRevisionRefusal as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
-    _restore_completed_planning(store, project, task, baseline, contract)
+    _restore_completed_planning(store, project, task, baseline, contract, config=config)
 
 
 def _verified_planning_receipt(
