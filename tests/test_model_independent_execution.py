@@ -894,6 +894,14 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     })
     assert extract_verified_effective_model(top_level_model) == "claude-sonnet-5"
 
+    # Typed result/turn.completed with missing/null usage and conflicting top-level model must fail closed
+    conflicting_null_usage = (
+        json.dumps({"type": "turn.completed", "usage": None, "model": "claude-opus-5", "provenance": "PROVIDER_REPORTED"})
+        + "\n"
+        + json.dumps({"type": "result", "result": "ok", "usage": {"input_tokens": 2, "model": "claude-sonnet-5"}, "provenance": "PROVIDER_REPORTED"})
+    )
+    assert extract_verified_effective_model(conflicting_null_usage) is None
+
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
     from stagemesh.efficiency import _recorded_adverse_completion
@@ -944,11 +952,13 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         assert independent_review_verified(adverse_payload) is True
         assert isinstance(adverse_payload["implementation_command_identity"].get("model_policy"), dict)
         assert isinstance(adverse_payload["review_command_identity"].get("model_policy"), dict)
-        # Stripping frozen model_policy from implementer or reviewer identity must fail closed
+        # Stripping frozen model_policy or downgrading independence_basis must fail closed
         impl_no_pol = {k: v for k, v in adverse_payload["implementation_command_identity"].items() if k != "model_policy"}
         rev_no_pol = {k: v for k, v in adverse_payload["review_command_identity"].items() if k != "model_policy"}
         assert independent_review_verified({**adverse_payload, "implementation_command_identity": impl_no_pol}) is False
         assert independent_review_verified({**adverse_payload, "review_command_identity": rev_no_pol}) is False
+        assert independent_review_verified({**adverse_payload, "independence_basis": "same_provider_distinct_command"}) is False
+        assert independent_review_verified({k: v for k, v in adverse_payload.items() if k != "independence_basis"}) is False
         assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is True
         normal_without_policy = {k: v for k, v in normal_role.items() if k != "model_policy"}
         assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_without_policy, "PASSED") is False
@@ -1170,3 +1180,47 @@ def test_defect_2_retroactive_same_provider_policy_cannot_authorize_prior_candid
         assert status is EvidenceStatus.CAPACITY
         bound = contract_for_candidate(store, "task-retro", res.candidate_sha, project)
         assert store.bound_evidence_payloads("task-retro", res.candidate_sha, EvidenceKind.REVIEW, bound.digest) == []
+        # Reviewer must be excluded at dispatch time without even invoking the same-provider CLI
+        assert len(_read_calls(log_file)) == 1
+
+
+def test_adverse_review_prefers_cross_provider_over_same_provider_normal_reviewer(tmp_path: Path) -> None:
+    """When A implements, B performs normal review, and C is qualified for adverse review,
+    adverse review must prefer C (Priority 1 cross-provider) over a second model on B (Priority 2)."""
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    stub_c = _make_dual_role_stub(tmp_path, "prov_c", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["prov_a", "prov_b", "prov_c"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["prov_a"], "REVIEW": ["prov_b", "prov_c"]},
+        },
+        "providers": {
+            "prov_a": {"command": _cmd(stub_a), "models": ["a-1"]},
+            "prov_b": {"command": _cmd(stub_b), "models": ["b-1", "b-2"]},
+            "prov_c": {"command": _cmd(stub_c), "models": ["c-1"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-adv-p1", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        res = PooledExecutor(pool).run(store, "task-adv-p1", None, project)
+        assert res.status is ExecutionStatus.SUCCEEDED and res.candidate_sha is not None
+        reviewer = Reviewer(review_pool=pool, require_independent=True, separate_roles=True)
+        assert reviewer.review(store, "task-adv-p1", res.candidate_sha, project) is EvidenceStatus.PASSED
+        assert reviewer.review(store, "task-adv-p1", res.candidate_sha, project) is EvidenceStatus.PASSED
+        bound = contract_for_candidate(store, "task-adv-p1", res.candidate_sha, project)
+        payloads = store.bound_evidence_payloads("task-adv-p1", res.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        adverse_payload = payloads[-1]
+        assert adverse_payload["review_roles"]["normal"]["provider"] == "prov_b"
+        assert adverse_payload["review_roles"]["adverse"]["provider"] == "prov_c"

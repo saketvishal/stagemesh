@@ -471,15 +471,33 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     from .efficiency import _json_objects
 
     objects = _json_objects(stdout)
-    # Any typed turn/result event that denies model provenance invalidates the entire execution.
+    # Any typed turn/result event that denies model provenance invalidates the entire execution,
+    # and any typed event with missing/null usage that attests a model still participates in consistency checks.
+    typed_extra_models: list[str] = []
     for obj in objects:
         event_type = obj.get("type") if isinstance(obj, dict) else None
-        if isinstance(event_type, str) and event_type in {"result", "turn.completed"} and _model_provenance_denied(obj):
-            return None
+        if isinstance(event_type, str) and event_type in {"result", "turn.completed"}:
+            if _model_provenance_denied(obj):
+                return None
+            if not _is_provider_telemetry_envelope(obj):
+                raw_present = _has_raw_model_field(obj)
+                mu_present = "modelUsage" in obj
+                if raw_present or mu_present:
+                    raw_m = _envelope_raw_model(obj) if raw_present else None
+                    if raw_present and raw_m is None:
+                        return None
+                    mu_m = _model_usage_single_model(obj) if mu_present else None
+                    if mu_present and mu_m is None:
+                        return None
+                    if raw_m is not None and mu_m is not None and raw_m.casefold() != mu_m.casefold():
+                        return None
+                    resolved_extra = raw_m or mu_m
+                    if resolved_extra is not None:
+                        typed_extra_models.append(resolved_extra)
     envelopes = [o for o in objects if _is_provider_telemetry_envelope(o)]
     if not envelopes:
         return None
-    models: list[str] = []
+    models: list[str] = list(typed_extra_models)
     for env in envelopes:
         if _model_provenance_denied(env):
             return None

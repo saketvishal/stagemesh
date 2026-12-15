@@ -989,7 +989,23 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
     """Accept executed review by an independent command, including proof for a shared provider."""
     implementer = payload.get("implementer_provider")
     reviewer = payload.get("review_provider")
-    require_verified = payload.get("independence_basis") == "same_provider_distinct_verified_model"
+    impl_id = payload.get("implementation_command_identity")
+    rev_id = payload.get("review_command_identity")
+    model_keys = ("requested_model", "verified_effective_model", "model_policy")
+    has_model_fields = bool(
+        payload.get("implementer_effective_model")
+        or payload.get("review_effective_model")
+        or (isinstance(impl_id, dict) and any(k in impl_id for k in model_keys))
+        or (isinstance(rev_id, dict) and any(k in rev_id for k in model_keys))
+    )
+    require_verified = payload.get("independence_basis") == "same_provider_distinct_verified_model" or (
+        isinstance(implementer, str)
+        and isinstance(reviewer, str)
+        and _same_provider(implementer, reviewer)
+        and has_model_fields
+    )
+    if require_verified and payload.get("independence_basis") != "same_provider_distinct_verified_model":
+        return False
     return bool(
         payload.get("independent_reviewer") is True
         and payload.get("review_execution_invoked") is True
@@ -1000,8 +1016,8 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
         and _independent_commands(
             implementer,
             reviewer,
-            payload.get("implementation_command_identity"),
-            payload.get("review_command_identity"),
+            impl_id,
+            rev_id,
             require_verified_model_for_same_provider=require_verified,
         )
     )
@@ -1140,11 +1156,23 @@ class Reviewer:
                     if selection_pool is None:
                         adapter, verdicts = None, []
                     else:
+                        prior_role_kwargs: dict[str, object] = {}
+                        if normal and isinstance(normal.get("provider"), str) and normal["provider"]:
+                            try:
+                                sel_params = inspect.signature(selection_pool.review_adapter).parameters.values()
+                            except (AttributeError, TypeError, ValueError):
+                                sel_params = ()
+                            if any(
+                                p.name == "prior_role_providers" or p.kind is inspect.Parameter.VAR_KEYWORD
+                                for p in sel_params
+                            ):
+                                prior_role_kwargs["prior_role_providers"] = (str(normal["provider"]),)
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
                             **_pool_project_context(selection_pool, project),
                             excluded_command_digests=tuple(excluded_commands),
                             preferred_providers=preferred_providers,
+                            **prior_role_kwargs,
                         )
                         if selection_pool is not self.review_pool and adapter is not None:
                             from .autonomy.review_adapter import ScopedReviewAdapter

@@ -501,6 +501,10 @@ class ProviderPool:
         if task_id is not None and candidate_sha is not None:
             frozen = implementation_identity(store, task_id, candidate_sha)
             if frozen is not None:
+                from .review import _valid_role_model_policy
+
+                if _valid_role_model_policy(frozen.get("model_policy"), adapter.name) is None:
+                    return False, "not_independent: candidate implementation lacks authorized same-provider model policy", []
                 for key in ("requested_model", "verified_effective_model"):
                     val = frozen.get(key)
                     if isinstance(val, str) and val:
@@ -1204,6 +1208,7 @@ class ProviderPool:
         self, store: Store, task_id: str, candidate_sha: str, implementer: str | None,
         *, excluded_providers: tuple[str, ...] = (), excluded_command_digests: tuple[str, ...] = (),
         preferred_providers: tuple[str, ...] = (),
+        prior_role_providers: tuple[str, ...] = (),
         project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
         verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha)
@@ -1235,9 +1240,11 @@ class ProviderPool:
                 ),
             )
         if self._model_routing_enabled() and eligible:
+            from .review import _valid_role_model_policy
+
             excluded_impl_models: list[str] = []
+            frozen_impl = implementation_identity(store, task_id, candidate_sha) if implementer else None
             if implementer:
-                frozen_impl = implementation_identity(store, task_id, candidate_sha)
                 if frozen_impl is not None:
                     for key in ("requested_model", "verified_effective_model"):
                         val = frozen_impl.get(key)
@@ -1248,15 +1255,24 @@ class ProviderPool:
                     req = impl_adapter.requested_model_for("code")
                     if req:
                         excluded_impl_models.append(req)
+            prior_providers_cf = {p.casefold() for p in prior_role_providers if p}
             priority_1: list[RuntimeCommandAdapter] = []
             priority_2: list[RuntimeCommandAdapter] = []
             for adapter in eligible:
-                is_same = bool(implementer and adapter.name.casefold() == implementer.casefold())
-                if is_same and self.require_independent:
+                is_same_impl = bool(implementer and adapter.name.casefold() == implementer.casefold())
+                is_same_prior = adapter.name.casefold() in prior_providers_cf
+                if (is_same_impl or is_same_prior) and self.require_independent:
                     if not self.allow_same_provider_model_independence:
                         continue
+                    if is_same_impl and frozen_impl is not None and _valid_role_model_policy(
+                        frozen_impl.get("model_policy"), adapter.name
+                    ) is None:
+                        continue
                     variants = self.eligible_model_adapters(
-                        store, REVIEW, adapter, exclude_models=tuple(excluded_impl_models),
+                        store,
+                        REVIEW,
+                        adapter,
+                        exclude_models=tuple(excluded_impl_models) if is_same_impl else (),
                     )
                     if blocked_commands:
                         variants = [
