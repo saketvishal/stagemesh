@@ -197,7 +197,7 @@ def canonical_model_id(
     seen: set[str] = set()
     for _ in range(8):
         if current in seen:
-            break
+            return None  # cyclic alias chain fails closed
         seen.add(current)
         if current in normalized_aliases:
             current = normalized_aliases[current]
@@ -212,6 +212,8 @@ def canonical_model_id(
             continue
         current = stripped_suffix
         break
+    else:
+        return None  # overlong alias chain fails closed
     return current or None
 
 
@@ -223,16 +225,25 @@ def models_are_distinct(
     *,
     aliases: Mapping[str, str] | None = None,
     require_verified_effective: bool = True,
+    authorized_models: Sequence[str] = (),
 ) -> tuple[bool, str]:
-    """Verify two same-provider executions used genuinely distinct, non-aliased models."""
+    """Verify two same-provider executions used genuinely distinct, non-aliased, authorized models."""
     left_eff_norm = canonical_model_id(left_effective, aliases)
     right_eff_norm = canonical_model_id(right_effective, aliases)
-    if require_verified_effective and (left_eff_norm is None or right_eff_norm is None):
-        return False, "effective_model_unverified"
-    if left_eff_norm is not None and right_eff_norm is not None and left_eff_norm == right_eff_norm:
-        return False, "model_alias_collision"
     left_req_norm = canonical_model_id(left_requested, aliases)
     right_req_norm = canonical_model_id(right_requested, aliases)
+    if require_verified_effective:
+        if left_eff_norm is None or right_eff_norm is None or left_req_norm is None or right_req_norm is None:
+            return False, "effective_model_unverified"
+        if authorized_models:
+            allowed_norm = {
+                norm for m in authorized_models
+                if (norm := canonical_model_id(m, aliases)) is not None
+            }
+            if left_eff_norm not in allowed_norm or right_eff_norm not in allowed_norm:
+                return False, "effective_model_not_authorized"
+    if left_eff_norm is not None and right_eff_norm is not None and left_eff_norm == right_eff_norm:
+        return False, "model_alias_collision"
     if left_req_norm is not None and right_req_norm is not None and left_req_norm == right_req_norm:
         return False, "model_alias_collision"
     if left_eff_norm is not None and right_req_norm is not None and left_eff_norm == right_req_norm:
@@ -355,40 +366,13 @@ def discover_provider_models(
 
 
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
-    """Extract a verified effective model ID from structured provider telemetry/output only.
+    """Extract a verified effective model ID from validated provider usage telemetry only.
 
-    Never infers or fabricates an effective model from requested CLI arguments.
+    Never infers an effective model from requested CLI arguments or arbitrary assistant prose/JSON lines.
     """
     from .efficiency import extract_usage
 
     usage = extract_usage(stdout, stderr)
     if usage is not None and usage.model:
         return safe_model_id(usage.model)
-    for stream in (stdout, stderr):
-        if not stream:
-            continue
-        for line in stream.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("{") or not stripped.endswith("}"):
-                continue
-            try:
-                parsed = json.loads(stripped)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(parsed, dict):
-                continue
-            for key in ("verified_effective_model", "effective_model", "model", "model_id"):
-                candidate = parsed.get(key)
-                if isinstance(candidate, str):
-                    safe = safe_model_id(candidate)
-                    if safe is not None:
-                        return safe
-            nested = parsed.get("usage")
-            if isinstance(nested, dict):
-                for key in ("verified_effective_model", "effective_model", "model", "model_id"):
-                    candidate = nested.get(key)
-                    if isinstance(candidate, str):
-                        safe = safe_model_id(candidate)
-                        if safe is not None:
-                            return safe
     return None

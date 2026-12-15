@@ -301,7 +301,7 @@ def _parse_planning_challenge(
         from .provider_models import models_are_distinct
 
         distinct, _ = models_are_distinct(
-            None, planner_model, None, challenger_model, require_verified_effective=True,
+            planner_model, planner_model, challenger_model, challenger_model, require_verified_effective=True,
         )
         if independence_basis != "same_provider_distinct_verified_model" or not distinct:
             problems.append("planner_provider and challenger_provider must be different")

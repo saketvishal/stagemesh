@@ -158,17 +158,17 @@ def classify_failure(
     if _QUOTA.search(combined):
         return True, "quota_rate_limit"
 
-    if _MODEL_UNAVAILABLE.search(combined):
-        return True, MODEL_UNAVAILABLE
-
-    if any(m in combined for m in ["forbidden", "403"]):
-        return True, "authentication_failure"
-
     if any(m in combined for m in [
         "503", "502", "service unavailable", "bad gateway", "connection refused",
         "connection reset", "overloaded", "server_error", "timed out", "timeout"
     ]):
         return True, "transient_provider_failure"
+
+    if any(m in combined for m in ["forbidden", "403"]):
+        return True, "authentication_failure"
+
+    if _MODEL_UNAVAILABLE.search(combined):
+        return True, MODEL_UNAVAILABLE
 
     return False, "implementation_failure"
 

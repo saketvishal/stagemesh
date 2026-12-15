@@ -821,6 +821,7 @@ def _independent_commands(
     *,
     require_verified_model_for_same_provider: bool = False,
     aliases: dict[str, str] | None = None,
+    authorized_models: tuple[str, ...] = (),
 ) -> bool:
     from .provider_models import models_are_distinct
 
@@ -834,33 +835,21 @@ def _independent_commands(
     ):
         if set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"]):
             return False
-        if _same_provider(implementer, reviewer):
+        if _same_provider(implementer, reviewer) and require_verified_model_for_same_provider:
             impl_req = implementation_identity.get("requested_model")
             impl_eff = implementation_identity.get("verified_effective_model")
             rev_req = review_identity.get("requested_model")
             rev_eff = review_identity.get("verified_effective_model")
-            if require_verified_model_for_same_provider:
-                distinct, _ = models_are_distinct(
-                    impl_req if isinstance(impl_req, str) else None,
-                    impl_eff if isinstance(impl_eff, str) else None,
-                    rev_req if isinstance(rev_req, str) else None,
-                    rev_eff if isinstance(rev_eff, str) else None,
-                    aliases=aliases,
-                    require_verified_effective=True,
-                )
-                return distinct
-            if any(isinstance(v, str) and v for v in (impl_req, impl_eff)) and any(
-                isinstance(v, str) and v for v in (rev_req, rev_eff)
-            ):
-                distinct, _ = models_are_distinct(
-                    impl_req if isinstance(impl_req, str) else None,
-                    impl_eff if isinstance(impl_eff, str) else None,
-                    rev_req if isinstance(rev_req, str) else None,
-                    rev_eff if isinstance(rev_eff, str) else None,
-                    aliases=aliases,
-                    require_verified_effective=False,
-                )
-                return distinct
+            distinct, _ = models_are_distinct(
+                impl_req if isinstance(impl_req, str) else None,
+                impl_eff if isinstance(impl_eff, str) else None,
+                rev_req if isinstance(rev_req, str) else None,
+                rev_eff if isinstance(rev_eff, str) else None,
+                aliases=aliases,
+                require_verified_effective=True,
+                authorized_models=authorized_models,
+            )
+            return distinct
         return True
     return not _same_provider(implementer, reviewer)
 
@@ -1330,10 +1319,15 @@ class Reviewer:
                             and self.review_pool._model_routing_enabled()
                         )
                         provider_aliases: dict[str, str] = {}
+                        authorized_models: tuple[str, ...] = ()
                         if self.review_pool is not None and final_provider in self.review_pool.adapters:
                             pool_adapter = self.review_pool.adapters[final_provider]
                             if hasattr(pool_adapter, "alias_map"):
                                 provider_aliases = pool_adapter.alias_map()
+                            models_list: list[str] = list(getattr(pool_adapter, "models", ()))
+                            for _, role_entries in getattr(pool_adapter, "role_models", ()):
+                                models_list.extend(role_entries)
+                            authorized_models = tuple(dict.fromkeys(models_list))
                         require_verified_model = bool(same_provider and model_routing_active)
                         independent = _independent_commands(
                             implementer,
@@ -1342,6 +1336,7 @@ class Reviewer:
                             final_identity,
                             require_verified_model_for_same_provider=require_verified_model,
                             aliases=provider_aliases,
+                            authorized_models=authorized_models,
                         )
                         review_payload["independent_reviewer"] = independent
                         if independent:

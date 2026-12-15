@@ -193,32 +193,43 @@ def _planning_candidates(
                         priority_2.append(variant)
         expanded = priority_1 + priority_2
     else:
-        expanded = []
+        priority_1_plan: list[RuntimeCommandAdapter] = []
+        priority_2_plan: list[RuntimeCommandAdapter] = []
         for adapter in ordered:
             variants = pool.eligible_model_adapters(store, REVIEW, adapter, role=effective_role)
             if require_pair:
-                other_providers_exist = any(
-                    other.name.casefold() != adapter.name.casefold()
-                    and bool(pool.eligible_model_adapters(store, REVIEW, other, role="CHALLENGER"))
+                cross_provider_variants = [
+                    cv
                     for other in eligible
-                )
-                if other_providers_exist:
-                    expanded.extend(variants)
-                elif allow_same:
-                    aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
-                    challenger_variants = pool.eligible_model_adapters(store, REVIEW, adapter, role="CHALLENGER")
-                    challenger_norms = {
-                        canonical_model_id(v.requested_model_for("review"), aliases)
-                        for v in challenger_variants
-                        if hasattr(v, "requested_model_for") and v.requested_model_for("review")
-                    }
-                    for variant in variants:
+                    if other.name.casefold() != adapter.name.casefold()
+                    for cv in pool.eligible_model_adapters(store, REVIEW, other, role="CHALLENGER")
+                ]
+                for variant in variants:
+                    variant_id = _review_identity(variant)
+                    has_cross_provider_partner = any(
+                        not _identities_overlap(variant_id, _review_identity(cv))
+                        for cv in cross_provider_variants
+                    )
+                    if has_cross_provider_partner:
+                        priority_1_plan.append(variant)
+                        continue
+                    if allow_same:
+                        aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
+                        challenger_variants = pool.eligible_model_adapters(store, REVIEW, adapter, role="CHALLENGER")
                         v_req = variant.requested_model_for("review") if hasattr(variant, "requested_model_for") else None
                         v_norm = canonical_model_id(v_req, aliases) if v_req else None
-                        if v_norm is not None and any(cn != v_norm for cn in challenger_norms if cn is not None):
-                            expanded.append(variant)
+                        has_same_provider_partner = v_norm is not None and any(
+                            not _identities_overlap(variant_id, _review_identity(cv))
+                            and (cn := canonical_model_id(cv.requested_model_for("review"), aliases)) is not None
+                            and cn != v_norm
+                            for cv in challenger_variants
+                            if hasattr(cv, "requested_model_for") and cv.requested_model_for("review")
+                        )
+                        if has_same_provider_partner:
+                            priority_2_plan.append(variant)
             else:
-                expanded.extend(variants)
+                priority_1_plan.extend(variants)
+        expanded = priority_1_plan + priority_2_plan
     if not expanded:
         raise PlanningExecutionError(
             "planning_roles_unavailable",
@@ -1487,9 +1498,13 @@ def _freeze_challenge_with_independence(
         planner_eff = planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None
         challenger_req, challenger_eff = _last_planning_model_evidence.get()
         aliases = challenger_adapter.alias_map() if hasattr(challenger_adapter, "alias_map") else {}
+        auth_models: list[str] = list(getattr(challenger_adapter, "models", ()))
+        for _, role_entries in getattr(challenger_adapter, "role_models", ()):
+            auth_models.extend(role_entries)
         distinct, reason = models_are_distinct(
             planner_req, planner_eff, challenger_req, challenger_eff,
             aliases=aliases, require_verified_effective=True,
+            authorized_models=tuple(dict.fromkeys(auth_models)),
         )
         if not distinct:
             code = "effective_model_unverified" if reason == "effective_model_unverified" else "planning_roles_not_independent"

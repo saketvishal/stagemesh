@@ -130,42 +130,41 @@ if model and "quota-exhausted" in model:
     sys.exit(1)
 
 effective = None if (model and "unverified" in model) else ("model-alpha" if (model and "alias-target-a" in model) else model)
-usage_line = json.dumps({{"usage": {{"input_tokens": 10, "output_tokens": 5, "model": effective}}, "provenance": "provider"}}) if effective else ""
+
+def emit(text_body):
+    if effective:
+        print(json.dumps({{
+            "type": "result",
+            "result": text_body,
+            "usage": {{"input_tokens": 10, "output_tokens": 5, "model": effective}},
+            "provenance": "provider",
+        }}))
+    else:
+        print(text_body)
 
 if "planning_spec_hash" in prompt or "challenge" in prompt.lower() and "verdict" in prompt.lower() and "required_decisions" in prompt.lower():
-    response = json.dumps({{"verdict": "accept", "findings": [], "required_decisions": []}})
-    if usage_line:
-        print(usage_line, file=sys.stderr)
-    print(response)
+    emit(json.dumps({{"verdict": "accept", "findings": [], "required_decisions": []}}))
     sys.exit(0)
 
 if "affected_paths" in prompt and "non_goals" in prompt and "acceptance_checks" in prompt:
-    response = json.dumps({{
+    emit(json.dumps({{
         "behavior": ["Update app value"],
         "non_goals": ["No unrelated files"],
         "affected_paths": ["app.py"],
         "spec_refs": [],
         "acceptance_checks": ["Check app.py"],
-    }})
-    if usage_line:
-        print(usage_line, file=sys.stderr)
-    print(response)
+    }}))
     sys.exit(0)
 
 if "decision" in prompt.lower() and "findings" in prompt.lower():
-    response = json.dumps({{"decision": "PASS", "findings": []}})
-    if usage_line:
-        print(usage_line, file=sys.stderr)
-    print(response)
+    emit(json.dumps({{"decision": "PASS", "findings": []}}))
     sys.exit(0)
 
 # Implementation mode: modify app.py in cwd
 target = pathlib.Path.cwd() / "app.py"
 if target.exists():
     target.write_text(f"VALUE = 2  # by {name}/{{model}}\\n", encoding="utf-8")
-if usage_line:
-    print(usage_line, file=sys.stderr)
-print("implemented")
+emit("implemented")
 """,
     )
 
@@ -257,6 +256,24 @@ def test_alias_and_unverified_effective_model_checks() -> None:
 
     assert extract_verified_effective_model('{"usage":{"model":"gpt-5-codex"},"provenance":"provider"}') == "gpt-5-codex"
     assert extract_verified_effective_model("plain text without model telemetry") is None
+    # Arbitrary assistant JSON without valid provider usage envelope must NOT be accepted
+    assert extract_verified_effective_model('{"effective_model":"spoofed-model"}') is None
+
+    # Cyclic alias chains fail closed
+    assert canonical_model_id("a", {"a": "b", "b": "a"}) is None
+    ok_cycle, _ = models_are_distinct(
+        "a", "a", "b", "b", aliases={"a": "b", "b": "a"}, require_verified_effective=True,
+    )
+    assert ok_cycle is False
+
+    # Unapproved provider-side model substitution fails closed
+    ok_unauth, reason_unauth = models_are_distinct(
+        "m1", "m1", "m2", "unapproved-model",
+        require_verified_effective=True,
+        authorized_models=("m1", "m2"),
+    )
+    assert ok_unauth is False
+    assert reason_unauth == "effective_model_not_authorized"
 
 
 # --- Scenario A: Multiple providers available -> prefers independent providers (Priority 1) ---

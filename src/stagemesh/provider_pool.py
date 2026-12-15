@@ -460,7 +460,10 @@ class ProviderPool:
             if norm is None or norm in cooled or norm in excluded or norm in seen:
                 continue
             seen.add(norm)
-            variants.append(adapter.with_model(model, capability))
+            variant = adapter.with_model(model, capability)
+            if self._live_acceptance_problem(store, variant, capability):
+                continue
+            variants.append(variant)
         return variants
 
     def _same_provider_models_available(
@@ -1473,7 +1476,16 @@ class PooledExecutor(Executor):
                     model_variants = self.pool.eligible_model_adapters(store, IMPLEMENT, adapter)
                     if not model_variants:
                         continue
-                    adapter = model_variants[0]
+                    if self.pool.require_independent and len(model_variants) > 1:
+                        review_verdicts = self.pool.evaluate(store, REVIEW, task_id, project=project)
+                        eligible_reviewers = [self.pool.adapters[v.provider] for v in review_verdicts if v.eligible]
+                        paired = [
+                            v for v in model_variants
+                            if self.pool._has_independent_pair(store, [v], eligible_reviewers)
+                        ]
+                        adapter = paired[0] if paired else model_variants[0]
+                    else:
+                        adapter = model_variants[0]
                 if index:
                     verb = "made no progress" if reasons[-1].startswith(NO_IMPLEMENTATION_CHANGE) else "failed"
                     log(f"  fallback: {previous_name} {verb} ({reasons[-1]}) -> trying {adapter.name}")

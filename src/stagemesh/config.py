@@ -905,6 +905,11 @@ def _model_aliases(name: str, value: object) -> tuple[tuple[str, str], ...]:
         ):
             raise ConfigValidationError(f"provider {name} model_aliases must map valid model IDs")
         entries.append((raw_alias, raw_target))
+    alias_dict = dict(entries)
+    from .provider_models import canonical_model_id
+    for alias in alias_dict:
+        if canonical_model_id(alias, alias_dict) is None:
+            raise ConfigValidationError(f"provider {name} model_aliases contains a cyclic or overlong alias chain")
     return tuple(sorted(entries))
 
 
