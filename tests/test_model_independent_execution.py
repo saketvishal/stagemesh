@@ -1266,3 +1266,49 @@ def test_planner_only_config_with_models_does_not_require_challenger(tmp_path: P
         calls = _read_calls(log_file)
         assert len(calls) == 1
         assert calls[0]["stub"] == "prov_a" and calls[0]["model"] == "alpha-1"
+
+
+def test_planner_revision_refuses_unverified_or_colliding_same_provider_effective_model(tmp_path: Path) -> None:
+    """Automatic same-provider planner revision must verify effective model distinctness against the retained challenger."""
+    from stagemesh.planning_execution import (
+        _freeze_planner_revision_with_independence,
+        _last_planning_model_evidence,
+    )
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "providers": {
+            "solo": {"command": _cmd(stub_solo), "models": ["plan-m", "chal-m"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, _ = _create_task(store, project, "task-rev-check", baseline)
+        config = load_config(project, detect_remote=False)
+        adapter = adapters_from_config(config, unattended=True)[0].with_model("plan-m", "review")
+        challenger = {
+            "provider": "solo",
+            "requested_model": "chal-m",
+            "verified_effective_model": "chal-m",
+        }
+        token = _last_planning_model_evidence.set(("plan-m", "chal-m"))
+        try:
+            with pytest.raises(PlanningExecutionError) as exc_info:
+                _freeze_planner_revision_with_independence(
+                    {}, contract_hash, baseline, project, challenger, adapter, allow_same_provider_models=True,
+                )
+            assert exc_info.value.code == "planning_roles_not_independent"
+        finally:
+            _last_planning_model_evidence.reset(token)
+
+        token = _last_planning_model_evidence.set(("plan-m", None))
+        try:
+            with pytest.raises(PlanningExecutionError) as exc_info:
+                _freeze_planner_revision_with_independence(
+                    {}, contract_hash, baseline, project, challenger, adapter, allow_same_provider_models=True,
+                )
+            assert exc_info.value.code == "effective_model_unverified"
+        finally:
+            _last_planning_model_evidence.reset(token)
