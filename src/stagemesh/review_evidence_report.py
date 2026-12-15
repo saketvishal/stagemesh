@@ -37,6 +37,7 @@ _DOCUMENT_KEYS = frozenset({
     "contract_hash", "baseline_sha", "policy_digest", "implementer", "reviews",
 })
 _IDENTITY_KEYS = frozenset({"provider", "command_digest", "alias_digests", "execution_id"})
+_OPTIONAL_MODEL_KEYS = frozenset({"requested_model", "verified_effective_model"})
 _REVIEW_KEYS = _IDENTITY_KEYS | frozenset({"verdict", "findings", "completed"})
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -223,17 +224,19 @@ class _Actor:
     provider: str
     aliases: frozenset[str]
     execution_id: str
+    requested_model: str | None = None
+    verified_effective_model: str | None = None
 
 
 def _identity(value: object, failures: list[str]) -> _Actor | None:
-    if not isinstance(value, dict) or set(value) != _IDENTITY_KEYS:
+    if not isinstance(value, dict) or not _IDENTITY_KEYS <= set(value) or (set(value) - _IDENTITY_KEYS) - _OPTIONAL_MODEL_KEYS:
         _add(failures, "malformed_identity")
         return None
     return _actor(value, failures)
 
 
 def _review(value: object, failures: list[str]) -> _Actor | None:
-    if not isinstance(value, dict) or set(value) != _REVIEW_KEYS:
+    if not isinstance(value, dict) or not _REVIEW_KEYS <= set(value) or (set(value) - _REVIEW_KEYS) - _OPTIONAL_MODEL_KEYS:
         _add(failures, "malformed_identity")
         return None
     if value.get("completed") is not True or value.get("verdict") != VERDICT_PASS:
@@ -271,16 +274,40 @@ def _actor(value: Mapping[str, object], failures: list[str]) -> _Actor | None:
     if not isinstance(execution_id, str) or not execution_id.strip():
         _add(failures, "malformed_identity")
         return None
-    return _Actor(provider.strip(), aliases, execution_id)
+    req_model = value.get("requested_model")
+    eff_model = value.get("verified_effective_model")
+    if req_model is not None and (not isinstance(req_model, str) or not req_model.strip()):
+        _add(failures, "malformed_identity")
+        return None
+    if eff_model is not None and (not isinstance(eff_model, str) or not eff_model.strip()):
+        _add(failures, "malformed_identity")
+        return None
+    return _Actor(
+        provider.strip(),
+        aliases,
+        execution_id,
+        req_model.strip() if isinstance(req_model, str) else None,
+        eff_model.strip() if isinstance(eff_model, str) else None,
+    )
 
 
 def _distinct(actors: list[tuple[str, _Actor]], failures: list[str]) -> None:
+    from .provider_models import models_are_distinct
+
     execution_ids = [actor.execution_id for _, actor in actors]
     if len(execution_ids) != len(set(execution_ids)):
         _add(failures, "duplicate_execution")
     for index, (_, actor) in enumerate(actors):
         for _, other in actors[index + 1:]:
             if actor.provider.casefold() == other.provider.casefold():
-                _add(failures, "same_provider")
+                distinct, _ = models_are_distinct(
+                    actor.requested_model,
+                    actor.verified_effective_model,
+                    other.requested_model,
+                    other.verified_effective_model,
+                    require_verified_effective=True,
+                )
+                if not distinct:
+                    _add(failures, "same_provider")
             if actor.aliases & other.aliases:
                 _add(failures, "shared_command_digest")

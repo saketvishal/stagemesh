@@ -792,3 +792,218 @@ def test_scenario_j_existing_config_without_model_routing_preserves_behavior(tmp
     project, store, _ = _init_repo(tmp_path, config_data)
     with closing(store), pytest.raises(ConfigValidationError, match="must be different"):
         load_config(project, detect_remote=False)
+
+
+# --- Regression tests for Audit Defects 1-4 ---
+
+def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_model_usage() -> None:
+    claude_stdout = json.dumps({
+        "type": "result",
+        "result": '{"decision":"PASS","findings":[]}',
+        "session_id": "c60942d5-4928-43b3-b712-51831c7b2606",
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 2, "output_tokens": 4},
+        "modelUsage": {
+            "claude-sonnet-5": {"inputTokens": 2, "outputTokens": 4, "costUSD": 0.01},
+        },
+    })
+    assert extract_verified_effective_model(claude_stdout) == "claude-sonnet-5"
+
+    grok_stdout = json.dumps({
+        "text": '{"decision":"PASS","findings":[]}',
+        "stopReason": "end_turn",
+        "sessionId": "01a27bbb-d65b-7623-b2c7-e611bc7e7300",
+        "requestId": "9791a7eb-ffc0-4175-94db-872ac6aa0c4d",
+        "usage": {"input_tokens": 17650, "output_tokens": 23},
+        "modelUsage": {
+            "grok-4.7": {"inputTokens": 17650, "outputTokens": 23, "modelCalls": 1, "costUSD": 0.036},
+        },
+    })
+    assert extract_verified_effective_model(grok_stdout) == "grok-4.7"
+
+    # Ambiguous multi-model modelUsage must fail closed
+    ambiguous = json.dumps({
+        "type": "result",
+        "result": "ok",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "modelUsage": {
+            "claude-sonnet-5": {"inputTokens": 5},
+            "claude-opus-5": {"inputTokens": 5},
+        },
+    })
+    assert extract_verified_effective_model(ambiguous) is None
+
+
+def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
+    from stagemesh.efficiency import _recorded_adverse_completion
+    from stagemesh.review_evidence_report import (
+        REQUIREMENT_ADVERSE,
+        SCHEMA,
+        sign_review_evidence,
+        verify_review_evidence,
+    )
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "providers": {
+            "solo": {"command": _cmd(stub_solo), "models": ["model-impl", "model-normal", "model-adverse"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, _ = _create_task(store, project, "task-d2", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        res = PooledExecutor(pool).run(store, "task-d2", None, project)
+        assert res.status is ExecutionStatus.SUCCEEDED and res.candidate_sha is not None
+        reviewer = Reviewer(review_pool=pool, require_independent=True, separate_roles=True)
+        assert reviewer.review(store, "task-d2", res.candidate_sha, project) is EvidenceStatus.PASSED
+        assert reviewer.review(store, "task-d2", res.candidate_sha, project) is EvidenceStatus.PASSED
+
+        bound = contract_for_candidate(store, "task-d2", res.candidate_sha, project)
+        payloads = store.bound_evidence_payloads("task-d2", res.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        adverse_payload = payloads[-1]
+        normal_role = adverse_payload["review_roles"]["normal"]
+        adverse_role = adverse_payload["review_roles"]["adverse"]
+        assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is True
+
+        impl_id = implementation_identity(store, "task-d2", res.candidate_sha)
+        assert impl_id is not None
+        doc = {
+            "schema": SCHEMA,
+            "repository": "acme/demo",
+            "task_id": "task-d2",
+            "requirement": REQUIREMENT_ADVERSE,
+            "head_sha": res.candidate_sha,
+            "candidate_sha": res.candidate_sha,
+            "contract_hash": contract_hash,
+            "baseline_sha": baseline,
+            "policy_digest": adverse_payload["adverse_policy_digest"],
+            "implementer": {
+                "provider": impl_id["provider"],
+                "command_digest": impl_id["command_digest"],
+                "alias_digests": impl_id["alias_digests"],
+                "execution_id": impl_id["execution_ids"][0],
+                "requested_model": impl_id["requested_model"],
+                "verified_effective_model": impl_id["verified_effective_model"],
+            },
+            "reviews": {
+                "normal": {
+                    "provider": normal_role["provider"],
+                    "command_digest": normal_role["command_digest"],
+                    "alias_digests": normal_role["alias_digests"],
+                    "execution_id": normal_role["execution_id"],
+                    "requested_model": normal_role["requested_model"],
+                    "verified_effective_model": normal_role["verified_effective_model"],
+                    "verdict": "PASS",
+                    "findings": [],
+                    "completed": True,
+                },
+                "adverse": {
+                    "provider": adverse_role["provider"],
+                    "command_digest": adverse_role["command_digest"],
+                    "alias_digests": adverse_role["alias_digests"],
+                    "execution_id": adverse_role["execution_id"],
+                    "requested_model": adverse_role["requested_model"],
+                    "verified_effective_model": adverse_role["verified_effective_model"],
+                    "verdict": "PASS",
+                    "findings": [],
+                    "completed": True,
+                },
+            },
+        }
+        key = b"k" * 32
+        envelope = sign_review_evidence(doc, key)
+        report = verify_review_evidence(
+            envelope,
+            approved_requirement=REQUIREMENT_ADVERSE,
+            expected_repository="acme/demo",
+            expected_task_id="task-d2",
+            expected_head_sha=res.candidate_sha,
+            expected_candidate_sha=res.candidate_sha,
+            expected_contract_hash=contract_hash,
+            expected_baseline_sha=baseline,
+            expected_policy_digest=adverse_payload["adverse_policy_digest"],
+            signing_key=key,
+        )
+        assert report.accepted is True, report.failures
+
+
+def test_defect_3_evaluate_still_runs_governed_review_problem_for_same_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import stagemesh.provider_pool as pp
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "providers": {
+            "solo": {"command": _cmd(stub_solo), "models": ["model-one", "model-two"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-d3", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        res = PooledExecutor(pool).run(store, "task-d3", None, project)
+        assert res.status is ExecutionStatus.SUCCEEDED and res.candidate_sha is not None
+
+        called = []
+        def fake_governed_problem(*_args, **_kwargs):
+            called.append(True)
+            return "operation_review_not_independent"
+
+        monkeypatch.setattr(pp, "_governed_review_problem", fake_governed_problem)
+        verdicts = pool.evaluate(store, REVIEW, "task-d3", implementer="solo", project=project, candidate_sha=res.candidate_sha)
+        assert called == [True]
+        assert verdicts[0].eligible is False
+        assert verdicts[0].reason == "operation_review_not_independent"
+
+
+def test_defect_4_non_governed_planning_with_provider_models_uses_model_pool(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a), "models": ["missing-model-1", "alpha-good"]},
+            "beta": {"command": _cmd(stub_b), "models": ["beta-good"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, contract_json = _create_task(store, project, "task-d4", baseline)
+        config = load_config(project, detect_remote=False)
+        ensure_executed_planning(store, project, "task-d4", contract_hash, contract_json, baseline, config=config)
+        calls = _read_calls(log_file)
+        assert any(c["stub"] == "prov_a" and c["model"] == "alpha-good" for c in calls)
+        assert any(c["stub"] == "prov_b" and c["model"] == "beta-good" for c in calls)

@@ -1020,9 +1020,21 @@ def _recorded_adverse_completion(
             return False
     elif verdict not in (VERDICT_FAIL_WITH_FINDINGS, LEGACY_FAIL) or not _complete_findings(adverse.get("findings")):
         return False
+    from .provider_models import models_are_distinct
+
+    same_provider = _same_provider(adverse["provider"], normal["provider"])
+    if same_provider:
+        distinct, _ = models_are_distinct(
+            normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None,
+            normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None,
+            adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None,
+            adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None,
+            require_verified_effective=True,
+        )
+        if not distinct:
+            return False
     return (
-        not _same_provider(adverse["provider"], normal["provider"])
-        and adverse["execution_id"] != normal["execution_id"]
+        adverse["execution_id"] != normal["execution_id"]
         and not set(adverse["alias_digests"]).intersection(normal["alias_digests"])
     )
 

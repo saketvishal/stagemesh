@@ -427,6 +427,7 @@ def ensure_executed_planning(
                 if (
                     config.governance_profile == "governed-sdd"
                     or config.planning_allow_same_provider_model_independence
+                    or any(spec.models or spec.role_models for spec in config.provider_specs.values())
                 ) else None,
             )
     except (IntegrationLockTimeout, OSError) as exc:

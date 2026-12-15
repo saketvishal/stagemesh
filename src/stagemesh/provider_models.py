@@ -365,31 +365,57 @@ def discover_provider_models(
     }
 
 
+def _model_usage_single_model(envelope: Mapping[str, object]) -> str | None:
+    """Extract the single verified effective model key from a provider `modelUsage` map, or None if absent/ambiguous."""
+    raw = envelope.get("modelUsage")
+    if not isinstance(raw, dict) or len(raw) != 1:
+        return None
+    (model_key, stats), = raw.items()
+    if not isinstance(model_key, str) or not isinstance(stats, dict):
+        return None
+    return safe_model_id(model_key)
+
+
+def _is_provider_telemetry_envelope(obj: object) -> bool:
+    if not isinstance(obj, dict) or not isinstance(obj.get("usage"), dict):
+        return False
+    provenance = obj.get("provenance")
+    if provenance is not None and provenance != "provider":
+        return False
+    if obj.get("type") in {"result", "turn.completed"}:
+        return True
+    # Headless CLI JSON result envelopes (e.g. grok --output-format json) carry stopReason + sessionId/requestId + modelUsage.
+    has_stop = isinstance(obj.get("stopReason") or obj.get("stop_reason"), str)
+    has_session = isinstance(obj.get("sessionId") or obj.get("session_id") or obj.get("requestId"), str)
+    has_model_usage = isinstance(obj.get("modelUsage"), dict)
+    return has_stop and has_session and has_model_usage
+
+
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
-    Rejects arbitrary assistant text or standalone JSON objects without provider envelope typing (`result` / `turn.completed`).
+    Supports both `usage.model` and single-model `modelUsage` maps (used by Claude and Grok JSON envelopes).
+    Rejects arbitrary assistant text, standalone JSON objects without provider envelope typing, and ambiguous multi-model maps.
     """
     from .efficiency import _json_objects, _usage_from
 
     objects = _json_objects(stdout)
-    envelopes = [
-        o for o in objects
-        if isinstance(o, dict)
-        and o.get("type") in {"result", "turn.completed"}
-        and "usage" in o
-        and (o.get("provenance") is None or o.get("provenance") == "provider")
-    ]
+    envelopes = [o for o in objects if _is_provider_telemetry_envelope(o)]
     if not envelopes:
         return None
     models: list[str] = []
     for env in envelopes:
         usage = _usage_from(env.get("usage"), env)
-        if usage is None or not usage.model:
+        usage_model = safe_model_id(usage.model) if (usage is not None and usage.model) else None
+        model_usage_present = "modelUsage" in env
+        mu_model = _model_usage_single_model(env) if model_usage_present else None
+        if model_usage_present and mu_model is None:
+            return None  # ambiguous or malformed modelUsage fails closed
+        if usage_model is not None and mu_model is not None and usage_model.casefold() != mu_model.casefold():
+            return None  # conflicting model attestations fail closed
+        resolved = usage_model or mu_model
+        if resolved is None:
             return None
-        safe = safe_model_id(usage.model)
-        if safe is None:
-            return None
-        models.append(safe)
-    unique = set(models)
-    return next(iter(unique)) if len(unique) == 1 else None
+        models.append(resolved)
+    unique = {m.casefold() for m in models}
+    return models[0] if len(unique) == 1 else None

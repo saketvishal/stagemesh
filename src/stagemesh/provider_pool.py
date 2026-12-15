@@ -154,6 +154,22 @@ def _governed_review_problem(
             return "paused_by_operator"
         if adapter.denied:
             return "not_authorized"
+        models_fn = getattr(adapter, "models_for_role", None)
+        configured_models = models_fn(REVIEW) if callable(models_fn) else ()
+        if configured_models:
+            first_error: str | None = None
+            for model in configured_models:
+                variant = adapter.with_model(model, "review")
+                v_cmd = command_snapshot(variant.name, variant.command_for("review"), variant.identity_commands("review"))
+                try:
+                    require_review_dispatch_independence(
+                        store, root, task_id, str(candidate["sha"]), v_cmd, adapter=variant, launch_cwd=root,
+                    )
+                    return None
+                except OperationRefusal as exc:
+                    if first_error is None:
+                        first_error = exc.code
+            return first_error
         command = command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review"))
         # Match retained readiness from the current project. Dispatch must still prove the actual review checkout.
         require_review_dispatch_independence(store, root, task_id, str(candidate["sha"]), command, adapter=adapter, launch_cwd=root)
@@ -563,6 +579,11 @@ class ProviderPool:
                     )
                     if not ok_same:
                         verdicts.append(Verdict(name, False, same_reason))
+                    elif (
+                        task_id is not None
+                        and (problem := _governed_review_problem(store, task_id, adapter, authority_project, candidate_sha))
+                    ):
+                        verdicts.append(Verdict(name, False, problem))
                     else:
                         verdicts.append(Verdict(name, True, "eligible"))
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
