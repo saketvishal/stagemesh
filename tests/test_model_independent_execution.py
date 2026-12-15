@@ -212,6 +212,11 @@ def test_model_qualification_distinguishes_all_states_and_failure_scopes() -> No
     assert reason_q == "quota_rate_limit"
     assert failure_scope(reason_q) == "provider_account"
 
+    is_cap_5h, reason_5h = classify_failure(1, "You've hit your 5-hour limit · resets 3:20pm (America/Chicago)", "")
+    assert is_cap_5h is True
+    assert reason_5h == "quota_rate_limit"
+    assert failure_scope(reason_5h) == "provider_account"
+
     is_cap_a, reason_a = classify_failure(1, "", "401 unauthorized: please log in")
     assert is_cap_a is True
     assert reason_a == "authentication_failure"

@@ -66,6 +66,7 @@ class ExecutionResult:
 
 _QUOTA = re.compile(
     r"weekly limit|usage limit|usage cap|plan limit|capacity exhausted|"
+    r"hit your [^\n]{0,30}limit|\b\d+-hour limit|hourly limit|session limit|"
     r"rate[_ ]limit|quota exceeded|exceeded your current quota|too many requests|"
     r"\b429\b|insufficient_quota|overloaded_error|rate_limit_error|"
     r"credit balance|out of credits|insufficient credits|resource_exhausted|quota exhausted|usage limit reached|"
