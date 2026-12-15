@@ -364,6 +364,32 @@ def _projected_planning_state(store, project, task, current, baseline, contract,
         revised = provider_planning_operations.completed_planning_result(store, revised_inputs) if revised_inputs is not None else None
         if revised is None:
             return None, False
+        if _identities_overlap(challenger, revised.command):
+            raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
+        if str(revised.command.get("provider") or "").casefold() == str(challenger["provider"]).casefold():
+            from .provider_models import models_are_distinct
+
+            ok_rev = False
+            if config is not None and config.planning_allow_same_provider_model_independence:
+                spec_entry = config.provider_specs.get(str(challenger["provider"]))
+                aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
+                auth_models = (
+                    tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
+                    if spec_entry is not None
+                    else ()
+                )
+                if auth_models:
+                    ok_rev, _ = models_are_distinct(
+                        challenger.get("requested_model") if isinstance(challenger.get("requested_model"), str) else None,
+                        challenger.get("verified_effective_model") if isinstance(challenger.get("verified_effective_model"), str) else None,
+                        revised.command.get("requested_model") if isinstance(revised.command.get("requested_model"), str) else None,
+                        revised.command.get("verified_effective_model") if isinstance(revised.command.get("verified_effective_model"), str) else None,
+                        aliases=aliases,
+                        require_verified_effective=True,
+                        authorized_models=auth_models,
+                    )
+            if not ok_rev:
+                raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
         # The durable revision can publish locally; only its subsequent challenge may need a provider.
         spec, challenge, current = revised.payload, None, revised_inputs
     return None, False

@@ -479,16 +479,6 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
     return has_stop and has_session
 
 
-_BRACKET_LOG_PREFIX = re.compile(r"^\[[A-Za-z][A-Za-z0-9_.:/\- ]*\]\s")
-
-
-def _is_plain_bracket_log_line(text: str, start: int) -> bool:
-    """True only for plain-text log tags like `[INFO] message` that contain no JSON object syntax."""
-    nl = text.find("\n", start)
-    line = text[start:] if nl < 0 else text[start:nl]
-    return bool(_BRACKET_LOG_PREFIX.match(line)) and "{" not in line
-
-
 def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
     """Decode top-level JSON objects from whole-document or JSONL provider output, flagging duplicate keys.
 
@@ -518,10 +508,6 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
             try:
                 parsed, end = decoder.raw_decode(text, index)
             except json.JSONDecodeError:
-                if text[index] == "[" and _is_plain_bracket_log_line(text, index):
-                    nl = text.find("\n", index)
-                    index = length if nl < 0 else nl + 1
-                    continue
                 return [], True
             if isinstance(parsed, dict):
                 objects.append(parsed)
