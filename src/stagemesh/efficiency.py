@@ -1024,6 +1024,8 @@ def _recorded_adverse_completion(
 
     same_provider = _same_provider(adverse["provider"], normal["provider"])
     if same_provider:
+        if payload.get("independence_basis") != "same_provider_distinct_verified_model":
+            return False
         distinct, _ = models_are_distinct(
             normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None,
             normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None,

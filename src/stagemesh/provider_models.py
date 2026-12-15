@@ -365,15 +365,30 @@ def discover_provider_models(
     }
 
 
+_MODEL_USAGE_COUNT_KEYS = frozenset({
+    "inputTokens", "outputTokens", "input_tokens", "output_tokens",
+    "cacheReadInputTokens", "cacheCreationInputTokens", "modelCalls",
+})
+
+
 def _model_usage_single_model(envelope: Mapping[str, object]) -> str | None:
     """Extract the single verified effective model key from a provider `modelUsage` map, or None if absent/ambiguous."""
     raw = envelope.get("modelUsage")
     if not isinstance(raw, dict) or len(raw) != 1:
         return None
     (model_key, stats), = raw.items()
-    if not isinstance(model_key, str) or not isinstance(stats, dict):
+    if not isinstance(model_key, str) or not isinstance(stats, dict) or not stats:
+        return None
+    if not any(
+        key in stats and type(stats[key]) is int and stats[key] >= 0
+        for key in _MODEL_USAGE_COUNT_KEYS
+    ):
         return None
     return safe_model_id(model_key)
+
+
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _is_provider_telemetry_envelope(obj: object) -> bool:
@@ -384,18 +399,29 @@ def _is_provider_telemetry_envelope(obj: object) -> bool:
         return False
     if obj.get("type") in {"result", "turn.completed"}:
         return True
-    # Headless CLI JSON result envelopes (e.g. grok --output-format json) carry stopReason + sessionId/requestId + modelUsage.
-    has_stop = isinstance(obj.get("stopReason") or obj.get("stop_reason"), str)
-    has_session = isinstance(obj.get("sessionId") or obj.get("session_id") or obj.get("requestId"), str)
-    has_model_usage = isinstance(obj.get("modelUsage"), dict)
+    # Headless CLI JSON result envelopes (e.g. grok --output-format json) carry non-empty stopReason + sessionId/requestId + modelUsage.
+    has_stop = _nonempty_str(obj.get("stopReason")) or _nonempty_str(obj.get("stop_reason"))
+    has_session = (
+        _nonempty_str(obj.get("sessionId"))
+        or _nonempty_str(obj.get("session_id"))
+        or _nonempty_str(obj.get("requestId"))
+    )
+    has_model_usage = isinstance(obj.get("modelUsage"), dict) and bool(obj.get("modelUsage"))
     return has_stop and has_session and has_model_usage
+
+
+def _has_raw_model_field(envelope: Mapping[str, object]) -> bool:
+    usage = envelope.get("usage")
+    if isinstance(usage, dict) and any(k in usage for k in ("model", "model_id")):
+        return True
+    return any(k in envelope for k in ("model", "model_id"))
 
 
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
     Supports both `usage.model` and single-model `modelUsage` maps (used by Claude and Grok JSON envelopes).
-    Rejects arbitrary assistant text, standalone JSON objects without provider envelope typing, and ambiguous multi-model maps.
+    Never lets `modelUsage` override a suppressed/untrusted `usage.model` attestation.
     """
     from .efficiency import _json_objects, _usage_from
 
@@ -407,6 +433,8 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     for env in envelopes:
         usage = _usage_from(env.get("usage"), env)
         usage_model = safe_model_id(usage.model) if (usage is not None and usage.model) else None
+        if _has_raw_model_field(env) and usage_model is None:
+            return None  # raw model field was suppressed by provenance/conflict check; never fall back to modelUsage
         model_usage_present = "modelUsage" in env
         mu_model = _model_usage_single_model(env) if model_usage_present else None
         if model_usage_present and mu_model is None:

@@ -833,6 +833,25 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     })
     assert extract_verified_effective_model(ambiguous) is None
 
+    # Empty stopReason/sessionId or empty modelUsage stats must fail closed
+    empty_stats = json.dumps({
+        "text": "ok", "stopReason": "end_turn", "sessionId": "s1",
+        "usage": {"input_tokens": 1}, "modelUsage": {"grok-4.7": {}},
+    })
+    assert extract_verified_effective_model(empty_stats) is None
+    empty_stop = json.dumps({
+        "text": "ok", "stopReason": "", "sessionId": "s1",
+        "usage": {"input_tokens": 1}, "modelUsage": {"grok-4.7": {"inputTokens": 1}},
+    })
+    assert extract_verified_effective_model(empty_stop) is None
+
+    # Suppressed raw model field must NOT be bypassed by modelUsage fallback
+    suppressed = json.dumps({
+        "type": "result", "result": "ok", "model": "bad/secret/path",
+        "usage": {"input_tokens": 1}, "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
+    })
+    assert extract_verified_effective_model(suppressed) is None
+
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
     from stagemesh.efficiency import _recorded_adverse_completion
@@ -926,6 +945,22 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         }
         key = b"k" * 32
         envelope = sign_review_evidence(doc, key)
+        # Default policy (allow_same_provider_model_independence=False) still rejects same_provider
+        rejected = verify_review_evidence(
+            envelope,
+            approved_requirement=REQUIREMENT_ADVERSE,
+            expected_repository="acme/demo",
+            expected_task_id="task-d2",
+            expected_head_sha=res.candidate_sha,
+            expected_candidate_sha=res.candidate_sha,
+            expected_contract_hash=contract_hash,
+            expected_baseline_sha=baseline,
+            expected_policy_digest=adverse_payload["adverse_policy_digest"],
+            signing_key=key,
+        )
+        assert rejected.accepted is False and "same_provider" in rejected.failures
+
+        # Explicitly authorized policy with authorized models accepts distinct verified models
         report = verify_review_evidence(
             envelope,
             approved_requirement=REQUIREMENT_ADVERSE,
@@ -937,6 +972,8 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
             expected_baseline_sha=baseline,
             expected_policy_digest=adverse_payload["adverse_policy_digest"],
             signing_key=key,
+            allow_same_provider_model_independence=True,
+            authorized_models={"solo": ("model-impl", "model-normal", "model-adverse")},
         )
         assert report.accepted is True, report.failures
 
@@ -970,14 +1007,15 @@ def test_defect_3_evaluate_still_runs_governed_review_problem_for_same_provider(
         res = PooledExecutor(pool).run(store, "task-d3", None, project)
         assert res.status is ExecutionStatus.SUCCEEDED and res.candidate_sha is not None
 
-        called = []
-        def fake_governed_problem(*_args, **_kwargs):
-            called.append(True)
+        seen_variants: list[list[str]] = []
+        def fake_governed_problem(*_args, **kwargs):
+            variants = kwargs.get("variants") or []
+            seen_variants.append([v.requested_model_for("review") for v in variants])
             return "operation_review_not_independent"
 
         monkeypatch.setattr(pp, "_governed_review_problem", fake_governed_problem)
         verdicts = pool.evaluate(store, REVIEW, "task-d3", implementer="solo", project=project, candidate_sha=res.candidate_sha)
-        assert called == [True]
+        assert seen_variants == [["model-two"]]
         assert verdicts[0].eligible is False
         assert verdicts[0].reason == "operation_review_not_independent"
 

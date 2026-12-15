@@ -132,6 +132,7 @@ def _shared_quota_applies(store: Store, task_id: str | None, project: Path | Non
 
 def _governed_review_problem(
     store: Store, task_id: str, adapter: RuntimeCommandAdapter, project: Path | None, candidate_sha: str | None,
+    *, variants: list[RuntimeCommandAdapter] | None = None,
 ) -> str | None:
     """Project provider identity while leaving role authority and retries to reservation."""
     from .config import load_config
@@ -154,12 +155,16 @@ def _governed_review_problem(
             return "paused_by_operator"
         if adapter.denied:
             return "not_authorized"
-        models_fn = getattr(adapter, "models_for_role", None)
-        configured_models = models_fn(REVIEW) if callable(models_fn) else ()
-        if configured_models:
+        check_variants = variants
+        if check_variants is None:
+            models_fn = getattr(adapter, "models_for_role", None)
+            configured_models = models_fn(REVIEW) if callable(models_fn) else ()
+            check_variants = [adapter.with_model(m, "review") for m in configured_models] if configured_models else None
+        if check_variants is not None:
+            if not check_variants:
+                return "operation_review_not_independent"
             first_error: str | None = None
-            for model in configured_models:
-                variant = adapter.with_model(model, "review")
+            for variant in check_variants:
                 v_cmd = command_snapshot(variant.name, variant.command_for("review"), variant.identity_commands("review"))
                 try:
                     require_review_dispatch_independence(
@@ -489,9 +494,9 @@ class ProviderPool:
         adapter: RuntimeCommandAdapter,
         implementer_adapter: RuntimeCommandAdapter | None,
         candidate_sha: str | None,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, list[RuntimeCommandAdapter]]:
         if not self.allow_same_provider_model_independence:
-            return False, "not_independent: same-provider model independence is not authorized"
+            return False, "not_independent: same-provider model independence is not authorized", []
         excluded: list[str] = []
         if task_id is not None and candidate_sha is not None:
             frozen = implementation_identity(store, task_id, candidate_sha)
@@ -506,7 +511,7 @@ class ProviderPool:
                 excluded.append(req)
         variants = self.eligible_model_adapters(store, REVIEW, adapter, exclude_models=tuple(excluded))
         if not variants:
-            return False, "not_independent: no distinct authorized model available on the same provider"
+            return False, "not_independent: no distinct authorized model available on the same provider", []
         if not getattr(adapter, "models", ()) and not getattr(adapter, "role_models", ()):
             # Single-command stage override: still require distinct non-aliased models
             rev_req = adapter.requested_model_for("review") if hasattr(adapter, "requested_model_for") else None
@@ -516,8 +521,8 @@ class ProviderPool:
                 impl_req, None, rev_req, None, aliases=aliases, require_verified_effective=False,
             )
             if not distinct:
-                return False, f"not_independent: {reason}"
-        return True, "eligible"
+                return False, f"not_independent: {reason}", []
+        return True, "eligible", variants
 
     def evaluate(
         self, store: Store, stage: str, task_id: str | None = None, implementer: str | None = None,
@@ -574,14 +579,16 @@ class ProviderPool:
                 elif stage == REVIEW and self.require_independent and implementer and (
                     adapter.name.casefold() == implementer.casefold() and self._model_routing_enabled()
                 ):
-                    ok_same, same_reason = self._same_provider_models_available(
+                    ok_same, same_reason, same_variants = self._same_provider_models_available(
                         store, task_id, adapter, implementer_adapter, candidate_sha,
                     )
                     if not ok_same:
                         verdicts.append(Verdict(name, False, same_reason))
                     elif (
                         task_id is not None
-                        and (problem := _governed_review_problem(store, task_id, adapter, authority_project, candidate_sha))
+                        and (problem := _governed_review_problem(
+                            store, task_id, adapter, authority_project, candidate_sha, variants=same_variants,
+                        ))
                     ):
                         verdicts.append(Verdict(name, False, problem))
                     else:
