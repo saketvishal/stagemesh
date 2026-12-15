@@ -726,6 +726,10 @@ def planning_receipt_matches_result(
             retained.command[key] == receipt.get(key)
             for key in ("provider", "command_digest", "alias_digests")
         )
+        and all(
+            retained.command.get(key) == receipt.get(key)
+            for key in _OPTIONAL_RESULT_FIELDS
+        )
     )
 
 
