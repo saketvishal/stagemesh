@@ -463,11 +463,17 @@ def _ensure_executed_planning_owned(
         raise PlanningExecutionError(
             "planning_spec_invalid", "existing planning spec is unreadable or malformed"
         )
+    require_challenge = bool(
+        config.governance_profile == "governed-sdd"
+        or (config.require_plan_challenge and (config.challenger_provider or pool is not None))
+    )
     if pool is not None and spec_payload is not None:
         frozen = validate_planning_spec(spec_payload)[0]
         stale = frozen is not None and (frozen.baseline_sha, frozen.contract_hash) != (baseline_sha, contract_hash)
         if stale:
-            _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True, project=project)
+            _planning_candidates(
+                store, pool, task_id, config.planner_provider, require_pair=require_challenge, project=project,
+            )
             if _retire_stale_governed_plan(store, project, task_id, spec_payload, baseline_sha, contract_hash):
                 spec_payload = None
     if spec_payload is None and (pool is not None or config.planner_provider is not None):
@@ -477,13 +483,15 @@ def _ensure_executed_planning_owned(
                 raise error
             providers = [_role_adapter(config, str(config.planner_provider), store=store, task_id=task_id)]
         else:
-            providers = _planning_candidates(store, pool, task_id, config.planner_provider, require_pair=True, project=project)
+            providers = _planning_candidates(
+                store, pool, task_id, config.planner_provider, require_pair=require_challenge, project=project,
+            )
         task = store.get_task(task_id)
         planned, execution = _run_planning_candidates(
             store, project, task_id, baseline_sha, providers, "planner",
             _planner_prompt(task_id, str(task["title"]), contract_json),
             lambda _adapter, payload: _freeze_planner(payload, contract_hash, baseline_sha, project),
-            protocol_role="planner", pool=pool,
+            protocol_role="planner", pool=pool, require_pair=require_challenge,
         )
         frozen, normalized = planned
         _record_receipt(
@@ -509,7 +517,7 @@ def _ensure_executed_planning_owned(
             config.planner_provider, baseline_sha, contract_hash,
         )
 
-    if pool is None and not (config.require_plan_challenge and config.challenger_provider):
+    if not require_challenge:
         return
     challenge_path = planning_challenge_path(project, task_id)
     existing_challenge = load_planning_challenge(project, task_id)
@@ -869,7 +877,7 @@ def _verified_planning_receipt(
 def _run_planning_candidates(
     store: Store, project: Path, task_id: str, baseline_sha: str, adapters: Iterable[RuntimeCommandAdapter],
     purpose: str, prompt: str, accept: Callable[[RuntimeCommandAdapter, dict[str, Any]], Any],
-    *, protocol_role: str, pool: ProviderPool | None,
+    *, protocol_role: str, pool: ProviderPool | None, require_pair: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     last: PlanningExecutionError | None = None
     failed_providers: set[str] = set()
@@ -879,7 +887,7 @@ def _run_planning_candidates(
         _require_workload_selection(store, project, task_id)
         if pool is not None:
             available = _planning_candidates(
-                store, pool, task_id, adapter.name, require_pair=protocol_role == "planner",
+                store, pool, task_id, adapter.name, require_pair=require_pair and protocol_role == "planner",
                 project=project, role="PLANNER" if protocol_role == "planner" else "CHALLENGER",
             )
             if not any(current.name == adapter.name for current in available):

@@ -463,20 +463,34 @@ def _envelope_raw_model(envelope: Mapping[str, object]) -> str | None:
     return found[0] if len(unique) == 1 else None
 
 
+def _is_candidate_telemetry_event(obj: object) -> bool:
+    """True for typed result/turn events or headless CLI result objects, even when usage is missing or null."""
+    if not isinstance(obj, dict):
+        return False
+    event_type = obj.get("type")
+    if isinstance(event_type, str) and event_type in {"result", "turn.completed"}:
+        return True
+    has_stop = _nonempty_str(obj.get("stopReason")) or _nonempty_str(obj.get("stop_reason"))
+    has_session = (
+        _nonempty_str(obj.get("sessionId"))
+        or _nonempty_str(obj.get("session_id"))
+        or _nonempty_str(obj.get("requestId"))
+    )
+    return has_stop and has_session and ("modelUsage" in obj or _has_raw_model_field(obj))
+
+
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
-    Checks denial across ALL typed `result`/`turn.completed` events (even with null/missing usage) before extraction.
+    Checks denial and model consistency across ALL candidate telemetry events (typed or headless, even with
+    missing/null usage) before extraction.
     """
     from .efficiency import _json_objects
 
     objects = _json_objects(stdout)
-    # Any typed turn/result event that denies model provenance invalidates the entire execution,
-    # and any typed event with missing/null usage that attests a model still participates in consistency checks.
     typed_extra_models: list[str] = []
     for obj in objects:
-        event_type = obj.get("type") if isinstance(obj, dict) else None
-        if isinstance(event_type, str) and event_type in {"result", "turn.completed"}:
+        if _is_candidate_telemetry_event(obj):
             if _model_provenance_denied(obj):
                 return None
             if not _is_provider_telemetry_envelope(obj):

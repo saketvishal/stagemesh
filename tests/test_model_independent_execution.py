@@ -902,6 +902,14 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     )
     assert extract_verified_effective_model(conflicting_null_usage) is None
 
+    # Headless result with missing/null usage and conflicting modelUsage must also fail closed
+    headless_conflicting_null_usage = (
+        json.dumps({"stopReason": "end_turn", "sessionId": "s1", "usage": None, "modelUsage": {"grok-4.7": {"inputTokens": 1}}})
+        + "\n"
+        + json.dumps({"type": "result", "result": "ok", "usage": {"input_tokens": 2, "model": "claude-sonnet-5"}, "provenance": "PROVIDER_REPORTED"})
+    )
+    assert extract_verified_effective_model(headless_conflicting_null_usage) is None
+
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
     from stagemesh.efficiency import _recorded_adverse_completion
@@ -1224,3 +1232,29 @@ def test_adverse_review_prefers_cross_provider_over_same_provider_normal_reviewe
         adverse_payload = payloads[-1]
         assert adverse_payload["review_roles"]["normal"]["provider"] == "prov_b"
         assert adverse_payload["review_roles"]["adverse"]["provider"] == "prov_c"
+
+
+def test_planner_only_config_with_models_does_not_require_challenger(tmp_path: Path) -> None:
+    """Adding a model list to a planner-only non-governed config with require_plan_challenge=False
+    must still succeed without requiring an independent challenger."""
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": False,
+            "planner_provider": "alpha",
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a), "models": ["alpha-1"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, contract_json = _create_task(store, project, "task-plan-only", baseline)
+        config = load_config(project, detect_remote=False)
+        ensure_executed_planning(store, project, "task-plan-only", contract_hash, contract_json, baseline, config=config)
+        calls = _read_calls(log_file)
+        assert len(calls) == 1
+        assert calls[0]["stub"] == "prov_a" and calls[0]["model"] == "alpha-1"

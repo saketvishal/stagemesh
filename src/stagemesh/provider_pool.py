@@ -487,6 +487,42 @@ class ProviderPool:
             variants.append(variant)
         return variants
 
+    def _filter_variants_against_frozen_role(
+        self,
+        variants: list[RuntimeCommandAdapter],
+        frozen_role: dict[str, object],
+        provider_name: str,
+    ) -> list[RuntimeCommandAdapter]:
+        """Keep only reviewer variants authorized and distinct under a prior role's frozen policy."""
+        from .review import _valid_role_model_policy
+
+        pol = _valid_role_model_policy(frozen_role.get("model_policy"), provider_name)
+        if pol is None:
+            return []
+        frozen_allowed, frozen_aliases = pol
+        frozen_eff = frozen_role.get("verified_effective_model")
+        if not isinstance(frozen_eff, str) or not frozen_eff.strip():
+            return []
+        frozen_req = frozen_role.get("requested_model")
+        frozen_req_s = frozen_req if isinstance(frozen_req, str) else None
+        kept: list[RuntimeCommandAdapter] = []
+        for variant in variants:
+            cand_req = variant.requested_model_for("review") if hasattr(variant, "requested_model_for") else None
+            if not isinstance(cand_req, str) or not cand_req.strip():
+                continue
+            ok, _ = models_are_distinct(
+                frozen_req_s,
+                frozen_eff,
+                cand_req,
+                cand_req,
+                aliases=frozen_aliases,
+                require_verified_effective=True,
+                authorized_models=frozen_allowed,
+            )
+            if ok:
+                kept.append(variant)
+        return kept
+
     def _same_provider_models_available(
         self,
         store: Store,
@@ -498,6 +534,7 @@ class ProviderPool:
         if not self.allow_same_provider_model_independence:
             return False, "not_independent: same-provider model independence is not authorized", []
         excluded: list[str] = []
+        frozen: dict[str, object] | None = None
         if task_id is not None and candidate_sha is not None:
             frozen = implementation_identity(store, task_id, candidate_sha)
             if frozen is not None:
@@ -505,6 +542,8 @@ class ProviderPool:
 
                 if _valid_role_model_policy(frozen.get("model_policy"), adapter.name) is None:
                     return False, "not_independent: candidate implementation lacks authorized same-provider model policy", []
+                if not isinstance(frozen.get("verified_effective_model"), str) or not str(frozen.get("verified_effective_model")).strip():
+                    return False, "not_independent: candidate implementation lacks verified effective model", []
                 for key in ("requested_model", "verified_effective_model"):
                     val = frozen.get(key)
                     if isinstance(val, str) and val:
@@ -514,6 +553,8 @@ class ProviderPool:
             if req:
                 excluded.append(req)
         variants = self.eligible_model_adapters(store, REVIEW, adapter, exclude_models=tuple(excluded))
+        if frozen is not None:
+            variants = self._filter_variants_against_frozen_role(variants, frozen, adapter.name)
         if not variants:
             return False, "not_independent: no distinct authorized model available on the same provider", []
         if not getattr(adapter, "models", ()) and not getattr(adapter, "role_models", ()):
@@ -1209,6 +1250,7 @@ class ProviderPool:
         *, excluded_providers: tuple[str, ...] = (), excluded_command_digests: tuple[str, ...] = (),
         preferred_providers: tuple[str, ...] = (),
         prior_role_providers: tuple[str, ...] = (),
+        prior_role_identities: tuple[dict[str, object], ...] = (),
         project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
         verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha)
@@ -1240,8 +1282,7 @@ class ProviderPool:
                 ),
             )
         if self._model_routing_enabled() and eligible:
-            from .review import _valid_role_model_policy
-
+            authority_project = project if project is not None else self.project
             excluded_impl_models: list[str] = []
             frozen_impl = implementation_identity(store, task_id, candidate_sha) if implementer else None
             if implementer:
@@ -1256,28 +1297,52 @@ class ProviderPool:
                     if req:
                         excluded_impl_models.append(req)
             prior_providers_cf = {p.casefold() for p in prior_role_providers if p}
+            prior_by_provider: dict[str, list[dict[str, object]]] = {}
+            for item in prior_role_identities:
+                if isinstance(item, dict) and isinstance(item.get("provider"), str) and item["provider"]:
+                    key = item["provider"].casefold()
+                    prior_providers_cf.add(key)
+                    prior_by_provider.setdefault(key, []).append(item)
             priority_1: list[RuntimeCommandAdapter] = []
             priority_2: list[RuntimeCommandAdapter] = []
             for adapter in eligible:
-                is_same_impl = bool(implementer and adapter.name.casefold() == implementer.casefold())
-                is_same_prior = adapter.name.casefold() in prior_providers_cf
+                adapter_cf = adapter.name.casefold()
+                is_same_impl = bool(implementer and adapter_cf == implementer.casefold())
+                is_same_prior = adapter_cf in prior_providers_cf
                 if (is_same_impl or is_same_prior) and self.require_independent:
                     if not self.allow_same_provider_model_independence:
                         continue
-                    if is_same_impl and frozen_impl is not None and _valid_role_model_policy(
-                        frozen_impl.get("model_policy"), adapter.name
-                    ) is None:
-                        continue
+                    exclude_for_adapter = list(excluded_impl_models) if is_same_impl else []
+                    for prior_item in prior_by_provider.get(adapter_cf, ()):
+                        for key in ("requested_model", "verified_effective_model"):
+                            val = prior_item.get(key)
+                            if isinstance(val, str) and val:
+                                exclude_for_adapter.append(val)
                     variants = self.eligible_model_adapters(
                         store,
                         REVIEW,
                         adapter,
-                        exclude_models=tuple(excluded_impl_models) if is_same_impl else (),
+                        exclude_models=tuple(exclude_for_adapter),
                     )
+                    if is_same_impl and frozen_impl is not None:
+                        variants = self._filter_variants_against_frozen_role(variants, frozen_impl, adapter.name)
+                    if is_same_prior:
+                        matching_priors = prior_by_provider.get(adapter_cf, ())
+                        if not matching_priors:
+                            variants = []
+                        for prior_item in matching_priors:
+                            variants = self._filter_variants_against_frozen_role(variants, prior_item, adapter.name)
                     if blocked_commands:
                         variants = [
                             v for v in variants
                             if not any(command_digest(cmd) in blocked_commands for cmd in _commands(v, "review"))
+                        ]
+                    if authority_project is not None:
+                        variants = [
+                            v for v in variants
+                            if _governed_review_problem(
+                                store, task_id, v, authority_project, candidate_sha, variants=[v],
+                            ) is None
                         ]
                     priority_2.extend(variants)
                 else:
@@ -1286,6 +1351,13 @@ class ProviderPool:
                         variants = [
                             v for v in variants
                             if not any(command_digest(cmd) in blocked_commands for cmd in _commands(v, "review"))
+                        ]
+                    if authority_project is not None:
+                        variants = [
+                            v for v in variants
+                            if _governed_review_problem(
+                                store, task_id, v, authority_project, candidate_sha, variants=[v],
+                            ) is None
                         ]
                     priority_1.extend(variants)
             eligible = priority_1 + priority_2

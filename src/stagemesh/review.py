@@ -1159,14 +1159,15 @@ class Reviewer:
                         prior_role_kwargs: dict[str, object] = {}
                         if normal and isinstance(normal.get("provider"), str) and normal["provider"]:
                             try:
-                                sel_params = inspect.signature(selection_pool.review_adapter).parameters.values()
+                                sel_params = list(inspect.signature(selection_pool.review_adapter).parameters.values())
                             except (AttributeError, TypeError, ValueError):
-                                sel_params = ()
-                            if any(
-                                p.name == "prior_role_providers" or p.kind is inspect.Parameter.VAR_KEYWORD
-                                for p in sel_params
-                            ):
+                                sel_params = []
+                            has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sel_params)
+                            param_names = {p.name for p in sel_params}
+                            if has_varkw or "prior_role_providers" in param_names:
                                 prior_role_kwargs["prior_role_providers"] = (str(normal["provider"]),)
+                            if has_varkw or "prior_role_identities" in param_names:
+                                prior_role_kwargs["prior_role_identities"] = (normal,)
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
                             **_pool_project_context(selection_pool, project),
