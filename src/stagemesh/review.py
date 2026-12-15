@@ -1484,6 +1484,16 @@ class Reviewer:
                         )
                         if not distinct_roles:
                             errors = [*errors, f"adverse_role_not_independent:{role_reason}"]
+                        elif authorized_models and getattr(self.review_pool, "allow_same_provider_model_independence", False):
+                            review_payload["adverse_role_independence_basis"] = "same_provider_distinct_verified_model"
+                            review_payload["adverse_role_model_policy"] = {
+                                "allow_same_provider_model_independence": True,
+                                "provider": str(adverse_role.get("provider", "")),
+                                "authorized_models": list(authorized_models),
+                                "model_aliases": dict(provider_aliases),
+                            }
+                    elif isinstance(normal_role, dict) and isinstance(adverse_role, dict):
+                        review_payload["adverse_role_independence_basis"] = "independent_provider"
                     if errors:
                         review_payload["role_evidence_errors"] = errors
                         infrastructure_failure = "review_role_identity_unavailable"

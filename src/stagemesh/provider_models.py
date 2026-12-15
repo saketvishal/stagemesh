@@ -391,11 +391,24 @@ def _nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+_POSITIVE_PROVENANCE = frozenset({"provider", "provider_reported"})
+
+
+def _provenance_allows_model(prov: object) -> bool:
+    if prov is None:
+        return True
+    if isinstance(prov, str):
+        return prov.strip().casefold() in _POSITIVE_PROVENANCE
+    if isinstance(prov, dict):
+        if "model" not in prov:
+            return False  # explicit provenance map must substantiate model identity
+        val = prov["model"]
+        return val is True or (isinstance(val, str) and val.strip().casefold() in _POSITIVE_PROVENANCE)
+    return False
+
+
 def _is_provider_telemetry_envelope(obj: object) -> bool:
     if not isinstance(obj, dict) or not isinstance(obj.get("usage"), dict):
-        return False
-    provenance = obj.get("provenance")
-    if provenance is not None and provenance != "provider":
         return False
     if obj.get("type") in {"result", "turn.completed"}:
         return True
@@ -418,18 +431,13 @@ def _has_raw_model_field(envelope: Mapping[str, object]) -> bool:
 
 
 def _model_provenance_denied(envelope: Mapping[str, object]) -> bool:
-    """Return True when the envelope or usage block explicitly marks model identity unavailable/unverified."""
+    """Return True when the envelope or usage block denies or fails to substantiate model provenance."""
     usage = envelope.get("usage")
     if isinstance(usage, dict) and usage.get("reported") is False:
         return True
     for container in (envelope, usage):
-        if not isinstance(container, dict):
-            continue
-        prov = container.get("provenance")
-        if isinstance(prov, dict) and "model" in prov:
-            val = prov["model"]
-            if val is False or val is None or (isinstance(val, str) and val.strip().casefold() != "provider"):
-                return True
+        if isinstance(container, dict) and "provenance" in container and not _provenance_allows_model(container.get("provenance")):
+            return True
     return False
 
 
@@ -437,7 +445,7 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
     Supports both `usage.model` and single-model `modelUsage` maps (used by Claude and Grok JSON envelopes).
-    Never lets `modelUsage` override a suppressed/untrusted `usage.model` attestation.
+    Never lets `modelUsage` override a suppressed/untrusted `usage.model` attestation or a denied turn.
     """
     from .efficiency import _json_objects, _usage_from
 

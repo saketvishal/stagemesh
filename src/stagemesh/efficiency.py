@@ -1030,12 +1030,28 @@ def _recorded_adverse_completion(
         return False
     same_provider = _same_provider(adverse["provider"], normal["provider"])
     if same_provider:
-        if not allow_same_provider_model_independence or payload.get("independence_basis") != "same_provider_distinct_verified_model":
+        policy = payload.get("adverse_role_model_policy")
+        frozen_allow = (
+            payload.get("adverse_role_independence_basis") == "same_provider_distinct_verified_model"
+            and isinstance(policy, dict)
+            and policy.get("allow_same_provider_model_independence") is True
+            and isinstance(policy.get("provider"), str)
+            and _same_provider(policy["provider"], str(adverse["provider"]))
+            and isinstance(policy.get("authorized_models"), list)
+            and bool(policy["authorized_models"])
+            and all(isinstance(m, str) and m for m in policy["authorized_models"])
+        )
+        if allow_same_provider_model_independence:
+            prov = str(adverse["provider"])
+            prov_key = prov.casefold()
+            aliases = (model_aliases.get(prov) or model_aliases.get(prov_key)) if model_aliases else None
+            allowed = (authorized_models.get(prov) or authorized_models.get(prov_key) or ()) if authorized_models else ()
+        elif frozen_allow:
+            raw_aliases = policy.get("model_aliases")
+            aliases = raw_aliases if isinstance(raw_aliases, dict) else None
+            allowed = tuple(policy["authorized_models"])
+        else:
             return False
-        prov = str(adverse["provider"])
-        prov_key = prov.casefold()
-        aliases = (model_aliases.get(prov) or model_aliases.get(prov_key)) if model_aliases else None
-        allowed = (authorized_models.get(prov) or authorized_models.get(prov_key) or ()) if authorized_models else ()
         if not allowed:
             return False
         distinct, _ = models_are_distinct(
@@ -1071,26 +1087,8 @@ def _recorded_review_implementation(
 
 
 def _recorded_review_pairs(store: Store, task_id: str, since: float, until: float | None) -> dict[str, Any]:
-    from .config import ConfigValidationError, load_config
-    from .exact_delivery import _unique_object, project_root
+    from .exact_delivery import _unique_object
     from .review import ROLE_ADVERSE, ROLE_NORMAL, VERDICT_PASS
-
-    allow_same_provider_models = False
-    model_aliases: dict[str, dict[str, str]] | None = None
-    authorized_models: dict[str, tuple[str, ...]] | None = None
-    root = project_root(store, None)
-    if root is not None:
-        try:
-            cfg = load_config(root, detect_remote=False)
-            allow_same_provider_models = cfg.allow_same_provider_model_independence
-            if allow_same_provider_models:
-                model_aliases = {name: spec.alias_map() for name, spec in cfg.provider_specs.items()}
-                authorized_models = {
-                    name: tuple(dict.fromkeys([*spec.models, *(m for _, ms in spec.role_models for m in ms)]))
-                    for name, spec in cfg.provider_specs.items()
-                }
-        except (ConfigValidationError, OSError, ValueError):
-            allow_same_provider_models = False
 
     normal_records = {}
     completed = {}
@@ -1126,12 +1124,7 @@ def _recorded_review_pairs(store: Store, task_id: str, since: float, until: floa
             expected_execution = "SUCCEEDED" if row["status"] == "PASSED" else "FAILED"
             if (isinstance(proof_id, str) and normal_records.get(proof_id) == (scope, normal, implementation)
                 and _recorded_role_matches(store, task_id, scope, ROLE_ADVERSE, adverse, expected_execution)
-                and _recorded_adverse_completion(
-                    payload, adverse, normal, row["status"],
-                    allow_same_provider_model_independence=allow_same_provider_models,
-                    model_aliases=model_aliases,
-                    authorized_models=authorized_models,
-                )
+                and _recorded_adverse_completion(payload, adverse, normal, row["status"])
                 and _recorded_review_implementation(store, task_id, scope[0], implementation, normal, adverse)):
                 completion = adverse["execution_id"]
                 if completion in observed_completions or completion in normal_records:

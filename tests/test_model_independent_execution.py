@@ -845,13 +845,36 @@ def test_defect_1_extract_verified_effective_model_parses_real_claude_and_grok_m
     })
     assert extract_verified_effective_model(empty_stop) is None
 
-    # Explicit provenance denying model identity must NOT be bypassed by modelUsage
+    # Explicit provenance denying or omitting model identity must NOT be bypassed by modelUsage
     denied_prov = json.dumps({
         "type": "result", "result": "ok",
         "usage": {"input_tokens": 1, "provenance": {"model": "unverified"}},
         "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
     })
     assert extract_verified_effective_model(denied_prov) is None
+
+    omitted_prov = json.dumps({
+        "type": "result", "result": "ok",
+        "usage": {"input_tokens": 1, "provenance": {"input_tokens": "PROVIDER_REPORTED"}},
+        "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
+    })
+    assert extract_verified_effective_model(omitted_prov) is None
+
+    # Positive PROVIDER_REPORTED provenance is accepted
+    positive_prov = json.dumps({
+        "type": "result", "result": "ok",
+        "usage": {"input_tokens": 1, "provenance": {"model": "PROVIDER_REPORTED"}},
+        "modelUsage": {"claude-sonnet-5": {"inputTokens": 1}},
+    })
+    assert extract_verified_effective_model(positive_prov) == "claude-sonnet-5"
+
+    # Denied turn.completed followed by valid result must still fail closed
+    denied_then_valid = (
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1}, "provenance": {"model": "UNKNOWN"}})
+        + "\n"
+        + json.dumps({"type": "result", "result": "ok", "usage": {"input_tokens": 2, "model": "claude-sonnet-5"}, "provenance": "PROVIDER_REPORTED"})
+    )
+    assert extract_verified_effective_model(denied_then_valid) is None
 
 
 def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_and_evidence_report(tmp_path: Path) -> None:
@@ -897,12 +920,10 @@ def test_defect_2_same_provider_distinct_verified_models_accepted_by_efficiency_
         adverse_payload = payloads[-1]
         normal_role = adverse_payload["review_roles"]["normal"]
         adverse_role = adverse_payload["review_roles"]["adverse"]
-        assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is False
-        assert _recorded_adverse_completion(
-            adverse_payload, adverse_role, normal_role, "PASSED",
-            allow_same_provider_model_independence=True,
-            authorized_models={"solo": ("model-impl", "model-normal", "model-adverse")},
-        ) is True
+        # Frozen policy on payload allows valid pair; stripping frozen policy fails closed
+        assert _recorded_adverse_completion(adverse_payload, adverse_role, normal_role, "PASSED") is True
+        without_policy = {k: v for k, v in adverse_payload.items() if k != "adverse_role_model_policy"}
+        assert _recorded_adverse_completion(without_policy, adverse_role, normal_role, "PASSED") is False
 
         impl_id = implementation_identity(store, "task-d2", res.candidate_sha)
         assert impl_id is not None
