@@ -21,6 +21,7 @@ from .concurrency import IntegrationLock, IntegrationLockTimeout
 from .domain import ExecutionStatus, Stage
 from .execution import PROVIDER_TIMEOUT, ExecutionResult, kill_active_provider_processes
 from .git import GitError, GitWorkspace
+from .git_identity import GitIdentityError
 from .persistence import Store
 from .provider_cooldown import DEFAULT_FAILURE_COOLDOWN_SECONDS, DEFAULT_QUOTA_COOLDOWN_SECONDS
 from .provider_pause import is_provider_paused
@@ -465,7 +466,20 @@ def _run_live_provider_smoke(
         if adapter.name.casefold() == "codex" and "review" in adapter.capabilities:
             review_probe = secrets.token_hex(16)
             (project / _REVIEW_PROBE_FILE).write_text(review_probe + "\n", encoding="utf-8")
-        _prepare_smoke_project(project)
+        try:
+            _prepare_smoke_project(project)
+        except (GitIdentityError, GitError) as exc:
+            reason = (
+                "provider_smoke_git_identity_invalid"
+                if isinstance(exc, GitIdentityError)
+                else _provider_smoke_git_failure_reason(exc)
+            )
+            return LiveProviderSmokeResult(
+                status="FAIL", provider=adapter.name, execution_status=ExecutionStatus.FAILED,
+                candidate_sha=None, file_ok=False, implementation_checked=False,
+                review_checked=False, implementation_ready=False, review_ready=False,
+                review_json_ok=False, failure_reason=reason, timeout_seconds=effective_timeout,
+            )
         store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
         store.migrate()
         result = ExecutionResult(ExecutionStatus.SUCCEEDED)
