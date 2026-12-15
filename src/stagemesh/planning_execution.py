@@ -332,6 +332,18 @@ def _projected_planning_state(store, project, task, current, baseline, contract)
             frozen.challenge.challenger_provider != challenger["provider"] or
             _identities_overlap(planner, challenger)):
             raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
+        if str(planner["provider"]).casefold() == str(challenger["provider"]).casefold():
+            from .provider_models import models_are_distinct
+
+            ok_proj, _ = models_are_distinct(
+                planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
+                planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
+                challenger.get("requested_model") if isinstance(challenger.get("requested_model"), str) else None,
+                challenger.get("verified_effective_model") if isinstance(challenger.get("verified_effective_model"), str) else None,
+                require_verified_effective=True,
+            )
+            if not ok_proj:
+                raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
         if (frozen.challenge.verdict != "revise" or frozen.challenge.required_decisions or
             frozen.challenge.decision_requests or
             automatic_planning_revision_count(store, task, plan_hash) >= MAX_AUTOMATIC_PLANNING_REVISIONS):

@@ -1198,7 +1198,11 @@ class ProviderPool:
             reviewers = [self.adapters[v.provider] for v in review if v.eligible]
             if self.require_independent and implementer:
                 implementer_adapter = self.adapters.get(implementer)
-                reviewers = [adapter for adapter in reviewers if not _same(adapter, implementer, implementer_adapter)]
+                reviewers = [
+                    adapter for adapter in reviewers
+                    if not _same(adapter, implementer, implementer_adapter)
+                    or (self._model_routing_enabled() and self.allow_same_provider_model_independence)
+                ]
             if not reviewers:
                 suffix = f" for implementer {implementer}" if implementer and self.require_independent else ""
                 return False, f"no review provider is available{suffix}. REVIEW pool: {describe_verdicts(review)}", impl, review

@@ -479,10 +479,41 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
     return has_stop and has_session
 
 
+def _skip_malformed_container(text: str, start: int) -> int:
+    """Advance past a malformed top-level JSON object/array without descending into interior lines."""
+    length = len(text)
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_string = False
+    escape = False
+    i = start
+    while i < length:
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth <= 0:
+                    return i + 1
+        i += 1
+    return length
+
+
 def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
     """Decode top-level JSON objects from whole-document or JSONL provider output, flagging duplicate keys.
 
-    Top-level JSON arrays (e.g. `[{"type": "result", ...}]`) are skipped whole rather than unwrapped.
+    Top-level JSON arrays (well-formed or malformed) are skipped whole rather than unwrapped.
     """
     duplicate_detected = False
 
@@ -508,8 +539,7 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
             try:
                 parsed, end = decoder.raw_decode(text, index)
             except json.JSONDecodeError:
-                nl = text.find("\n", index)
-                index = length if nl < 0 else nl + 1
+                index = _skip_malformed_container(text, index)
                 continue
             if isinstance(parsed, dict):
                 objects.append(parsed)
