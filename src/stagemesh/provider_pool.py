@@ -548,7 +548,7 @@ class ProviderPool:
                     val = frozen.get(key)
                     if isinstance(val, str) and val:
                         excluded.append(val)
-        if implementer_adapter is not None and hasattr(implementer_adapter, "requested_model_for"):
+        if frozen is None and implementer_adapter is not None and hasattr(implementer_adapter, "requested_model_for"):
             req = implementer_adapter.requested_model_for("code")
             if req:
                 excluded.append(req)
@@ -571,7 +571,7 @@ class ProviderPool:
 
     def evaluate(
         self, store: Store, stage: str, task_id: str | None = None, implementer: str | None = None,
-        *, project: Path | None = None, candidate_sha: str | None = None,
+        *, project: Path | None = None, candidate_sha: str | None = None, role: str | None = None,
     ) -> list[Verdict]:
         """One verdict per pool member, in pool order, saying why it is or is not usable right now."""
         from .workload_preflight import require_frozen_workload_selection
@@ -619,7 +619,7 @@ class ProviderPool:
                 )
                 if cooldown is not None:
                     verdicts.append(cooldown)
-                elif live_problem := self._stage_live_acceptance_problem(store, stage, adapter, capability):
+                elif live_problem := self._stage_live_acceptance_problem(store, stage, adapter, capability, role=role):
                     verdicts.append(Verdict(name, False, live_problem, live_acceptance_blocked=True))
                 elif stage == REVIEW and self.require_independent and implementer and (
                     adapter.name.casefold() == implementer.casefold() and self._model_routing_enabled()
@@ -660,13 +660,13 @@ class ProviderPool:
         return None
 
     def _stage_live_acceptance_problem(
-        self, store: Store, stage: str, adapter: RuntimeCommandAdapter, capability: str,
+        self, store: Store, stage: str, adapter: RuntimeCommandAdapter, capability: str, *, role: str | None = None,
     ) -> str | None:
         """Check live acceptance on expanded model variants when model routing is configured."""
         if not self.require_live_acceptance:
             return None
         models_fn = getattr(adapter, "models_for_role", None)
-        configured = models_fn(stage) if callable(models_fn) else ()
+        configured = models_fn(role or stage) if callable(models_fn) else ()
         if not configured:
             return self._live_acceptance_problem(store, adapter, capability)
         first_problem: str | None = None
@@ -1291,11 +1291,12 @@ class ProviderPool:
                         val = frozen_impl.get(key)
                         if isinstance(val, str) and val:
                             excluded_impl_models.append(val)
-                impl_adapter = self.adapters.get(implementer)
-                if impl_adapter is not None and hasattr(impl_adapter, "requested_model_for"):
-                    req = impl_adapter.requested_model_for("code")
-                    if req:
-                        excluded_impl_models.append(req)
+                if frozen_impl is None:
+                    impl_adapter = self.adapters.get(implementer)
+                    if impl_adapter is not None and hasattr(impl_adapter, "requested_model_for"):
+                        req = impl_adapter.requested_model_for("code")
+                        if req:
+                            excluded_impl_models.append(req)
             prior_providers_cf = {p.casefold() for p in prior_role_providers if p}
             prior_by_provider: dict[str, list[dict[str, object]]] = {}
             for item in prior_role_identities:

@@ -165,14 +165,14 @@ def _planning_candidates(
     from .provider_models import canonical_model_id
     from .workload_preflight import WorkloadPreflightError
 
+    effective_role = role or ("CHALLENGER" if independent_of is not None else "PLANNER")
     try:
-        verdicts = pool.evaluate(store, REVIEW, task_id, project=project)
+        verdicts = pool.evaluate(store, REVIEW, task_id, project=project, role=effective_role)
     except WorkloadPreflightError as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
     allow_same = bool(getattr(pool, "allow_same_provider_model_independence", False))
     eligible = [pool.adapters[v.provider] for v in verdicts if v.eligible]
     ordered = sorted(eligible, key=lambda adapter: adapter.name != preferred)
-    effective_role = role or ("CHALLENGER" if independent_of is not None else "PLANNER")
 
     if independent_of is not None:
         other_provider = str(independent_of.get("provider") or "").casefold()

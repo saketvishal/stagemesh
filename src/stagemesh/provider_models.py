@@ -479,15 +479,47 @@ def _is_candidate_telemetry_event(obj: object) -> bool:
     return has_stop and has_session
 
 
+def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
+    """Decode JSON objects from provider output while flagging any duplicate JSON object keys."""
+    duplicate_detected = False
+
+    def _no_dupes(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal duplicate_detected
+        out: dict[str, object] = {}
+        for key, value in pairs:
+            if key in out:
+                duplicate_detected = True
+            out[key] = value
+        return out
+
+    decoder = json.JSONDecoder(object_pairs_hook=_no_dupes)
+    objects: list[dict[str, object]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        brace = text.find("{", index)
+        if brace < 0:
+            break
+        try:
+            parsed, end = decoder.raw_decode(text, brace)
+        except json.JSONDecodeError:
+            index = brace + 1
+            continue
+        if isinstance(parsed, dict):
+            objects.append(parsed)
+        index = max(end, brace + 1)
+    return objects, duplicate_detected
+
+
 def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes only.
 
     Checks denial and model consistency across ALL candidate telemetry events (typed or headless, even with
-    missing/null usage) before extraction.
+    missing/null usage) before extraction, and fails closed on duplicate JSON object keys.
     """
-    from .efficiency import _json_objects
-
-    objects = _json_objects(stdout)
+    objects, has_duplicate_keys = _strict_json_objects(stdout)
+    if has_duplicate_keys:
+        return None
     typed_extra_models: list[str] = []
     for obj in objects:
         if _is_candidate_telemetry_event(obj):
