@@ -40,6 +40,21 @@ def command_snapshot(provider: str, command: Sequence[str], aliases: Sequence[Se
             "alias_digests": sorted({digest, *(command_digest(c) for c in aliases)})}
 
 
+def attach_model_evidence(
+    snapshot: dict,
+    *,
+    requested_model: str | None = None,
+    verified_effective_model: str | None = None,
+) -> dict:
+    """Attach optional model-bound receipt fields without mutating the base command snapshot."""
+    enriched = dict(snapshot)
+    if requested_model is not None:
+        enriched["requested_model"] = requested_model
+    if verified_effective_model is not None:
+        enriched["verified_effective_model"] = verified_effective_model
+    return enriched
+
+
 def note_review_identity(snapshot: dict) -> None:
     _review_identity.set(snapshot)
 
@@ -137,10 +152,16 @@ def implementation_identity(store: Store, task_id: str, candidate_sha: str) -> d
             result = None
             if identities and len({r["command_digest"] for r in identities}) == 1:
                 origins = sorted({(o["execution_id"], o["candidate_sha"]) for r in identities for o in r["origins"]})
+                req_models = [r.get("requested_model") for r in identities if isinstance(r.get("requested_model"), str) and r.get("requested_model")]
+                eff_models = [r.get("verified_effective_model") for r in identities if isinstance(r.get("verified_effective_model"), str) and r.get("verified_effective_model")]
                 result = {"provider": candidate["produced_by"], "command_digest": identities[0]["command_digest"],
                           "alias_digests": sorted({a for r in identities for a in r["alias_digests"]}),
                           "execution_ids": [execution for execution, _ in origins],
                           "origins": [{"execution_id": execution, "candidate_sha": origin} for execution, origin in origins]}
+                if req_models and len(set(req_models)) == 1:
+                    result["requested_model"] = req_models[0]
+                if eff_models and len(set(eff_models)) == 1:
+                    result["verified_effective_model"] = eff_models[0]
             memo[sha] = result
             return result
         finally:
@@ -199,8 +220,12 @@ class _ImplementationLineage:
 
     def _check_direct(self, value: dict, sha: str) -> None:
         expected = {"provider", "command_digest", "alias_digests", "task_id", "candidate_sha", "execution_id"}
-        if set(value) != expected or not valid_command_snapshot(value):
+        optional = {"requested_model", "verified_effective_model"}
+        if not expected <= set(value) or (set(value) - expected) - optional or not valid_command_snapshot(value):
             raise ValueError("invalid direct identity")
+        for key in optional:
+            if key in value and (not isinstance(value[key], str) or not value[key].strip()):
+                raise ValueError("invalid direct model identity")
         candidate = self.store.conn.execute("SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (self.task, sha)).fetchone()
         if candidate is None or candidate["produced_by"] != value["provider"]:
             raise ValueError("candidate producer mismatch")

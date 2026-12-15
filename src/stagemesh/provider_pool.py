@@ -23,7 +23,7 @@ from .contract_binding import bound_contract_from_record
 from .contracts import candidate_workspace, run_gate
 from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import record_provider_call, take_call_usage
-from .execution import PROVIDER_TIMEOUT, ExecutionResult, Executor
+from .execution import MODEL_UNAVAILABLE, PROVIDER_TIMEOUT, ExecutionResult, Executor
 from .git import GitError
 from .persistence import Store
 from .provider_acceptance import (
@@ -48,6 +48,7 @@ from .provider_cooldown import (
     unavailable_recovery_cutoff,
 )
 from .provider_events import CAPABILITY_EVIDENCE_MISSING, CAPABILITY_POLICY_VIOLATION
+from .provider_models import canonical_model_id, failure_scope, models_are_distinct
 from .provider_pause import is_provider_paused
 from .providers import RuntimeCommandAdapter
 from .redaction import sanitize_provider_output
@@ -364,8 +365,10 @@ class ProviderPool:
         live_acceptance_ttl_seconds: float | None = None,
         block_unproven: bool = True,
         project: Path | None = None,
+        allow_same_provider_model_independence: bool = False,
     ):
         self.project = project
+        self.allow_same_provider_model_independence = allow_same_provider_model_independence
         if policy not in SELECTION_POLICIES:
             raise ValueError(f"unknown provider selection policy: {policy}")
         self.policy = policy
@@ -386,6 +389,116 @@ class ProviderPool:
 
     def pool(self, stage: str) -> tuple[str, ...]:
         return self.pools.get(stage, ())
+
+    def _model_routing_enabled(self) -> bool:
+        return self.allow_same_provider_model_independence or any(
+            bool(getattr(adapter, "models", ()) or getattr(adapter, "role_models", ()))
+            for adapter in self.adapters.values()
+        )
+
+    def cooling_models(self, store: Store, provider: str, stage: str) -> set[str]:
+        """Canonical model IDs currently cooled down for this provider+stage due to model-specific failures."""
+        now = time.time()
+        cleared = cleared_at(store, provider)
+        adapter = self.adapters.get(provider)
+        aliases = adapter.alias_map() if adapter is not None and hasattr(adapter, "alias_map") else {}
+        cooled: set[str] = set()
+        rows = store.conn.execute(
+            "SELECT payload, created_at FROM audit_events WHERE event_type=? AND created_at>? ORDER BY created_at DESC, rowid DESC",
+            (PROVIDER_FAILURE_EVENT, cleared),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            if (
+                not isinstance(payload, dict)
+                or payload.get("provider") != provider
+                or payload.get("reason") != MODEL_UNAVAILABLE
+            ):
+                continue
+            model = payload.get("model")
+            if not isinstance(model, str) or not model.strip():
+                continue
+            cooldown = _failure_cooldown_seconds(MODEL_UNAVAILABLE, self.cooldown_seconds)
+            if cooldown <= 0:
+                continue
+            retry_at = retry_deadline(payload, float(row["created_at"]), cooldown)
+            if now >= retry_at:
+                continue
+            norm = canonical_model_id(model, aliases)
+            if norm is not None:
+                cooled.add(norm)
+        return cooled
+
+    def eligible_model_adapters(
+        self,
+        store: Store,
+        stage: str,
+        adapter: RuntimeCommandAdapter,
+        *,
+        role: str | None = None,
+        exclude_models: tuple[str, ...] = (),
+    ) -> list[RuntimeCommandAdapter]:
+        """Expand an adapter into ordered model-pinned variants, skipping cooled or excluded models."""
+        models_fn = getattr(adapter, "models_for_role", None)
+        configured = models_fn(role or stage) if callable(models_fn) else ()
+        if not configured:
+            return [adapter]
+        aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
+        cooled = self.cooling_models(store, adapter.name, stage)
+        excluded = {
+            norm for item in exclude_models
+            if (norm := canonical_model_id(item, aliases)) is not None
+        }
+        capability = STAGE_CAPABILITY[stage]
+        variants: list[RuntimeCommandAdapter] = []
+        seen: set[str] = set()
+        for model in configured:
+            norm = canonical_model_id(model, aliases)
+            if norm is None or norm in cooled or norm in excluded or norm in seen:
+                continue
+            seen.add(norm)
+            variants.append(adapter.with_model(model, capability))
+        return variants
+
+    def _same_provider_models_available(
+        self,
+        store: Store,
+        task_id: str | None,
+        adapter: RuntimeCommandAdapter,
+        implementer_adapter: RuntimeCommandAdapter | None,
+        candidate_sha: str | None,
+    ) -> tuple[bool, str]:
+        if not self.allow_same_provider_model_independence:
+            return False, "not_independent: same-provider model independence is not authorized"
+        excluded: list[str] = []
+        if task_id is not None and candidate_sha is not None:
+            frozen = implementation_identity(store, task_id, candidate_sha)
+            if frozen is not None:
+                for key in ("requested_model", "verified_effective_model"):
+                    val = frozen.get(key)
+                    if isinstance(val, str) and val:
+                        excluded.append(val)
+        if implementer_adapter is not None and hasattr(implementer_adapter, "requested_model_for"):
+            req = implementer_adapter.requested_model_for("code")
+            if req:
+                excluded.append(req)
+        variants = self.eligible_model_adapters(store, REVIEW, adapter, exclude_models=tuple(excluded))
+        if not variants:
+            return False, "not_independent: no distinct authorized model available on the same provider"
+        if not getattr(adapter, "models", ()) and not getattr(adapter, "role_models", ()):
+            # Single-command stage override: still require distinct non-aliased models
+            rev_req = adapter.requested_model_for("review") if hasattr(adapter, "requested_model_for") else None
+            impl_req = excluded[0] if excluded else None
+            aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
+            distinct, reason = models_are_distinct(
+                impl_req, None, rev_req, None, aliases=aliases, require_verified_effective=False,
+            )
+            if not distinct:
+                return False, f"not_independent: {reason}"
+        return True, "eligible"
 
     def evaluate(
         self, store: Store, stage: str, task_id: str | None = None, implementer: str | None = None,
@@ -439,6 +552,16 @@ class ProviderPool:
                     verdicts.append(cooldown)
                 elif live_problem := self._live_acceptance_problem(store, adapter, capability):
                     verdicts.append(Verdict(name, False, live_problem, live_acceptance_blocked=True))
+                elif stage == REVIEW and self.require_independent and implementer and (
+                    adapter.name.casefold() == implementer.casefold() and self._model_routing_enabled()
+                ):
+                    ok_same, same_reason = self._same_provider_models_available(
+                        store, task_id, adapter, implementer_adapter, candidate_sha,
+                    )
+                    if not ok_same:
+                        verdicts.append(Verdict(name, False, same_reason))
+                    else:
+                        verdicts.append(Verdict(name, True, "eligible"))
                 elif stage == REVIEW and self.require_independent and implementer and _same(adapter, implementer, implementer_adapter):
                     verdicts.append(Verdict(name, False, "not_independent: uses the implementation command identity"))
                 elif (stage == REVIEW and task_id is not None and (implementer is not None or candidate_sha is not None)
@@ -521,7 +644,16 @@ class ProviderPool:
                     or not _failure_applies_to_stage(payload, stage, shared_quota=shared_quota)):
                 continue
             reason = str(payload.get("reason") or "provider_failure")
-            if reason not in wide and (task_id is None or payload.get("task_id") != task_id):
+            if reason == MODEL_UNAVAILABLE:
+                models_fn = getattr(adapter, "models_for_role", None)
+                configured_models = models_fn(stage) if callable(models_fn) else ()
+                if configured_models:
+                    # Model-specific failure only blocks the provider if every configured model is cooled down.
+                    aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
+                    cooled = self.cooling_models(store, provider, stage)
+                    if any(canonical_model_id(m, aliases) not in cooled for m in configured_models):
+                        continue
+            if reason not in wide and reason != MODEL_UNAVAILABLE and (task_id is None or payload.get("task_id") != task_id):
                 continue
             if reason not in wide and reason != PROVIDER_TIMEOUT and row["created_at"] <= recovered_at:
                 continue
@@ -602,12 +734,18 @@ class ProviderPool:
         provider: str,
         reason: str,
         *,
+        model: str | None = None,
         provider_output: str | None = None,
         retry_after: str | None = None,
         next_provider: str | None = None,
     ) -> None:
         payload: dict[str, object] = {"task_id": task_id, "stage": stage, "provider": provider, "reason": reason[:300]}
         payload["retry_at"] = time.time() + _failure_cooldown_seconds(reason, self.cooldown_seconds)
+        scope = failure_scope(reason)
+        if scope is not None:
+            payload["failure_scope"] = scope
+        if model:
+            payload["model"] = model
         if provider_output:
             payload["provider_output"] = sanitize_provider_output(provider_output)
         if retry_after:
@@ -845,9 +983,7 @@ class ProviderPool:
         reviewers = [self.adapters[v.provider] for v in review if v.eligible]
         if not implementers:
             return False, f"no implementation provider is available. IMPLEMENT pool: {describe_verdicts(impl)}", impl, review
-        if not implementation_only and self.require_independent and not any(
-            _distinct(r, i) for i in implementers for r in reviewers
-        ):
+        if not implementation_only and self.require_independent and not self._has_independent_pair(store, implementers, reviewers):
             def names(items: list[RuntimeCommandAdapter]) -> str:
                 return ", ".join(adapter.name for adapter in items) or "none"
             message = (
@@ -863,6 +999,47 @@ class ProviderPool:
                 review,
             )
         return True, "", impl, review
+
+    def _has_independent_pair(
+        self,
+        store: Store,
+        implementers: list[RuntimeCommandAdapter],
+        reviewers: list[RuntimeCommandAdapter],
+    ) -> bool:
+        for i in implementers:
+            for r in reviewers:
+                if r.name.casefold() != i.name.casefold():
+                    if _distinct(r, i):
+                        return True
+                    continue
+                if self._model_routing_enabled():
+                    if not self.allow_same_provider_model_independence:
+                        continue
+                    aliases = r.alias_map() if hasattr(r, "alias_map") else {}
+                    i_models = self.eligible_model_adapters(store, IMPLEMENT, i)
+                    r_models = self.eligible_model_adapters(store, REVIEW, r)
+                    for im in i_models:
+                        i_req = im.requested_model_for("code") if hasattr(im, "requested_model_for") else None
+                        for rm in r_models:
+                            r_req = rm.requested_model_for("review") if hasattr(rm, "requested_model_for") else None
+                            if _distinct(rm, im):
+                                distinct, _ = models_are_distinct(
+                                    i_req, None, r_req, None, aliases=aliases, require_verified_effective=False,
+                                )
+                                if distinct:
+                                    return True
+                elif _distinct(r, i):
+                    i_req = i.requested_model_for("code") if hasattr(i, "requested_model_for") else None
+                    r_req = r.requested_model_for("review") if hasattr(r, "requested_model_for") else None
+                    if i_req and r_req:
+                        aliases = r.alias_map() if hasattr(r, "alias_map") else {}
+                        distinct, _ = models_are_distinct(
+                            i_req, None, r_req, None, aliases=aliases, require_verified_effective=False,
+                        )
+                        if not distinct:
+                            continue
+                    return True
+        return False
 
     def preflight_capacity_retry_at(self, store: Store, impl: list[Verdict], review: list[Verdict]) -> float | None:
         """Earliest recorded deadline that could restore a configured preflight pair."""
@@ -931,6 +1108,47 @@ class ProviderPool:
                 return False, f"no review provider is available{suffix}. REVIEW pool: {describe_verdicts(review)}", impl, review
         return True, "", impl, review
 
+    def _has_independent_pair(
+        self,
+        store: Store,
+        implementers: list[RuntimeCommandAdapter],
+        reviewers: list[RuntimeCommandAdapter],
+    ) -> bool:
+        for i in implementers:
+            for r in reviewers:
+                if r.name.casefold() != i.name.casefold():
+                    if _distinct(r, i):
+                        return True
+                    continue
+                if self._model_routing_enabled():
+                    if not self.allow_same_provider_model_independence:
+                        continue
+                    aliases = r.alias_map() if hasattr(r, "alias_map") else {}
+                    i_models = self.eligible_model_adapters(store, IMPLEMENT, i)
+                    r_models = self.eligible_model_adapters(store, REVIEW, r)
+                    for im in i_models:
+                        i_req = im.requested_model_for("code") if hasattr(im, "requested_model_for") else None
+                        for rm in r_models:
+                            r_req = rm.requested_model_for("review") if hasattr(rm, "requested_model_for") else None
+                            if _distinct(rm, im):
+                                distinct, _ = models_are_distinct(
+                                    i_req, None, r_req, None, aliases=aliases, require_verified_effective=False,
+                                )
+                                if distinct:
+                                    return True
+                elif _distinct(r, i):
+                    i_req = i.requested_model_for("code") if hasattr(i, "requested_model_for") else None
+                    r_req = r.requested_model_for("review") if hasattr(r, "requested_model_for") else None
+                    if i_req and r_req:
+                        aliases = r.alias_map() if hasattr(r, "alias_map") else {}
+                        distinct, _ = models_are_distinct(
+                            i_req, None, r_req, None, aliases=aliases, require_verified_effective=False,
+                        )
+                        if not distinct:
+                            continue
+                    return True
+        return False
+
     def review_adapter(
         self, store: Store, task_id: str, candidate_sha: str, implementer: str | None,
         *, excluded_providers: tuple[str, ...] = (), excluded_command_digests: tuple[str, ...] = (),
@@ -965,6 +1183,45 @@ class ProviderPool:
                     original[adapter.name],
                 ),
             )
+        if self._model_routing_enabled() and eligible:
+            excluded_impl_models: list[str] = []
+            if implementer:
+                frozen_impl = implementation_identity(store, task_id, candidate_sha)
+                if frozen_impl is not None:
+                    for key in ("requested_model", "verified_effective_model"):
+                        val = frozen_impl.get(key)
+                        if isinstance(val, str) and val:
+                            excluded_impl_models.append(val)
+                impl_adapter = self.adapters.get(implementer)
+                if impl_adapter is not None and hasattr(impl_adapter, "requested_model_for"):
+                    req = impl_adapter.requested_model_for("code")
+                    if req:
+                        excluded_impl_models.append(req)
+            priority_1: list[RuntimeCommandAdapter] = []
+            priority_2: list[RuntimeCommandAdapter] = []
+            for adapter in eligible:
+                is_same = bool(implementer and adapter.name.casefold() == implementer.casefold())
+                if is_same and self.require_independent:
+                    if not self.allow_same_provider_model_independence:
+                        continue
+                    variants = self.eligible_model_adapters(
+                        store, REVIEW, adapter, exclude_models=tuple(excluded_impl_models),
+                    )
+                    if blocked_commands:
+                        variants = [
+                            v for v in variants
+                            if not any(command_digest(cmd) in blocked_commands for cmd in _commands(v, "review"))
+                        ]
+                    priority_2.extend(variants)
+                else:
+                    variants = self.eligible_model_adapters(store, REVIEW, adapter)
+                    if blocked_commands:
+                        variants = [
+                            v for v in variants
+                            if not any(command_digest(cmd) in blocked_commands for cmd in _commands(v, "review"))
+                        ]
+                    priority_1.extend(variants)
+            eligible = priority_1 + priority_2
         if not eligible:
             if self.require_independent:
                 self.log(
@@ -1096,22 +1353,25 @@ class FallbackReviewAdapter:
                 self.pool.record_use(self.store, REVIEW, self.task_id, adapter.name, "ANSWERED")
                 return response
             self.last_response = response
-            if _infrastructure_payload(response) is not None:
+            req_model = adapter.requested_model_for("review") if hasattr(adapter, "requested_model_for") else None
+            is_model_specific = reason == MODEL_UNAVAILABLE
+            if _infrastructure_payload(response) is not None and not is_model_specific:
                 self.outages.add(adapter.name)
             evidence = _infrastructure_evidence(response)
             upcoming = next((item.name for item in self.adapters if item.name not in {a["provider"] for a in self.attempts} and item.name != adapter.name), None)
-            self.attempts.append({"provider": adapter.name, "reason": reason})
+            self.attempts.append({"provider": adapter.name, "reason": reason, **({"model": req_model} if req_model else {})})
             self.pool.record_failure(
                 self.store,
                 REVIEW,
                 self.task_id,
                 adapter.name,
                 reason,
+                model=req_model if is_model_specific else None,
                 provider_output=evidence.get("provider_output"),
                 retry_after=evidence.get("retry_after"),
                 next_provider=upcoming,
             )
-            if limiter is not None and _failure_cooldown_seconds(reason, self.pool.cooldown_seconds) > 0:
+            if limiter is not None and not is_model_specific and _failure_cooldown_seconds(reason, self.pool.cooldown_seconds) > 0:
                 limiter.cool_down(adapter.name, self.pool.cooldown_seconds, reason)
             previous = adapter.name
         self.pool.log("  all eligible review providers failed: " + "; ".join(f"{a['provider']}: {a['reason']}" for a in self.attempts))
@@ -1209,6 +1469,11 @@ class PooledExecutor(Executor):
                     if adapter is not remaining[0]:
                         log(f"  provider {remaining[0].name} is at capacity -> using {adapter.name}")
                 remaining.remove(adapter)
+                if getattr(adapter, "models", ()) or getattr(adapter, "role_models", ()):
+                    model_variants = self.pool.eligible_model_adapters(store, IMPLEMENT, adapter)
+                    if not model_variants:
+                        continue
+                    adapter = model_variants[0]
                 if index:
                     verb = "made no progress" if reasons[-1].startswith(NO_IMPLEMENTATION_CHANGE) else "failed"
                     log(f"  fallback: {previous_name} {verb} ({reasons[-1]}) -> trying {adapter.name}")
@@ -1363,9 +1628,15 @@ class PooledExecutor(Executor):
                 continue
             if result.capacity_failure or result.failure_reason == PROVIDER_TIMEOUT:
                 reason = result.failure_reason or "provider_failure"
+                req_model = adapter.requested_model_for("code") if hasattr(adapter, "requested_model_for") else None
+                is_model_specific = reason == MODEL_UNAVAILABLE
                 reasons.append(reason)
                 failures.append(f"{adapter.name}: {reason}")
-                classification = "timeout" if result.failure_reason == PROVIDER_TIMEOUT else "capacity"
+                classification = (
+                    "model_unavailable" if is_model_specific
+                    else "timeout" if result.failure_reason == PROVIDER_TIMEOUT
+                    else "capacity"
+                )
                 walk.append({"provider": adapter.name, "outcome": reason, "classification": classification})
                 nxt = remaining[0].name if remaining else None
                 self.pool.record_failure(
@@ -1374,11 +1645,16 @@ class PooledExecutor(Executor):
                     task_id,
                     adapter.name,
                     reason,
+                    model=req_model if is_model_specific else None,
                     provider_output=result.provider_output,
                     retry_after=result.retry_after,
                     next_provider=nxt,
                 )
-                if limiter is not None and result.capacity_failure:
+                if is_model_specific:
+                    next_variants = self.pool.eligible_model_adapters(store, IMPLEMENT, adapter)
+                    if next_variants:
+                        remaining.insert(0, next_variants[0])
+                elif limiter is not None and result.capacity_failure:
                     limiter.cool_down(adapter.name, self.pool.cooldown_seconds, reason)
                 try:
                     _reset_worktree(store, project, task_id, claim_id)

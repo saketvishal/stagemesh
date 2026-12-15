@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
@@ -147,3 +151,244 @@ def inspect_model_snapshot(project: Path, provider: str, stream: BinaryIO | None
     if provider == "codex":
         return _parse_codex_snapshot(text)
     return _parse_agy_snapshot(text)
+
+
+_ALIAS_SUFFIX = re.compile(r"(?::latest|-latest)\Z", re.IGNORECASE)
+_DISCOVERY_PROGRESS = re.compile(r"^\s*fetching\s+available\s+models", re.IGNORECASE)
+MODEL_FAILURE_SCOPES = frozenset({"model_specific", "provider_account"})
+
+
+def failure_scope(reason: str | None) -> str | None:
+    """Distinguish model-specific failures from provider/account-wide failures."""
+    if not reason:
+        return None
+    if reason == "model_unavailable":
+        return "model_specific"
+    if reason in {
+        "quota_rate_limit",
+        "authentication_failure",
+        "provider_permission_denied",
+        "provider_unavailable",
+        "transient_provider_failure",
+        "provider_failure",
+        "provider_timeout",
+        "repeated_no_progress",
+    }:
+        return "provider_account"
+    return None
+
+
+def canonical_model_id(
+    model: str | None,
+    aliases: Mapping[str, str] | None = None,
+) -> str | None:
+    """Normalize a model identifier and resolve explicit alias mappings for collision checks."""
+    if not isinstance(model, str):
+        return None
+    cleaned = model.strip()
+    if not cleaned:
+        return None
+    normalized_aliases: dict[str, str] = {}
+    if aliases:
+        for key, target in aliases.items():
+            if isinstance(key, str) and isinstance(target, str) and key.strip() and target.strip():
+                normalized_aliases[key.strip().casefold()] = target.strip().casefold()
+    current = cleaned.casefold()
+    seen: set[str] = set()
+    for _ in range(8):
+        if current in seen:
+            break
+        seen.add(current)
+        if current in normalized_aliases:
+            current = normalized_aliases[current]
+            continue
+        stripped_prefix = current.removeprefix("models/")
+        if stripped_prefix != current and stripped_prefix in normalized_aliases:
+            current = normalized_aliases[stripped_prefix]
+            continue
+        stripped_suffix = _ALIAS_SUFFIX.sub("", stripped_prefix)
+        if stripped_suffix != current and stripped_suffix in normalized_aliases:
+            current = normalized_aliases[stripped_suffix]
+            continue
+        current = stripped_suffix
+        break
+    return current or None
+
+
+def models_are_distinct(
+    left_requested: str | None,
+    left_effective: str | None,
+    right_requested: str | None,
+    right_effective: str | None,
+    *,
+    aliases: Mapping[str, str] | None = None,
+    require_verified_effective: bool = True,
+) -> tuple[bool, str]:
+    """Verify two same-provider executions used genuinely distinct, non-aliased models."""
+    left_eff_norm = canonical_model_id(left_effective, aliases)
+    right_eff_norm = canonical_model_id(right_effective, aliases)
+    if require_verified_effective and (left_eff_norm is None or right_eff_norm is None):
+        return False, "effective_model_unverified"
+    if left_eff_norm is not None and right_eff_norm is not None and left_eff_norm == right_eff_norm:
+        return False, "model_alias_collision"
+    left_req_norm = canonical_model_id(left_requested, aliases)
+    right_req_norm = canonical_model_id(right_requested, aliases)
+    if left_req_norm is not None and right_req_norm is not None and left_req_norm == right_req_norm:
+        return False, "model_alias_collision"
+    if left_eff_norm is not None and right_req_norm is not None and left_eff_norm == right_req_norm:
+        return False, "model_alias_collision"
+    if right_eff_norm is not None and left_req_norm is not None and right_eff_norm == left_req_norm:
+        return False, "model_alias_collision"
+    if left_eff_norm is None and right_eff_norm is None and (left_req_norm is None or right_req_norm is None):
+        return False, "effective_model_unverified"
+    return True, "distinct_verified_models"
+
+
+def model_qualification_record(
+    *,
+    provider: str,
+    configured_model: str | None = None,
+    authorized_models: Sequence[str] = (),
+    available_models: Sequence[str] = (),
+    requested_model: str | None = None,
+    verified_effective_model: str | None = None,
+    failure_reason: str | None = None,
+) -> dict[str, object]:
+    """Structured record distinguishing configured, authorized, available, requested, and effective models."""
+    auth_set = list(dict.fromkeys(m for m in authorized_models if isinstance(m, str) and m))
+    avail_set = list(dict.fromkeys(m for m in available_models if isinstance(m, str) and m))
+    active = requested_model or configured_model
+    is_authorized = active is not None and (not auth_set or active in auth_set)
+    is_available = active is not None and active in avail_set
+    return {
+        "provider": provider,
+        "configured_model": configured_model,
+        "authorized_model": active if is_authorized else None,
+        "available_model": active if is_available else None,
+        "requested_model": requested_model,
+        "verified_effective_model": verified_effective_model,
+        "effective_model_verified": bool(verified_effective_model),
+        "failure_reason": failure_reason,
+        "failure_scope": failure_scope(failure_reason),
+    }
+
+
+def _discover_agy_models(executable: str, timeout_seconds: float) -> dict[str, object]:
+    checked_at = time.time()
+    try:
+        completed = subprocess.run(
+            [executable, "models"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "provider": "agy",
+            "status": "DISCOVERY_UNAVAILABLE",
+            "source": "cli:agy_models",
+            "available_models": [],
+            "checked_at": checked_at,
+            "error": str(exc)[:200],
+        }
+    if completed.returncode != 0:
+        return {
+            "provider": "agy",
+            "status": "DISCOVERY_UNAVAILABLE",
+            "source": "cli:agy_models",
+            "available_models": [],
+            "checked_at": checked_at,
+            "error": f"exit_code:{completed.returncode}",
+        }
+    lines = [
+        line for line in completed.stdout.replace("\r\n", "\n").splitlines()
+        if line.strip() and not _DISCOVERY_PROGRESS.match(line)
+    ]
+    status, models = _parse_agy_snapshot("\n".join(lines)) if lines else ("INVALID_SNAPSHOT", [])
+    return {
+        "provider": "agy",
+        "status": "DISCOVERED" if status == SNAPSHOT_INSPECTED else status,
+        "source": "cli:agy_models",
+        "available_models": models,
+        "checked_at": checked_at,
+    }
+
+
+def discover_provider_models(
+    provider: str,
+    command: Sequence[str] | None = None,
+    *,
+    timeout_seconds: float = 15.0,
+) -> dict[str, object]:
+    """Read-only, non-billable discovery of account-available models where provider CLI supports it."""
+    checked_at = time.time()
+    name = provider.strip().casefold()
+    if name == "agy":
+        exe = command[0] if command else shutil.which("agy")
+        if not exe:
+            return {
+                "provider": provider,
+                "status": "PROVIDER_UNAVAILABLE",
+                "source": "cli:agy_models",
+                "available_models": [],
+                "checked_at": checked_at,
+            }
+        return _discover_agy_models(exe, timeout_seconds)
+    if name in {"codex", "claude", "grok"}:
+        return {
+            "provider": provider,
+            "status": "DISCOVERY_UNSUPPORTED",
+            "source": "operator_or_live_qualification_required",
+            "available_models": [],
+            "checked_at": checked_at,
+        }
+    return {
+        "provider": provider,
+        "status": "DISCOVERY_UNSUPPORTED",
+        "source": "none",
+        "available_models": [],
+        "checked_at": checked_at,
+    }
+
+
+def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
+    """Extract a verified effective model ID from structured provider telemetry/output only.
+
+    Never infers or fabricates an effective model from requested CLI arguments.
+    """
+    from .efficiency import extract_usage
+
+    usage = extract_usage(stdout, stderr)
+    if usage is not None and usage.model:
+        return safe_model_id(usage.model)
+    for stream in (stdout, stderr):
+        if not stream:
+            continue
+        for line in stream.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("{") or not stripped.endswith("}"):
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            for key in ("verified_effective_model", "effective_model", "model", "model_id"):
+                candidate = parsed.get(key)
+                if isinstance(candidate, str):
+                    safe = safe_model_id(candidate)
+                    if safe is not None:
+                        return safe
+            nested = parsed.get("usage")
+            if isinstance(nested, dict):
+                for key in ("verified_effective_model", "effective_model", "model", "model_id"):
+                    candidate = nested.get(key)
+                    if isinstance(candidate, str):
+                        safe = safe_model_id(candidate)
+                        if safe is not None:
+                            return safe
+    return None

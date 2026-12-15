@@ -1,0 +1,771 @@
+"""Executable acceptance tests for StageMesh provider-independent and model-independent execution.
+
+Covers Scenarios A through J through StageMesh's actual governed lifecycle:
+- A: Multiple providers available -> prefers independent providers (Priority 1)
+- B: Preferred provider unavailable -> selects another qualified independent provider
+- C: Single provider with two verified distinct models -> completes planning & review under approved policy
+- D: Single provider with one eligible model -> refuses to violate independence
+- E: Selected model unavailable -> model-specific cooldown, selects approved alternative model
+- F: Provider/account quota exhausted -> provider-wide cooldown, does not retry other models on same account
+- G: Restart during fallback -> preserves task, candidate, receipts, spec bindings, and cooldown state
+- H: Same model presented under different aliases -> refuses false independence
+- I: Missing or unverified effective-model evidence -> refuses to manufacture independence
+- J: Existing configurations without model routing -> existing supported behavior preserved
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from stagemesh.config import ConfigValidationError, load_config
+from stagemesh.contract_binding import bind_task_contract, contract_for_candidate
+from stagemesh.domain import EvidenceKind, EvidenceStatus, ExecutionStatus
+from stagemesh.execution import MODEL_UNAVAILABLE, classify_failure
+from stagemesh.persistence import Store
+from stagemesh.planning_execution import (
+    PlanningExecutionError,
+    ensure_executed_planning,
+    governed_planning_error,
+    governed_planning_pool,
+    planning_execution_receipts,
+)
+from stagemesh.provider_models import (
+    canonical_model_id,
+    discover_provider_models,
+    extract_verified_effective_model,
+    failure_scope,
+    model_qualification_record,
+    models_are_distinct,
+)
+from stagemesh.provider_pool import (
+    IMPLEMENT,
+    REVIEW,
+    PooledExecutor,
+    ProviderLog,
+    ProviderPool,
+    configured_stage_pools,
+)
+from stagemesh.providers import adapters_from_config
+from stagemesh.review import Reviewer, independent_review_verified
+from stagemesh.review_identity import implementation_identity
+from stagemesh.spec_planning import freeze_planning_challenge, load_planning_challenge
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout.strip()
+
+
+def _init_repo(tmp_path: Path, config_data: dict[str, object]) -> tuple[Path, Store, str]:
+    project = tmp_path / "project"
+    project.mkdir()
+    _git(project, "init", "-b", "main")
+    _git(project, "config", "user.name", "StageMesh Test")
+    _git(project, "config", "user.email", "test@stagemesh.local")
+    (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(project, "add", "app.py")
+    _git(project, "commit", "-m", "initial")
+    baseline = _git(project, "rev-parse", "HEAD")
+
+    stagemesh_dir = project / ".stagemesh"
+    stagemesh_dir.mkdir()
+    (stagemesh_dir / "config.json").write_text(json.dumps(config_data, indent=2), encoding="utf-8")
+    store = Store(stagemesh_dir / "stagemesh.sqlite3")
+    store.migrate()
+    return project, store, baseline
+
+
+def _write_stub_script(tmp_path: Path, name: str, body: str) -> Path:
+    script = tmp_path / f"{name}.py"
+    script.write_text(body, encoding="utf-8")
+    return script
+
+
+def _make_dual_role_stub(tmp_path: Path, name: str, log_file: Path) -> Path:
+    """Stub CLI that supports --model, implementation edits, review JSON, and planning/challenge JSON.
+
+    Behavior is controlled per model via env/file-free model-name conventions:
+    - model containing 'missing-model': exits 1 with 'Error: model_not_found'
+    - model containing 'quota-exhausted': exits 1 with '429 quota exceeded'
+    - model containing 'unverified': omits verified effective-model telemetry
+    - model containing 'alias-target-a': emits effective model 'model-alpha'
+    - otherwise: emits verified effective model equal to requested model
+    """
+    return _write_stub_script(
+        tmp_path,
+        name,
+        f"""
+import json, pathlib, sys
+
+args = sys.argv[1:]
+model = None
+for i, token in enumerate(args):
+    if token in ("--model", "-m") and i + 1 < len(args):
+        model = args[i + 1]
+    elif token.startswith("--model="):
+        model = token.split("=", 1)[1]
+
+prompt = sys.stdin.read() if not sys.stdin.isatty() else ""
+log_path = pathlib.Path({str(log_file)!r})
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"stub": {name!r}, "model": model, "cwd": str(pathlib.Path.cwd())}}) + "\\n")
+
+if model and "missing-model" in model:
+    sys.stderr.write(f"Error: model_not_found: model {{model}} is not available for your account\\n")
+    sys.exit(1)
+if model and "quota-exhausted" in model:
+    sys.stderr.write("Error 429: weekly limit / quota exceeded for account\\n")
+    sys.exit(1)
+
+effective = None if (model and "unverified" in model) else ("model-alpha" if (model and "alias-target-a" in model) else model)
+usage_line = json.dumps({{"usage": {{"input_tokens": 10, "output_tokens": 5, "model": effective}}, "provenance": "provider"}}) if effective else ""
+
+if "planning_spec_hash" in prompt or "challenge" in prompt.lower() and "verdict" in prompt.lower() and "required_decisions" in prompt.lower():
+    response = json.dumps({{"verdict": "accept", "findings": [], "required_decisions": []}})
+    if usage_line:
+        print(usage_line, file=sys.stderr)
+    print(response)
+    sys.exit(0)
+
+if "affected_paths" in prompt and "non_goals" in prompt and "acceptance_checks" in prompt:
+    response = json.dumps({{
+        "behavior": ["Update app value"],
+        "non_goals": ["No unrelated files"],
+        "affected_paths": ["app.py"],
+        "spec_refs": [],
+        "acceptance_checks": ["Check app.py"],
+    }})
+    if usage_line:
+        print(usage_line, file=sys.stderr)
+    print(response)
+    sys.exit(0)
+
+if "decision" in prompt.lower() and "findings" in prompt.lower():
+    response = json.dumps({{"decision": "PASS", "findings": []}})
+    if usage_line:
+        print(usage_line, file=sys.stderr)
+    print(response)
+    sys.exit(0)
+
+# Implementation mode: modify app.py in cwd
+target = pathlib.Path.cwd() / "app.py"
+if target.exists():
+    target.write_text(f"VALUE = 2  # by {name}/{{model}}\\n", encoding="utf-8")
+if usage_line:
+    print(usage_line, file=sys.stderr)
+print("implemented")
+""",
+    )
+
+
+def _cmd(script: Path) -> str:
+    return f"{Path(sys.executable).as_posix()} {script.as_posix()}"
+
+
+def _create_task(store: Store, project: Path, task_id: str, baseline: str) -> tuple[str, str]:
+    store.upsert_task("Update app.py VALUE to 2", source="local", source_id=task_id)
+    store.set_task_baseline(task_id, baseline)
+    contract_path = project / ".stagemesh" / "contracts" / f"{task_id}.json"
+    contract_path.parent.mkdir(parents=True, exist_ok=True)
+    contract_path.write_text(
+        json.dumps(
+            {
+                "objective": "Update app.py VALUE to 2",
+                "allowed_paths": ["app.py"],
+                "required_tests": [],
+                "acceptance_criteria": ["VALUE is updated"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bound = bind_task_contract(store, project, task_id, baseline_sha=baseline)
+    return bound.digest, bound.canonical_json
+
+
+def _read_calls(log_file: Path) -> list[dict[str, object]]:
+    if not log_file.exists():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+# --- Unit & Qualification Checks ---
+
+def test_model_qualification_distinguishes_all_states_and_failure_scopes() -> None:
+    is_cap, reason = classify_failure(1, "", "Error: model_not_found: model foo does not exist")
+    assert is_cap is True
+    assert reason == MODEL_UNAVAILABLE
+    assert failure_scope(reason) == "model_specific"
+
+    is_cap_q, reason_q = classify_failure(1, "", "HTTP 429 quota exceeded on model foo")
+    assert is_cap_q is True
+    assert reason_q == "quota_rate_limit"
+    assert failure_scope(reason_q) == "provider_account"
+
+    is_cap_a, reason_a = classify_failure(1, "", "401 unauthorized: please log in")
+    assert is_cap_a is True
+    assert reason_a == "authentication_failure"
+    assert failure_scope(reason_a) == "provider_account"
+
+    record = model_qualification_record(
+        provider="agy",
+        configured_model="gemini-4-neon-high",
+        authorized_models=("gemini-4-neon-high", "claude-sonnet-5-5-medium"),
+        available_models=("gemini-4-neon-high",),
+        requested_model="gemini-4-neon-high",
+        verified_effective_model="gemini-4-neon-high",
+    )
+    assert record["configured_model"] == "gemini-4-neon-high"
+    assert record["authorized_model"] == "gemini-4-neon-high"
+    assert record["available_model"] == "gemini-4-neon-high"
+    assert record["requested_model"] == "gemini-4-neon-high"
+    assert record["verified_effective_model"] == "gemini-4-neon-high"
+    assert record["effective_model_verified"] is True
+
+    unsupported = discover_provider_models("claude")
+    assert unsupported["status"] == "DISCOVERY_UNSUPPORTED"
+    assert unsupported["available_models"] == []
+
+
+def test_alias_and_unverified_effective_model_checks() -> None:
+    assert canonical_model_id("models/Claude-Sonnet-4-5:latest") == "claude-sonnet-4-5"
+    ok_alias, reason_alias = models_are_distinct(
+        "sonnet-alias", "claude-sonnet-4-5",
+        "claude-sonnet-4-5:latest", "claude-sonnet-4-5",
+        aliases={"sonnet-alias": "claude-sonnet-4-5"},
+        require_verified_effective=True,
+    )
+    assert ok_alias is False
+    assert reason_alias == "model_alias_collision"
+
+    ok_unverified, reason_unverified = models_are_distinct(
+        "model-a", None, "model-b", "model-b", require_verified_effective=True,
+    )
+    assert ok_unverified is False
+    assert reason_unverified == "effective_model_unverified"
+
+    assert extract_verified_effective_model('{"usage":{"model":"gpt-5-codex"},"provenance":"provider"}') == "gpt-5-codex"
+    assert extract_verified_effective_model("plain text without model telemetry") is None
+
+
+# --- Scenario A: Multiple providers available -> prefers independent providers (Priority 1) ---
+
+def test_scenario_a_prefers_independent_providers_over_same_provider_models(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "provider_selection_policy": "priority",
+            "pools": {"IMPLEMENT": ["alpha", "beta"], "REVIEW": ["alpha", "beta"]},
+        },
+        "providers": {
+            "alpha": {
+                "command": _cmd(stub_a),
+                "priority": 1,
+                "models": ["model-alpha", "model-alpha-review"],
+            },
+            "beta": {
+                "command": _cmd(stub_b),
+                "priority": 2,
+                "models": ["model-beta"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-a", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pools = configured_stage_pools(config, adapters)
+        pool = ProviderPool(
+            adapters, pools, project=project, require_independent=True,
+            policy="priority", log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=config.allow_same_provider_model_independence,
+        )
+        impl_result = PooledExecutor(pool).run(store, "task-a", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+
+        reviewer = Reviewer(review_pool=pool, require_independent=True)
+        review_status = reviewer.review(store, "task-a", impl_result.candidate_sha, project)
+        assert review_status is EvidenceStatus.PASSED
+
+        bound = contract_for_candidate(store, "task-a", impl_result.candidate_sha, project)
+        [receipt] = store.bound_evidence_payloads("task-a", impl_result.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        assert receipt["implementer_provider"] == "alpha"
+        # Priority 1: beta (independent provider) chosen over alpha's second model even though alpha has higher priority
+        assert receipt["review_provider"] == "beta"
+        assert receipt["independence_basis"] == "independent_provider"
+        assert independent_review_verified(receipt)
+
+
+# --- Scenario B: Preferred provider unavailable -> selects another qualified independent provider ---
+
+def test_scenario_b_preferred_provider_unavailable_falls_back_to_independent_provider(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    stub_c = _make_dual_role_stub(tmp_path, "prov_c", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta", "gamma"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "provider_selection_policy": "priority",
+            "pools": {"IMPLEMENT": ["alpha", "beta", "gamma"], "REVIEW": ["beta", "gamma", "alpha"]},
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a), "priority": 1, "models": ["model-alpha", "model-alpha-2"]},
+            "beta": {"command": _cmd(stub_b), "priority": 2, "models": ["quota-exhausted-beta"]},
+            "gamma": {"command": _cmd(stub_c), "priority": 3, "models": ["model-gamma"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-b", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, policy="priority", log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        impl_result = PooledExecutor(pool).run(store, "task-b", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+
+        review_status = Reviewer(review_pool=pool, require_independent=True).review(
+            store, "task-b", impl_result.candidate_sha, project,
+        )
+        assert review_status is EvidenceStatus.PASSED
+        bound = contract_for_candidate(store, "task-b", impl_result.candidate_sha, project)
+        [receipt] = store.bound_evidence_payloads("task-b", impl_result.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        # beta failed with quota -> fell back to gamma (independent provider), NOT alpha's second model
+        assert receipt["implementer_provider"] == "alpha"
+        assert receipt["review_provider"] == "gamma"
+        assert receipt["independence_basis"] == "independent_provider"
+
+
+# --- Scenario C: Only one provider available with two verified distinct models ---
+
+def test_scenario_c_single_provider_two_verified_distinct_models_completes_planning_and_review(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "solo",
+            "challenger_provider": "solo",
+            "allow_same_provider_model_independence": True,
+        },
+        "providers": {
+            "solo": {
+                "command": _cmd(stub_solo),
+                "models": ["model-one", "model-two"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, contract_json = _create_task(store, project, "task-c", baseline)
+        config = load_config(project, detect_remote=False)
+
+        # 1. Planning + Independent Plan Challenge on single provider with two verified distinct models
+        planning_pool = governed_planning_pool(config, unattended=True)
+        assert governed_planning_error(store, config, task_id="task-c", pool=planning_pool) is None
+        ensure_executed_planning(
+            store, project, "task-c", contract_hash,
+            contract_json, baseline,
+            config=config,
+        )
+        challenge = freeze_planning_challenge(load_planning_challenge(project, "task-c")).challenge
+        assert challenge.planner_provider == "solo"
+        assert challenge.challenger_provider == "solo"
+        assert challenge.planner_model == "model-one"
+        assert challenge.challenger_model == "model-two"
+        assert challenge.independence_basis == "same_provider_distinct_verified_model"
+        receipts = planning_execution_receipts(store, "task-c")
+        assert receipts["planner"]["verified_effective_model"] == "model-one"
+        assert receipts["challenger"]["verified_effective_model"] == "model-two"
+
+        # 2. Implementation + Independent Review on single provider with two verified distinct models
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        ok, diag, _, _ = pool.preflight(store)
+        assert ok is True, diag
+
+        impl_result = PooledExecutor(pool).run(store, "task-c", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+        impl_id = implementation_identity(store, "task-c", impl_result.candidate_sha)
+        assert impl_id is not None
+        assert impl_id["verified_effective_model"] == "model-one"
+
+        review_status = Reviewer(review_pool=pool, require_independent=True).review(
+            store, "task-c", impl_result.candidate_sha, project,
+        )
+        assert review_status is EvidenceStatus.PASSED
+        bound = contract_for_candidate(store, "task-c", impl_result.candidate_sha, project)
+        [receipt] = store.bound_evidence_payloads("task-c", impl_result.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        assert receipt["implementer_provider"] == "solo"
+        assert receipt["review_provider"] == "solo"
+        assert receipt["implementer_effective_model"] == "model-one"
+        assert receipt["review_effective_model"] == "model-two"
+        assert receipt["independence_basis"] == "same_provider_distinct_verified_model"
+        assert independent_review_verified(receipt)
+
+
+# --- Scenario D: Only one provider and one eligible model -> refuses to violate independence ---
+
+def test_scenario_d_single_provider_single_model_refuses_to_violate_independence(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "solo",
+            "challenger_provider": "solo",
+            "allow_same_provider_model_independence": True,
+        },
+        "providers": {
+            "solo": {"command": _cmd(stub_solo), "models": ["only-model"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-d", baseline)
+        config = load_config(project, detect_remote=False)
+
+        planning_pool = governed_planning_pool(config, unattended=True)
+        err = governed_planning_error(store, config, task_id="task-d", pool=planning_pool)
+        assert err is not None
+        assert err.code == "planning_roles_unavailable"
+
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        ok, diagnostic, _, _ = pool.preflight(store)
+        assert ok is False
+        assert "not_independent" in diagnostic
+
+        impl_result = PooledExecutor(pool).run(store, "task-d", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+        review_status = Reviewer(review_pool=pool, require_independent=True).review(
+            store, "task-d", impl_result.candidate_sha, project,
+        )
+        assert review_status is EvidenceStatus.CAPACITY
+        # Candidate is preserved
+        assert store.latest_candidate("task-d")["sha"] == impl_result.candidate_sha
+
+
+# --- Scenario E: Selected model unavailable -> model-specific cooldown, selects approved alternative ---
+
+def test_scenario_e_model_unavailable_falls_back_to_next_approved_model(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["alpha"], "REVIEW": ["alpha"]},
+        },
+        "providers": {
+            "alpha": {
+                "command": _cmd(stub_a),
+                "models": ["missing-model-1", "model-good-impl", "model-good-review"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-e", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        impl_result = PooledExecutor(pool).run(store, "task-e", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+
+        # missing-model-1 is cooled down, while alpha remains eligible for model-good-review!
+        assert "missing-model-1" in pool.cooling_models(store, "alpha", IMPLEMENT)
+        verdicts = pool.evaluate(store, REVIEW, "task-e", implementer="alpha", candidate_sha=impl_result.candidate_sha)
+        assert verdicts[0].eligible is True
+
+        review_status = Reviewer(review_pool=pool, require_independent=True).review(
+            store, "task-e", impl_result.candidate_sha, project,
+        )
+        assert review_status is EvidenceStatus.PASSED
+        calls = _read_calls(log_file)
+        assert [c["model"] for c in calls] == ["missing-model-1", "model-good-impl", "model-good-review"]
+
+
+# --- Scenario F: Provider/account quota exhausted -> does not retry other models sharing that account ---
+
+def test_scenario_f_provider_quota_exhausted_skips_all_models_on_same_account(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "provider_selection_policy": "priority",
+            "pools": {"IMPLEMENT": ["alpha", "beta"], "REVIEW": ["alpha", "beta"]},
+        },
+        "providers": {
+            "alpha": {
+                "command": _cmd(stub_a),
+                "priority": 1,
+                "models": ["quota-exhausted-m1", "model-alpha-m2", "model-alpha-m3"],
+            },
+            "beta": {
+                "command": _cmd(stub_b),
+                "priority": 2,
+                "models": ["model-beta-1", "model-beta-2"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-f", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, policy="priority", log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        impl_result = PooledExecutor(pool).run(store, "task-f", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        calls = _read_calls(log_file)
+        # alpha hit quota on m1 -> NEVER called m2 or m3; moved directly to beta!
+        alpha_calls = [c for c in calls if c["stub"] == "prov_a"]
+        assert len(alpha_calls) == 1
+        assert alpha_calls[0]["model"] == "quota-exhausted-m1"
+        assert any(c["stub"] == "prov_b" and c["model"] == "model-beta-1" for c in calls)
+
+
+# --- Scenario G: Restart during fallback preserves task, candidate, receipts, spec bindings, and cooldown state ---
+
+def test_scenario_g_restart_during_fallback_preserves_state_and_cooldowns(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["alpha"], "REVIEW": ["alpha"]},
+        },
+        "providers": {
+            "alpha": {
+                "command": _cmd(stub_a),
+                "models": ["missing-model-1", "model-impl", "model-review"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    contract_hash, _ = _create_task(store, project, "task-g", baseline)
+    config = load_config(project, detect_remote=False)
+    adapters = adapters_from_config(config, unattended=True)
+    pool = ProviderPool(
+        adapters, configured_stage_pools(config, adapters), project=project,
+        require_independent=True, log=ProviderLog(echo=False),
+        allow_same_provider_model_independence=True,
+    )
+    impl_result = PooledExecutor(pool).run(store, "task-g", None, project)
+    assert impl_result.status is ExecutionStatus.SUCCEEDED
+    candidate_sha = impl_result.candidate_sha
+    assert candidate_sha is not None
+    # Simulate process restart: close Store completely and build fresh Store + Config + Pool
+    store.close()
+
+    reopened = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    with closing(reopened):
+        assert reopened.get_task("task-g") is not None
+        assert reopened.latest_candidate("task-g")["sha"] == candidate_sha
+        assert reopened.task_contract("task-g")["digest"] == contract_hash
+        impl_id = implementation_identity(reopened, "task-g", candidate_sha)
+        assert impl_id is not None and impl_id["verified_effective_model"] == "model-impl"
+
+        restarted_config = load_config(project, detect_remote=False)
+        restarted_adapters = adapters_from_config(restarted_config, unattended=True)
+        restarted_pool = ProviderPool(
+            restarted_adapters, configured_stage_pools(restarted_config, restarted_adapters),
+            project=project, require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        # Cooldown for missing-model-1 survived restart
+        assert "missing-model-1" in restarted_pool.cooling_models(reopened, "alpha", REVIEW)
+
+        review_status = Reviewer(review_pool=restarted_pool, require_independent=True).review(
+            reopened, "task-g", candidate_sha, project,
+        )
+        assert review_status is EvidenceStatus.PASSED
+        calls = _read_calls(log_file)
+        # After restart, missing-model-1 was NOT retried during review; model-review ran directly
+        assert [c["model"] for c in calls] == ["missing-model-1", "model-impl", "model-review"]
+
+
+# --- Scenario H: Same model presented under different aliases -> refuses false independence ---
+
+def test_scenario_h_same_model_under_different_aliases_refuses_false_independence(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "providers": {
+            "solo": {
+                "command": _cmd(stub_solo),
+                # Two distinct strings that both resolve at runtime to verified effective model 'model-alpha'
+                "models": ["model-alpha", "alias-target-a"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-h", baseline)
+        config = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        impl_result = PooledExecutor(pool).run(store, "task-h", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+
+        review_status = Reviewer(review_pool=pool, require_independent=True).review(
+            store, "task-h", impl_result.candidate_sha, project,
+        )
+        # Runtime effective model collided ('model-alpha' == 'model-alpha') -> REFUSED!
+        assert review_status is EvidenceStatus.CAPACITY
+        bound = contract_for_candidate(store, "task-h", impl_result.candidate_sha, project)
+        assert not store.has_bound_evidence("task-h", impl_result.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+
+
+# --- Scenario I: Missing or unverified effective-model evidence -> refuses to manufacture independence ---
+
+def test_scenario_i_unverified_effective_model_refuses_same_provider_independence(tmp_path: Path) -> None:
+    log_file = tmp_path / "calls.jsonl"
+    stub_solo = _make_dual_role_stub(tmp_path, "solo", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["solo"]},
+        "routing": {
+            "require_independent_review": True,
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["solo"], "REVIEW": ["solo"]},
+        },
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "solo",
+            "challenger_provider": "solo",
+            "allow_same_provider_model_independence": True,
+        },
+        "providers": {
+            "solo": {
+                "command": _cmd(stub_solo),
+                "models": ["model-one", "unverified-model-two"],
+            },
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, contract_json = _create_task(store, project, "task-i", baseline)
+        config = load_config(project, detect_remote=False)
+
+        # Planning refuses unverified challenger effective model
+        with pytest.raises(PlanningExecutionError) as exc_info:
+            ensure_executed_planning(
+                store, project, "task-i", contract_hash,
+                contract_json, baseline,
+                config=config,
+            )
+        assert exc_info.value.code == "effective_model_unverified"
+
+        # Review also refuses unverified effective model on same provider
+        adapters = adapters_from_config(config, unattended=True)
+        pool = ProviderPool(
+            adapters, configured_stage_pools(config, adapters), project=project,
+            require_independent=True, log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        impl_result = PooledExecutor(pool).run(store, "task-i", None, project)
+        assert impl_result.status is ExecutionStatus.SUCCEEDED
+        assert impl_result.candidate_sha is not None
+        review_status = Reviewer(review_pool=pool, require_independent=True).review(
+            store, "task-i", impl_result.candidate_sha, project,
+        )
+        assert review_status is EvidenceStatus.CAPACITY
+        bound = contract_for_candidate(store, "task-i", impl_result.candidate_sha, project)
+        assert not store.has_bound_evidence("task-i", impl_result.candidate_sha, EvidenceKind.REVIEW, bound.digest)
+
+
+# --- Scenario J: Existing configurations without model routing preserve existing behavior ---
+
+def test_scenario_j_existing_config_without_model_routing_preserves_behavior(tmp_path: Path) -> None:
+    config_data = {
+        "authorization": {"unattended_providers": ["codex"]},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "codex",
+            "challenger_provider": "codex",
+        },
+        "providers": {
+            "codex": {"command": f"{sys.executable} -c pass"},
+        },
+    }
+    project, store, _ = _init_repo(tmp_path, config_data)
+    with closing(store), pytest.raises(ConfigValidationError, match="must be different"):
+        load_config(project, detect_remote=False)

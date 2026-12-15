@@ -117,6 +117,9 @@ class PlanningChallenge:
     required_decisions: tuple[str, ...]
     version: int = 1
     decision_requests: tuple[PlanningDecisionRequest, ...] = ()
+    planner_model: str | None = None
+    challenger_model: str | None = None
+    independence_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +271,9 @@ def _parse_planning_challenge(
         "verdict",
         "findings",
         "required_decisions",
+        "planner_model",
+        "challenger_model",
+        "independence_basis",
     }
     version = payload.get('version')
     if type(version) is int and version == 2:
@@ -279,8 +285,26 @@ def _parse_planning_challenge(
     spec_hash = _identity(payload.get("planning_spec_hash"), "planning_spec_hash", _CONTRACT_HASH, problems)
     planner = _provider_name(payload.get("planner_provider"), "planner_provider", problems)
     challenger = _provider_name(payload.get("challenger_provider"), "challenger_provider", problems)
+    raw_planner_model = payload.get("planner_model")
+    raw_challenger_model = payload.get("challenger_model")
+    raw_basis = payload.get("independence_basis")
+    planner_model = _text(raw_planner_model) if raw_planner_model is not None else None
+    challenger_model = _text(raw_challenger_model) if raw_challenger_model is not None else None
+    independence_basis = _text(raw_basis) if raw_basis is not None else None
+    if raw_planner_model is not None and planner_model is None:
+        problems.append("planner_model must be a non-empty string")
+    if raw_challenger_model is not None and challenger_model is None:
+        problems.append("challenger_model must be a non-empty string")
+    if raw_basis is not None and independence_basis not in {"independent_provider", "same_provider_distinct_verified_model"}:
+        problems.append("independence_basis must be independent_provider or same_provider_distinct_verified_model")
     if planner and challenger and planner.casefold() == challenger.casefold():
-        problems.append("planner_provider and challenger_provider must be different")
+        from .provider_models import models_are_distinct
+
+        distinct, _ = models_are_distinct(
+            None, planner_model, None, challenger_model, require_verified_effective=True,
+        )
+        if independence_basis != "same_provider_distinct_verified_model" or not distinct:
+            problems.append("planner_provider and challenger_provider must be different")
     verdict = payload.get("verdict")
     if verdict not in CHALLENGE_VERDICTS:
         problems.append(f"challenge verdict must be one of {', '.join(CHALLENGE_VERDICTS)}")
@@ -337,6 +361,9 @@ def _parse_planning_challenge(
         required_decisions,
         version,
         requests,
+        planner_model,
+        challenger_model,
+        independence_basis,
     )
     return challenge, ()
 
@@ -419,6 +446,9 @@ def fit_provider_planning_challenge(payload: Any) -> FrozenPlanningChallenge:
             required_decisions=challenge.required_decisions,
             version=challenge.version,
             decision_requests=challenge.decision_requests,
+            planner_model=challenge.planner_model,
+            challenger_model=challenge.challenger_model,
+            independence_basis=challenge.independence_basis,
         )
 
     compact = _largest_fitting(fitted, _challenge_canonical_json)
@@ -501,6 +531,9 @@ def _challenge_canonical_json(challenge: PlanningChallenge) -> str:
             "required_decisions": list(challenge.required_decisions),
             **({'decision_requests': [dict(key=item.key, requirement_id=item.requirement_id)
                                      for item in challenge.decision_requests]} if challenge.version == 2 else {}),
+            **({"planner_model": challenge.planner_model} if challenge.planner_model is not None else {}),
+            **({"challenger_model": challenge.challenger_model} if challenge.challenger_model is not None else {}),
+            **({"independence_basis": challenge.independence_basis} if challenge.independence_basis is not None else {}),
         },
         sort_keys=True,
         separators=(",", ":"),

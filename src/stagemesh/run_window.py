@@ -710,6 +710,7 @@ def _window_provider_pool(config: StageMeshConfig, *, strict_live: bool) -> Prov
         cooldown_seconds=config.provider_failure_cooldown_seconds, policy=config.provider_selection_policy,
         weights=config.provider_weights, priorities=priorities, require_live_acceptance=True,
         block_unproven=strict_live, live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
+        allow_same_provider_model_independence=config.allow_same_provider_model_independence,
     )
 
 

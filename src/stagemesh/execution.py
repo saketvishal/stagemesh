@@ -80,6 +80,15 @@ _PAYMENT_EXHAUSTED = re.compile(
 )
 _RETRY = re.compile(r"(?i)(?:resets\s+[^\n]{1,80}|retry[- ]after[:\s]+[^\n]{1,40})")
 TOOL_EXECUTION_FAILURE = "tool_execution_failure"
+MODEL_UNAVAILABLE = "model_unavailable"
+_MODEL_UNAVAILABLE = re.compile(
+    r"model_not_found|model_unavailable|model\s+not\s+found|unknown\s+model|"
+    r"invalid\s+model|unsupported\s+model|model\s+is\s+not\s+supported|"
+    r"model\s+is\s+unavailable|model\s+is\s+deprecated|"
+    r"do\s+not\s+have\s+access\s+to\s+(?:the\s+)?model|"
+    r"model[^\n]{0,60}(?:does\s+not\s+exist|not\s+available|not\s+enabled|not\s+supported|unavailable)",
+    re.IGNORECASE,
+)
 _TOOL_FAILURE = re.compile(
     r"npm ERR!\s+Missing script|"
     r"browser executable doesn't exist|"
@@ -140,7 +149,7 @@ def classify_failure(
     if any(m in combined for m in [
         "unauthorized", "authentication", "not logged in", "login required",
         "invalid api key", "auth failure", "missing credentials", "authenticate",
-        "invalid_api_key", "authentication_error", "forbidden", "401", "403",
+        "invalid_api_key", "authentication_error", "401",
         "please log in", "please login", "please sign in", "log in again", "session has expired", "session expired",
         "not authenticated", "please run /login",
     ]):
@@ -148,6 +157,12 @@ def classify_failure(
 
     if _QUOTA.search(combined):
         return True, "quota_rate_limit"
+
+    if _MODEL_UNAVAILABLE.search(combined):
+        return True, MODEL_UNAVAILABLE
+
+    if any(m in combined for m in ["forbidden", "403"]):
+        return True, "authentication_failure"
 
     if any(m in combined for m in [
         "503", "502", "service unavailable", "bad gateway", "connection refused",

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from .contracts import ContractError
 from .domain import ExecutionKind, ExecutionStatus
 from .efficiency import CallRecorder
 from .execution import (
+    MODEL_UNAVAILABLE,
     PROVIDER_TIMEOUT,
     bind_provider_process,
     classify_failure,
@@ -99,14 +101,37 @@ class PlanningExecutionError(RuntimeError):
         self.failure_reason = failure_reason
 
 
+_last_planning_model_evidence: ContextVar[tuple[str | None, str | None]] = ContextVar(
+    "last_planning_model_evidence", default=(None, None),
+)
+
+
 def _review_identity(adapter: RuntimeCommandAdapter) -> dict[str, Any]:
-    return command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands())
+    return command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review"))
 
 
-def _independent(provider: RuntimeCommandAdapter, other: dict[str, Any]) -> bool:
-    return provider.name.casefold() != str(other["provider"]).casefold() and not _identities_overlap(
-        other, _review_identity(provider)
+def _independent(
+    provider: RuntimeCommandAdapter,
+    other: dict[str, Any],
+    *,
+    allow_same_provider_models: bool = False,
+) -> bool:
+    if _identities_overlap(other, _review_identity(provider)):
+        return False
+    if provider.name.casefold() != str(other["provider"]).casefold():
+        return True
+    if not allow_same_provider_models:
+        return False
+    from .provider_models import models_are_distinct
+
+    req = provider.requested_model_for("review") if hasattr(provider, "requested_model_for") else None
+    other_req = other.get("requested_model") if isinstance(other.get("requested_model"), str) else None
+    other_eff = other.get("verified_effective_model") if isinstance(other.get("verified_effective_model"), str) else None
+    aliases = provider.alias_map() if hasattr(provider, "alias_map") else {}
+    distinct, _ = models_are_distinct(
+        other_req, other_eff, req, None, aliases=aliases, require_verified_effective=False,
     )
+    return distinct
 
 
 def governed_planning_pool(
@@ -126,34 +151,81 @@ def governed_planning_pool(
         project=config.project,
         require_live_acceptance=live_acceptance is not None, block_unproven=live_acceptance == "required",
         live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
+        allow_same_provider_model_independence=config.planning_allow_same_provider_model_independence,
     )
 
 
 def _planning_candidates(
     store: Store, pool: ProviderPool, task_id: str | None, preferred: str | None,
     *, independent_of: dict[str, Any] | None = None, require_pair: bool = False,
-    project: Path | None = None,
+    project: Path | None = None, role: str | None = None,
 ) -> list[RuntimeCommandAdapter]:
+    from .provider_models import canonical_model_id
     from .workload_preflight import WorkloadPreflightError
 
     try:
         verdicts = pool.evaluate(store, REVIEW, task_id, project=project)
     except WorkloadPreflightError as exc:
         raise PlanningExecutionError(exc.code, str(exc)) from exc
+    allow_same = bool(getattr(pool, "allow_same_provider_model_independence", False))
     eligible = [pool.adapters[v.provider] for v in verdicts if v.eligible]
     ordered = sorted(eligible, key=lambda adapter: adapter.name != preferred)
+    effective_role = role or ("CHALLENGER" if independent_of is not None else "PLANNER")
+
     if independent_of is not None:
-        ordered = [adapter for adapter in ordered if _independent(adapter, independent_of)]
-    if require_pair:
-        identities = [_review_identity(adapter) for adapter in eligible]
-        ordered = [adapter for adapter in ordered if any(_independent(adapter, identity) for identity in identities)]
-    if not ordered:
+        other_provider = str(independent_of.get("provider") or "").casefold()
+        excluded_models = tuple(
+            val for key in ("requested_model", "verified_effective_model")
+            if isinstance((val := independent_of.get(key)), str) and val
+        )
+        priority_1: list[RuntimeCommandAdapter] = []
+        priority_2: list[RuntimeCommandAdapter] = []
+        for adapter in ordered:
+            if adapter.name.casefold() != other_provider:
+                for variant in pool.eligible_model_adapters(store, REVIEW, adapter, role=effective_role):
+                    if _independent(variant, independent_of, allow_same_provider_models=False):
+                        priority_1.append(variant)
+            elif allow_same:
+                for variant in pool.eligible_model_adapters(
+                    store, REVIEW, adapter, role=effective_role, exclude_models=excluded_models,
+                ):
+                    if _independent(variant, independent_of, allow_same_provider_models=True):
+                        priority_2.append(variant)
+        expanded = priority_1 + priority_2
+    else:
+        expanded = []
+        for adapter in ordered:
+            variants = pool.eligible_model_adapters(store, REVIEW, adapter, role=effective_role)
+            if require_pair:
+                other_providers_exist = any(
+                    other.name.casefold() != adapter.name.casefold()
+                    and bool(pool.eligible_model_adapters(store, REVIEW, other, role="CHALLENGER"))
+                    for other in eligible
+                )
+                if other_providers_exist:
+                    expanded.extend(variants)
+                elif allow_same:
+                    aliases = adapter.alias_map() if hasattr(adapter, "alias_map") else {}
+                    challenger_variants = pool.eligible_model_adapters(store, REVIEW, adapter, role="CHALLENGER")
+                    challenger_norms = {
+                        canonical_model_id(v.requested_model_for("review"), aliases)
+                        for v in challenger_variants
+                        if hasattr(v, "requested_model_for") and v.requested_model_for("review")
+                    }
+                    for variant in variants:
+                        v_req = variant.requested_model_for("review") if hasattr(variant, "requested_model_for") else None
+                        v_norm = canonical_model_id(v_req, aliases) if v_req else None
+                        if v_norm is not None and any(cn != v_norm for cn in challenger_norms if cn is not None):
+                            expanded.append(variant)
+            else:
+                expanded.extend(variants)
+    if not expanded:
         raise PlanningExecutionError(
             "planning_roles_unavailable",
             "governed planning needs eligible, independent REVIEW providers. "
             f"REVIEW pool: {describe_verdicts(verdicts)}",
         )
-    return ordered
+    return expanded
 
 
 def governed_planning_error(
@@ -339,7 +411,10 @@ def ensure_executed_planning(
                 baseline_sha,
                 config,
                 governed_planning_pool(config, live_acceptance=live_acceptance)
-                if config.governance_profile == "governed-sdd" else None,
+                if (
+                    config.governance_profile == "governed-sdd"
+                    or config.planning_allow_same_provider_model_independence
+                ) else None,
             )
     except (IntegrationLockTimeout, OSError) as exc:
         if entered:
@@ -535,9 +610,10 @@ def _ensure_executed_planning_owned(
             automatic_planning_revision_count(store, task_id, frozen_spec.digest),
             typed_requests=pool is not None,
         ),
-        lambda adapter, payload: _freeze_challenge(
-            payload, frozen_spec.digest, str(planner["provider"]), adapter.name,
+        lambda adapter, payload: _freeze_challenge_with_independence(
+            payload, frozen_spec.digest, planner, adapter,
             typed_requests=pool is not None,
+            allow_same_provider_models=config.planning_allow_same_provider_model_independence,
         ),
         protocol_role="challenger", pool=pool,
     )
@@ -782,12 +858,15 @@ def _run_planning_candidates(
     *, protocol_role: str, pool: ProviderPool | None,
 ) -> tuple[Any, dict[str, Any]]:
     last: PlanningExecutionError | None = None
+    failed_providers: set[str] = set()
     for adapter in adapters:
+        if adapter.name.casefold() in failed_providers:
+            continue
         _require_workload_selection(store, project, task_id)
         if pool is not None:
             available = _planning_candidates(
                 store, pool, task_id, adapter.name, require_pair=protocol_role == "planner",
-                project=project,
+                project=project, role="PLANNER" if protocol_role == "planner" else "CHALLENGER",
             )
             if not any(current.name == adapter.name for current in available):
                 continue
@@ -800,9 +879,18 @@ def _run_planning_candidates(
             if pool is None or exc.code != "planning_provider_unavailable":
                 raise
             last = exc
-            pool.record_failure(store, REVIEW, task_id, adapter.name, exc.failure_reason or "transient_provider_failure")
+            reason = exc.failure_reason or "transient_provider_failure"
+            req_model = adapter.requested_model_for("review") if hasattr(adapter, "requested_model_for") else None
+            is_model_specific = reason == MODEL_UNAVAILABLE
+            if not is_model_specific:
+                failed_providers.add(adapter.name.casefold())
+            pool.record_failure(
+                store, REVIEW, task_id, adapter.name, reason,
+                model=req_model if is_model_specific else None,
+            )
             store.add_audit_event("planning.provider_fallback", {
                 "task_id": task_id, "provider": adapter.name, "role": purpose, "reason": str(exc),
+                **({"model": req_model} if req_model else {}),
             })
     raise last or PlanningExecutionError("planning_roles_unavailable", "no eligible planning provider")
 
@@ -862,7 +950,7 @@ def planning_role_error(
         capacity = _planning_capacity(adapter, config, store, task_id)
         if capacity != "AVAILABLE":
             return PlanningExecutionError("planning_provider_unavailable", f"{label} lacks an available REVIEW command ({capacity})")
-        identities.append(command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands()))
+        identities.append(command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review")))
     if len(identities) == 2 and _identities_overlap(*identities):
         return PlanningExecutionError("planning_roles_not_independent", "planner and challenger command identities must be different")
     return None
@@ -961,7 +1049,7 @@ def _run_role_once(
     call: CallRecorder | None = None
     status = ExecutionStatus.FAILED
     failure: str | None = f"{purpose}_interrupted"
-    identity = command_snapshot(adapter.name, adapter.command_for("review"), adapter.all_commands())
+    identity = command_snapshot(adapter.name, adapter.command_for("review"), adapter.identity_commands("review"))
     try:
         setup_error = _prepare_review_checkout(project, checkout, baseline_sha)
         if setup_error:
@@ -1062,11 +1150,25 @@ def _run_role_once(
                 f"{purpose}_invalid", f"{purpose} output exceeds {_OUTPUT_LIMIT} characters"
             )
         payload = _provider_json_object(text, purpose)
-        accepted = accept(payload)
+        from .provider_authorization import pinned_model
+        from .provider_models import extract_verified_effective_model
+
+        requested_model = pinned_model(command)
+        verified_effective_model = extract_verified_effective_model(stdout, stderr)
+        token = _last_planning_model_evidence.set((requested_model, verified_effective_model))
+        try:
+            accepted = accept(payload)
+        finally:
+            _last_planning_model_evidence.reset(token)
         if operation is not None:
             accepted_payload = json.loads(accepted.canonical_json) if purpose in {'challenger', 'challenger_migration'} else accepted[1]
         status, failure = ExecutionStatus.SUCCEEDED, None
-        return accepted, {**identity, "execution_id": execution_id}
+        execution_record: dict[str, Any] = {**identity, "execution_id": execution_id}
+        if requested_model is not None:
+            execution_record["requested_model"] = requested_model
+        if verified_effective_model is not None:
+            execution_record["verified_effective_model"] = verified_effective_model
+        return accepted, execution_record
     except BaseException as exc:
         if isinstance(exc, OperatorStopRequested) and exc.cleanup_complete:
             cleanup_confirmed = True
@@ -1359,6 +1461,57 @@ def _freeze_planner(
     return frozen, normalized
 
 
+def _freeze_challenge_with_independence(
+    payload: dict[str, Any],
+    planning_spec_hash: str,
+    planner: dict[str, Any],
+    challenger_adapter: RuntimeCommandAdapter,
+    *,
+    typed_requests: bool = False,
+    allow_same_provider_models: bool = False,
+) -> Any:
+    planner_provider = str(planner["provider"])
+    challenger_provider = challenger_adapter.name
+    planner_model: str | None = None
+    challenger_model: str | None = None
+    independence_basis: str | None = None
+    if planner_provider.casefold() == challenger_provider.casefold():
+        if not allow_same_provider_models:
+            raise PlanningExecutionError(
+                "planning_roles_not_independent",
+                "same-provider planning independence is not authorized by project policy",
+            )
+        from .provider_models import models_are_distinct
+
+        planner_req = planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None
+        planner_eff = planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None
+        challenger_req, challenger_eff = _last_planning_model_evidence.get()
+        aliases = challenger_adapter.alias_map() if hasattr(challenger_adapter, "alias_map") else {}
+        distinct, reason = models_are_distinct(
+            planner_req, planner_eff, challenger_req, challenger_eff,
+            aliases=aliases, require_verified_effective=True,
+        )
+        if not distinct:
+            code = "effective_model_unverified" if reason == "effective_model_unverified" else "planning_roles_not_independent"
+            raise PlanningExecutionError(
+                code,
+                f"same-provider planning independence refused: {reason}",
+            )
+        planner_model = planner_eff
+        challenger_model = challenger_eff
+        independence_basis = "same_provider_distinct_verified_model"
+    return _freeze_challenge(
+        payload,
+        planning_spec_hash,
+        planner_provider,
+        challenger_provider,
+        typed_requests=typed_requests,
+        planner_model=planner_model,
+        challenger_model=challenger_model,
+        independence_basis=independence_basis,
+    )
+
+
 def _freeze_challenge(
     payload: dict[str, Any],
     planning_spec_hash: str,
@@ -1366,6 +1519,9 @@ def _freeze_challenge(
     challenger_provider: str,
     *,
     typed_requests: bool = False,
+    planner_model: str | None = None,
+    challenger_model: str | None = None,
+    independence_basis: str | None = None,
 ) -> Any:
     allowed = {"verdict", "findings", "required_decisions"}
     if typed_requests:
@@ -1377,7 +1533,7 @@ def _freeze_challenge(
             "challenger output has unsupported fields: "
             + ", ".join(sorted(map(str, unknown))),
         )
-    challenge_payload = {
+    challenge_payload: dict[str, Any] = {
         "version": 2 if typed_requests else 1,
         "planning_spec_hash": planning_spec_hash,
         "planner_provider": planner_provider,
@@ -1388,6 +1544,12 @@ def _freeze_challenge(
     }
     if typed_requests:
         challenge_payload["decision_requests"] = payload.get("decision_requests", [])
+    if planner_model is not None:
+        challenge_payload["planner_model"] = planner_model
+    if challenger_model is not None:
+        challenge_payload["challenger_model"] = challenger_model
+    if independence_basis is not None:
+        challenge_payload["independence_basis"] = independence_basis
     try:
         return fit_provider_planning_challenge(challenge_payload)
     except PlanningSpecError as exc:
@@ -1461,6 +1623,8 @@ def _record_receipt(
             "execution_id": execution["execution_id"],
             "provider_invoked": True,
             "review_protocol_version": review_protocol_version,
+            **({"requested_model": execution["requested_model"]} if execution.get("requested_model") else {}),
+            **({"verified_effective_model": execution["verified_effective_model"]} if execution.get("verified_effective_model") else {}),
         }
     existing = [json.loads(row['payload']) for row in store.task_audit_events(event_type, task_id)
                 if json.loads(row['payload']).get('execution_id') == execution['execution_id']]
@@ -1526,6 +1690,8 @@ def _latest_receipt(
                 "contract_digest",
                 "provider_invoked",
                 "review_protocol_version",
+                "requested_model",
+                "verified_effective_model",
             )
         }
     return None

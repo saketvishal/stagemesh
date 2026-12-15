@@ -814,8 +814,16 @@ def _same_provider(left: str, right: str) -> bool:
 
 
 def _independent_commands(
-    implementer: str | None, reviewer: str, implementation_identity: object, review_identity: object,
+    implementer: str | None,
+    reviewer: str,
+    implementation_identity: object,
+    review_identity: object,
+    *,
+    require_verified_model_for_same_provider: bool = False,
+    aliases: dict[str, str] | None = None,
 ) -> bool:
+    from .provider_models import models_are_distinct
+
     if not implementer or not reviewer:
         return False
     if (
@@ -824,7 +832,36 @@ def _independent_commands(
         and _same_provider(implementation_identity["provider"], implementer)
         and _same_provider(review_identity["provider"], reviewer)
     ):
-        return not set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"])
+        if set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"]):
+            return False
+        if _same_provider(implementer, reviewer):
+            impl_req = implementation_identity.get("requested_model")
+            impl_eff = implementation_identity.get("verified_effective_model")
+            rev_req = review_identity.get("requested_model")
+            rev_eff = review_identity.get("verified_effective_model")
+            if require_verified_model_for_same_provider:
+                distinct, _ = models_are_distinct(
+                    impl_req if isinstance(impl_req, str) else None,
+                    impl_eff if isinstance(impl_eff, str) else None,
+                    rev_req if isinstance(rev_req, str) else None,
+                    rev_eff if isinstance(rev_eff, str) else None,
+                    aliases=aliases,
+                    require_verified_effective=True,
+                )
+                return distinct
+            if any(isinstance(v, str) and v for v in (impl_req, impl_eff)) and any(
+                isinstance(v, str) and v for v in (rev_req, rev_eff)
+            ):
+                distinct, _ = models_are_distinct(
+                    impl_req if isinstance(impl_req, str) else None,
+                    impl_eff if isinstance(impl_eff, str) else None,
+                    rev_req if isinstance(rev_req, str) else None,
+                    rev_eff if isinstance(rev_eff, str) else None,
+                    aliases=aliases,
+                    require_verified_effective=False,
+                )
+                return distinct
+        return True
     return not _same_provider(implementer, reviewer)
 
 
@@ -832,6 +869,7 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
     """Accept executed review by an independent command, including proof for a shared provider."""
     implementer = payload.get("implementer_provider")
     reviewer = payload.get("review_provider")
+    require_verified = payload.get("independence_basis") == "same_provider_distinct_verified_model"
     return bool(
         payload.get("independent_reviewer") is True
         and payload.get("review_execution_invoked") is True
@@ -839,8 +877,13 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
         and isinstance(reviewer, str)
         and implementer
         and reviewer
-        and _independent_commands(implementer, reviewer, payload.get("implementation_command_identity"),
-                                  payload.get("review_command_identity"))
+        and _independent_commands(
+            implementer,
+            reviewer,
+            payload.get("implementation_command_identity"),
+            payload.get("review_command_identity"),
+            require_verified_model_for_same_provider=require_verified,
+        )
     )
 
 
@@ -1281,8 +1324,34 @@ class Reviewer:
                         review_payload["review_attempts"] = attempt + 1
                         if not valid_command_snapshot(final_identity) or not _same_provider(str(final_identity.get("provider", "")), str(final_provider)):
                             final_identity = None
-                        independent = _independent_commands(implementer, final_provider, frozen_implementer, final_identity)
+                        model_routing_active = bool(
+                            self.review_pool is not None
+                            and getattr(self.review_pool, "_model_routing_enabled", None)
+                            and self.review_pool._model_routing_enabled()
+                        )
+                        provider_aliases: dict[str, str] = {}
+                        if self.review_pool is not None and final_provider in self.review_pool.adapters:
+                            pool_adapter = self.review_pool.adapters[final_provider]
+                            if hasattr(pool_adapter, "alias_map"):
+                                provider_aliases = pool_adapter.alias_map()
+                        require_verified_model = bool(same_provider and model_routing_active)
+                        independent = _independent_commands(
+                            implementer,
+                            final_provider,
+                            frozen_implementer,
+                            final_identity,
+                            require_verified_model_for_same_provider=require_verified_model,
+                            aliases=provider_aliases,
+                        )
                         review_payload["independent_reviewer"] = independent
+                        if independent:
+                            review_payload["independence_basis"] = (
+                                "same_provider_distinct_verified_model"
+                                if (same_provider and require_verified_model)
+                                else "same_provider_distinct_command"
+                                if same_provider
+                                else "independent_provider"
+                            )
                         verdict = classify_review_response(response)
                         if verdict.kind in {VERDICT_PASS, VERDICT_FAIL_WITH_FINDINGS} and browser_requirement is not None:
                             receipt = browser_review_receipt(response, browser_requirement)
@@ -1318,10 +1387,17 @@ class Reviewer:
                             break  # a provider outage was already walked through every eligible reviewer
                     review_payload["review_verdict"] = verdict.kind
                     if frozen_implementer is not None and final_identity is not None:
-                        review_payload["implementation_command_identity"] = {
-                            key: frozen_implementer[key] for key in ("provider", "command_digest", "alias_digests")
+                        impl_id_payload = {
+                            key: frozen_implementer[key]
+                            for key in ("provider", "command_digest", "alias_digests", "requested_model", "verified_effective_model")
+                            if key in frozen_implementer
                         }
+                        review_payload["implementation_command_identity"] = impl_id_payload
                         review_payload["review_command_identity"] = final_identity
+                        if isinstance(frozen_implementer.get("verified_effective_model"), str):
+                            review_payload["implementer_effective_model"] = frozen_implementer["verified_effective_model"]
+                        if isinstance(final_identity.get("verified_effective_model"), str):
+                            review_payload["review_effective_model"] = final_identity["verified_effective_model"]
                     role_findings = [dict(item) for item in verdict.findings]
                     if self.require_independent and not independent:
                         # The answering provider is (or fell back to) the implementer: its verdict, PASS or FAIL, is void.

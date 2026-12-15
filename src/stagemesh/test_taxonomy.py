@@ -347,6 +347,7 @@ FILE_TIER_MAP: dict[str, TestTier] = {
     "tests/test_operator_control_ui.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_operator_project_cli.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_operator_projects.py": TestTier.INTEGRATION_PROCESS,
+    "tests/test_model_independent_execution.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_operator_workflow.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_parallel.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_pid_cleanup_proof.py": TestTier.INTEGRATION_PROCESS,
