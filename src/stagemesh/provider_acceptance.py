@@ -93,9 +93,10 @@ class LiveProviderSmokeResult:
     timed_out: bool = False
     timeout_seconds: float | None = None
     command_fingerprints: dict[str, str] = field(default_factory=dict)
+    model_command_fingerprints: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "status": self.status,
             "provider": self.provider,
             "execution_status": str(self.execution_status),
@@ -112,6 +113,11 @@ class LiveProviderSmokeResult:
             "checked_at": time.time(),
             "command_fingerprints": dict(self.command_fingerprints),
         }
+        if self.model_command_fingerprints:
+            payload["model_command_fingerprints"] = {
+                cap: dict(models) for cap, models in self.model_command_fingerprints.items() if models
+            }
+        return payload
 
 
 @dataclass(frozen=True)
@@ -201,6 +207,39 @@ def _dispatch_executable(token: str, launch_cwd: Path | None) -> str | None:
     return None
 
 
+def _saved_command_fingerprint(payload: dict[str, Any], adapter: object, capability: str) -> str | None:
+    requested_model_fn = getattr(adapter, "requested_model_for", None)
+    requested_model = requested_model_fn(capability) if callable(requested_model_fn) else None
+    if isinstance(requested_model, str) and requested_model.strip():
+        model_fps = payload.get("model_command_fingerprints")
+        if isinstance(model_fps, dict):
+            cap_fps = model_fps.get(capability)
+            if isinstance(cap_fps, dict):
+                saved_model_fp = cap_fps.get(requested_model.strip())
+                if isinstance(saved_model_fp, str):
+                    return saved_model_fp
+    fingerprints = payload.get("command_fingerprints")
+    if isinstance(fingerprints, dict):
+        saved = fingerprints.get(capability)
+        if isinstance(saved, str):
+            return saved
+    return None
+
+
+def _configured_smoke_models(adapter: object, capability: str) -> list[str]:
+    models: list[str] = []
+    for item in getattr(adapter, "models", ()) or ():
+        if isinstance(item, str) and item.strip() and item.strip() not in models:
+            models.append(item.strip())
+    role_keys = ("IMPLEMENT",) if capability == "code" else ("REVIEW", "PLANNER", "CHALLENGER")
+    for role_name, entries in getattr(adapter, "role_models", ()) or ():
+        if str(role_name).strip().upper() in role_keys:
+            for item in entries or ():
+                if isinstance(item, str) and item.strip() and item.strip() not in models:
+                    models.append(item.strip())
+    return models
+
+
 def _smoke_command_fingerprints(adapter: object) -> dict[str, str]:
     return {capability: fingerprint for capability in ("code", "review")
             if (fingerprint := provider_command_fingerprint(adapter, capability)) is not None}
@@ -242,8 +281,8 @@ def require_dispatch_readiness(
     if not valid_ttl or _live_acceptance_is_stale(payload, now=now, ttl_seconds=ttl):
         raise OperationRefusal("provider_qualification_stale")
     identity = _provider_command_identity(adapter, capability, launch_cwd)
-    fingerprints = payload.get("command_fingerprints")
-    if identity is None or not isinstance(fingerprints, dict) or fingerprints.get(capability) != identity.fingerprint:
+    saved = _saved_command_fingerprint(payload, adapter, capability)
+    if identity is None or not isinstance(saved, str) or len(saved) != 64 or saved != identity.fingerprint:
         raise OperationRefusal(PROVIDER_QUALIFICATION_COMMAND_CHANGED)
     try:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -403,7 +442,41 @@ def run_live_provider_smoke(
     after = _smoke_command_fingerprints(adapter)
     stable = {capability: fingerprint for capability, fingerprint in before.items()
               if after.get(capability) == fingerprint}
-    return replace(result, command_fingerprints=stable)
+    model_stable: dict[str, dict[str, str]] = {}
+    with_model = getattr(adapter, "with_model", None)
+    if result.status == "PASS" and callable(with_model):
+        for capability in ("code", "review"):
+            if capability not in getattr(adapter, "capabilities", ()):
+                continue
+            for model in _configured_smoke_models(adapter, capability):
+                variant = with_model(model, capability)
+                try:
+                    variant = replace(variant, capabilities=(capability,))
+                except TypeError:
+                    pass
+                m_before = provider_command_fingerprint(variant, capability)
+                if m_before is None:
+                    continue
+                if getattr(variant, "denied", None):
+                    m_result = _run_live_provider_smoke(
+                        variant, timeout_seconds=timeout_seconds, keep_temp=keep_temp,
+                        should_stop=should_stop, is_paused=is_paused,
+                    )
+                else:
+                    with provider_authorization.pre_authorized([variant.name]):
+                        m_result = _run_live_provider_smoke(
+                            variant, timeout_seconds=timeout_seconds, keep_temp=keep_temp,
+                            should_stop=should_stop, is_paused=is_paused,
+                        )
+                m_after = provider_command_fingerprint(variant, capability)
+                stage_ok = (
+                    m_result.implementation_ready and m_result.file_ok
+                    if capability == "code"
+                    else m_result.review_ready and m_result.review_json_ok
+                )
+                if m_result.status == "PASS" and stage_ok and m_after == m_before:
+                    model_stable.setdefault(capability, {})[model] = m_before
+    return replace(result, command_fingerprints=stable, model_command_fingerprints=model_stable)
 
 
 def _smoke_capacity(adapter: Any) -> str:
@@ -803,8 +876,7 @@ def live_provider_readiness(
 
 
 def _live_command_error(payload: dict[str, Any], adapter: object, provider: str, capability: str) -> str | None:
-    fingerprints = payload.get("command_fingerprints")
-    saved = fingerprints.get(capability) if isinstance(fingerprints, dict) else None
+    saved = _saved_command_fingerprint(payload, adapter, capability)
     next_action = "run stagemesh provider-acceptance --live --provider " + provider
     if not isinstance(saved, str) or len(saved) != 64:
         return "live_acceptance_unproven: the saved check is not bound to the current command; " + next_action

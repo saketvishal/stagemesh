@@ -1931,3 +1931,51 @@ def test_governed_candidate_repair_accepts_bounded_recovery_round_allowance(tmp_
             and row["inputs"].get("authorization_digest") is not None
         ]
         assert len(authorized_intents) == 1
+
+
+def test_live_acceptance_qualifies_and_binds_configured_model_variants(tmp_path: Path) -> None:
+    """run_live_provider_smoke must live-verify configured models and bind per-model command fingerprints
+    so qualified model variants pass require_dispatch_readiness while unqualified models fail closed."""
+    from stagemesh.provider_acceptance import (
+        LIVE_PROVIDER_ACCEPTANCE_EVENT,
+        PROVIDER_QUALIFICATION_COMMAND_CHANGED,
+        _live_command_error,
+        require_dispatch_readiness,
+        run_live_provider_smoke,
+    )
+    from stagemesh.provider_operations import OperationRefusal
+
+    log_file = tmp_path / "calls.jsonl"
+    stub = _make_dual_role_stub(tmp_path, "prov_m", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "providers": {
+            "alpha": {
+                "command": _cmd(stub),
+                "capabilities": ["REVIEW"],
+                "models": ["good-model", "missing-model-1"],
+                "model_flag": "--model",
+            },
+        },
+    }
+    project, store, _baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        cfg = load_config(project, detect_remote=False)
+        adapter = next(a for a in adapters_from_config(cfg, unattended=True) if a.name == "alpha")
+        result = run_live_provider_smoke(adapter, timeout_seconds=30.0)
+        assert result.status == "PASS"
+        assert "good-model" in result.model_command_fingerprints.get("review", {})
+        assert "missing-model-1" not in result.model_command_fingerprints.get("review", {})
+
+        payload = result.to_payload()
+        store.add_audit_event(LIVE_PROVIDER_ACCEPTANCE_EVENT, payload)
+
+        good_variant = adapter.with_model("good-model", "review")
+        bad_variant = adapter.with_model("missing-model-1", "review")
+        assert _live_command_error(payload, good_variant, "alpha", "review") is None
+        readiness = require_dispatch_readiness(store, "alpha", "review", adapter=good_variant)
+        assert readiness["status"] == "PASS"
+
+        assert _live_command_error(payload, bad_variant, "alpha", "review") is not None
+        with pytest.raises(OperationRefusal, match=PROVIDER_QUALIFICATION_COMMAND_CHANGED):
+            require_dispatch_readiness(store, "alpha", "review", adapter=bad_variant)
