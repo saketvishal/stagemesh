@@ -22,6 +22,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from stagemesh.capability_preservation import (  # noqa: E402
+    CAPABILITIES_PATH,
+    CapabilityPreservationError,
+    CapabilityRegistry,
+    load_capability_registry,
+    verify_capability_preservation,
+)
 from stagemesh.quality_policy import QualityPolicyError, load_quality_policy  # noqa: E402
 
 
@@ -234,6 +241,34 @@ def _dead_code_checks(changes: ChangeSet, confidence: int) -> list[dict[str, obj
     ]
 
 
+def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
+    candidate_path = ROOT / CAPABILITIES_PATH
+    if not candidate_path.is_file():
+        raise QualityGateFailure(f"{CAPABILITIES_PATH.as_posix()} is missing")
+    try:
+        candidate_registry = load_capability_registry(candidate_path.read_text(encoding="utf-8"))
+        base_registry: CapabilityRegistry | None = None
+        if changes.base is not None:
+            probe = subprocess.run(
+                ["git", "show", f"{changes.base}:{CAPABILITIES_PATH.as_posix()}"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                base_registry = load_capability_registry(probe.stdout)
+        return verify_capability_preservation(
+            ROOT,
+            base_registry=base_registry,
+            candidate_registry=candidate_registry,
+            approved_disposition_digest=os.environ.get("STAGEMESH_CAPABILITY_DISPOSITION_SHA256"),
+        )
+    except (OSError, subprocess.TimeoutExpired, CapabilityPreservationError) as exc:
+        raise QualityGateFailure(str(exc)) from exc
+
+
 def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
     policy = load_quality_policy(ROOT)
     if policy is None:
@@ -245,6 +280,7 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         )
     changes = _changes(mode, base, head)
     records: list[dict[str, object]] = []
+    preservation: dict[str, object] | None = None
     selected = "static" if mode == "fast" else mode
     if selected in {"static", "ci", "commit"}:
         records.extend(_static_checks(changes, policy.complexity_max))
@@ -252,6 +288,8 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         records.extend(_type_checks(changes, policy.strict_modules))
     if selected in {"dead-code", "ci", "commit"}:
         records.extend(_dead_code_checks(changes, policy.dead_code_min_confidence))
+    if selected in {"ci", "commit"}:
+        preservation = _capability_preservation_check(changes)
     return {
         "schema": "stagemesh.quality-gate/1",
         "status": "PASS",
@@ -263,6 +301,7 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         "changed_files": list(changes.changed),
         "added_files": list(changes.added),
         "commands": records,
+        "capability_preservation": preservation,
         "limits": {
             "complexity_max": policy.complexity_max,
             "dead_code_min_confidence": policy.dead_code_min_confidence,
