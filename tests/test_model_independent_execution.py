@@ -160,7 +160,10 @@ if "decision" in prompt.lower() and "findings" in prompt.lower():
     emit(json.dumps({{"decision": "PASS", "findings": []}}))
     sys.exit(0)
 
-# Implementation mode: modify app.py in cwd
+# Implementation mode: modify provider-smoke.txt (smoke) or app.py in cwd
+smoke_target = pathlib.Path.cwd() / "provider-smoke.txt"
+if smoke_target.exists():
+    smoke_target.write_text("after\\n", encoding="utf-8")
 target = pathlib.Path.cwd() / "app.py"
 if target.exists():
     target.write_text(f"VALUE = 2  # by {name}/{{model}}\\n", encoding="utf-8")
@@ -2484,3 +2487,396 @@ def test_candidate_repair_on_rebased_candidate_and_codex_cli_stderr_model_extrac
         fixed_binding = store.contract_binding(task_id, fixed_sha)
         assert fixed_binding is not None
         assert _binding_baseline_matches_or_rebased(store, project, task_id, fixed_sha, contract_hash, baseline, fixed_binding) is True
+
+
+def test_plugin_provider_model_discovery_and_attestation_without_core_edits(monkeypatch) -> None:
+    """An independently registered stagemesh.providers entry-point plugin participates in model
+    discovery, effective-model attestation, and same-provider distinct-model independence without
+    editing any StageMesh core module.
+    """
+    from stagemesh import provider_catalog
+
+    def _synth_discover(command, timeout_seconds):
+        return {
+            "provider": "acme_synth",
+            "status": "DISCOVERED",
+            "source": "plugin:acme_synth",
+            "available_models": ["synth-alpha-1", "synth-beta-2"],
+            "checked_at": 1234.5,
+        }
+
+    def _synth_parse_effective(_stdout: str, stderr: str) -> tuple[str | None, bool]:
+        if "ACME_MODEL_DENIED" in stderr:
+            return None, True
+        for line in stderr.splitlines():
+            if line.startswith("ACME_EFFECTIVE_MODEL="):
+                return line.split("=", 1)[1].strip(), False
+        return None, False
+
+    class _FakeEntryPoint:
+        def __init__(self, name: str, payload: object) -> None:
+            self.name = name
+            self._payload = payload
+
+        def load(self) -> object:
+            return self._payload
+
+    plugin_dict = {
+        "name": "acme_synth",
+        "executable": "acme-synth",
+        "command": "acme-synth run",
+        "capabilities": ("IMPLEMENT", "REVIEW"),
+        "discover_models": _synth_discover,
+        "parse_effective_model": _synth_parse_effective,
+    }
+    ep = _FakeEntryPoint("acme_synth", lambda: plugin_dict)
+
+    class _FakeEntryPoints:
+        def select(self, *, group: str):
+            return [ep] if group == provider_catalog.PROVIDER_PLUGIN_GROUP else []
+
+    monkeypatch.setattr(provider_catalog.metadata, "entry_points", lambda: _FakeEntryPoints())
+    provider_catalog._provider_plugins.cache_clear()
+    try:
+        defn = provider_catalog.catalog_definition("acme_synth")
+        assert defn is not None
+        assert defn.discover_models is _synth_discover
+        assert defn.parse_effective_model is _synth_parse_effective
+
+        discovered = discover_provider_models("acme_synth")
+        assert discovered["status"] == "DISCOVERED"
+        assert discovered["available_models"] == ["synth-alpha-1", "synth-beta-2"]
+
+        assert extract_verified_effective_model(
+            '{"verdict":"PASS","findings":[]}',
+            "ACME_EFFECTIVE_MODEL=synth-alpha-1\n",
+            provider="acme_synth",
+        ) == "synth-alpha-1"
+        assert extract_verified_effective_model(
+            '{"verdict":"PASS","findings":[]}',
+            "ACME_EFFECTIVE_MODEL=synth-alpha-1\nACME_MODEL_DENIED\n",
+            provider="acme_synth",
+        ) is None
+        assert extract_verified_effective_model(
+            '{"type":"result","usage":{"model":"synth-beta-2"},"provenance":"provider"}',
+            "ACME_EFFECTIVE_MODEL=synth-alpha-1\n",
+            provider="acme_synth",
+        ) is None
+
+        ok, reason = models_are_distinct(
+            "synth-alpha-1",
+            "synth-alpha-1",
+            "synth-beta-2",
+            "synth-beta-2",
+            authorized_models=("synth-alpha-1", "synth-beta-2"),
+        )
+        assert ok is True and reason == "distinct_verified_models"
+
+        bad, bad_reason = models_are_distinct(
+            "synth-alpha-1",
+            "synth-alpha-1",
+            "synth-alpha-1:latest",
+            "synth-alpha-1:latest",
+            authorized_models=("synth-alpha-1", "synth-beta-2"),
+        )
+        assert bad is False and bad_reason == "model_alias_collision"
+    finally:
+        provider_catalog._provider_plugins.cache_clear()
+
+
+def test_provider_models_and_core_routing_do_not_hardcode_bundled_provider_dispatch() -> None:
+    """Architecture invariant: provider_models discovery and effective-model extraction must
+    dispatch through ProviderDefinition adapter hooks rather than hardcoding bundled provider names.
+    """
+    import ast
+    import inspect
+    from stagemesh import provider_catalog, provider_models
+
+    bundled = frozenset(item.name.casefold() for item in provider_catalog.PROVIDER_CATALOG)
+    assert bundled >= {"codex", "claude", "grok", "agy"}
+
+    for fn in (provider_models.discover_provider_models, provider_models.extract_verified_effective_model):
+        tree = ast.parse(inspect.getsource(fn))
+        literals = {
+            node.value.casefold()
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        assert not (literals & bundled), f"{fn.__name__} hardcodes bundled provider names: {literals & bundled}"
+
+    # Backward-compatible defaults on ProviderDefinition
+    legacy = provider_catalog.ProviderDefinition(
+        "custom", "custom", "custom run", "custom", "STAGEMESH_CUSTOM_CMD", 10, 10
+    )
+    assert legacy.discover_models is None
+    assert legacy.parse_effective_model is None
+
+
+def test_composed_governed_lifecycle_end_to_end_with_controls(tmp_path: Path) -> None:
+    """Single coherent composed lifecycle pass exercising:
+    1) cross-provider-first routing -> provider-wide outage -> same-provider distinct-model fallback,
+    2) model-only outage routing to another authorized model vs provider-wide outage blocking all models,
+    3) fresh plan -> independent challenge -> exact approval -> implementation -> rebase ->
+       subsequent remediation -> restart -> approval/integration gate verification
+       (with non-independent review & stale baseline negative controls).
+    """
+    from dataclasses import replace as dc_replace
+    from stagemesh.domain import ExecutionKind
+    from stagemesh.provider_acceptance import LIVE_PROVIDER_ACCEPTANCE_EVENT, run_live_provider_smoke
+    from stagemesh.provider_operations import (
+        OperationInputs,
+        OperationRefusal,
+        _current_delivery_inputs,
+        finish_attempt,
+        reserve_attempt,
+    )
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.spec_planning import (
+        APPROVAL_BINDING_STALE,
+        APPROVAL_ROLE_CONFLICT,
+        BOUNDARY_INTEGRATION,
+        ApprovalAuthority,
+        check_accountable_approval,
+        freeze_planning_challenge,
+        freeze_planning_spec,
+        planning_artifact_paths,
+        planning_challenge_path,
+        record_planning_approval,
+    )
+
+    log_file = tmp_path / "calls.jsonl"
+    alpha_stub = _make_dual_role_stub(tmp_path, "alpha", log_file)
+    beta_stub = _make_dual_role_stub(tmp_path, "beta", log_file)
+    authority = ApprovalAuthority("human:founder", "github:founder")
+    cfg_data = {
+        "governance_profile": "governed-sdd",
+        "github": {"owner": "acme", "repo": "demo"},
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "approval_authority": {
+                "version": 1,
+                "authority_id": authority.authority_id,
+                "approver_id": authority.approver_id,
+            },
+        },
+        "providers": {
+            "alpha": {
+                "command": _cmd(alpha_stub),
+                "capabilities": ["IMPLEMENT", "REVIEW"],
+                "models": ["model-a", "model-b", "model-c"],
+                "role_models": {"IMPLEMENT": ["model-a"], "REVIEW": ["model-a", "model-b", "model-c"]},
+            },
+            "beta": {
+                "command": _cmd(beta_stub),
+                "capabilities": ["IMPLEMENT", "REVIEW"],
+                "models": ["beta-1"],
+                "role_models": {"IMPLEMENT": ["beta-1"], "REVIEW": ["beta-1"]},
+            },
+        },
+        "routing": {
+            "allow_same_provider_model_independence": True,
+            "pools": {"IMPLEMENT": ["alpha", "beta"], "REVIEW": ["beta", "alpha"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, cfg_data)
+    cfg = load_config(project, detect_remote=False)
+    adapters = adapters_from_config(cfg, unattended=True)
+    pool = ProviderPool(
+        adapters,
+        configured_stage_pools(cfg, adapters),
+        project=project,
+        require_independent=True,
+        log=ProviderLog(echo=False),
+        allow_same_provider_model_independence=True,
+    )
+
+    def _git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(project), *args], text=True).strip()
+
+    task_id = "composed-1"
+    with closing(store):
+        for adapter in adapters:
+            smoke = run_live_provider_smoke(adapter, timeout_seconds=30.0)
+            assert smoke.status == "PASS", (adapter.name, smoke)
+            store.add_audit_event(LIVE_PROVIDER_ACCEPTANCE_EVENT, smoke.to_payload())
+        contract_hash, _ = _create_task(store, project, task_id, baseline)
+        bound = store.task_contract(task_id)
+        assert bound is not None
+
+        # 1. Plan -> challenge -> exact accountable approval -> implement cand1 (alpha/model-a) -> rebase -> remediate -> review
+        spec = {
+            "behavior": ["Update app.py"],
+            "affected_paths": ["app.py"],
+            "acceptance_checks": ["pytest -q"],
+            "contract_hash": contract_hash,
+            "baseline_sha": baseline,
+        }
+        spec_path, _ = planning_artifact_paths(project, task_id)
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        spec_hash = freeze_planning_spec(spec).digest
+        challenge = {
+            "version": 1,
+            "planning_spec_hash": spec_hash,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "verdict": "accept",
+            "findings": [],
+            "required_decisions": [],
+        }
+        chal_path = planning_challenge_path(project, task_id)
+        chal_path.write_text(json.dumps(challenge, indent=2), encoding="utf-8")
+        chal_hash = freeze_planning_challenge(challenge).digest
+
+        for ev, prov, dig in (
+            ("planning.spec_produced", "alpha", spec_hash),
+            ("planning.challenge_produced", "beta", chal_hash),
+        ):
+            ex_id = store.start_execution(task_id=task_id, claim_id=None, kind=ExecutionKind.REVIEW, actor=prov)
+            store.finish_execution(ex_id, ExecutionStatus.SUCCEEDED)
+            store.add_audit_event(
+                ev,
+                {
+                    "task_id": task_id,
+                    "artifact_digest": dig,
+                    "provider_invoked": True,
+                    "execution_id": ex_id,
+                    "provider": prov,
+                },
+            )
+
+        alpha_adapter = next(a for a in adapters if a.name == "alpha")
+        impl_cmd = command_snapshot("alpha", alpha_adapter.with_model("model-a", "IMPLEMENT").command_for("code"))
+        claim1 = store.acquire_claim(task_id, "w1", 60.0)
+        assert claim1 is not None
+        # Negative control: unapproved implementation attempt must be refused
+        with pytest.raises(OperationRefusal, match="operation_approval_not_current"):
+            reserve_attempt(
+                store,
+                OperationInputs(task_id, "acme/demo", baseline, contract_hash, None, "IMPLEMENT", None, None, None, None),
+                claim_id=claim1, command=impl_cmd,
+            )
+        store.release_claim(claim1)
+
+        record_planning_approval(store, project, task_id, authority=authority, require_challenge=True)
+        approved_impl_inputs = _current_delivery_inputs(store, project, task_id, "IMPLEMENT")
+        assert approved_impl_inputs is not None
+        impl_res = PooledExecutor(pool).run(store, task_id, None, project)
+        assert impl_res.status is ExecutionStatus.SUCCEEDED and impl_res.candidate_sha is not None, impl_res
+        cand1 = impl_res.candidate_sha
+        store.bind_contract(task_id, cand1, baseline, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+
+        # 2. Cross-provider-first -> provider-wide outage -> same-provider distinct-model -> model-only outage -> full outage
+        cross = pool.evaluate(store, REVIEW, task_id=task_id, implementer="alpha", candidate_sha=cand1)
+        cross_ok = [v.provider for v in cross if v.eligible]
+        assert cross_ok and cross_ok[0] == "beta", [(v.provider, v.eligible, v.reason) for v in cross]
+
+        pool.record_failure(store, REVIEW, task_id, "beta", "quota_exceeded")
+        same_prov = pool.evaluate(store, REVIEW, task_id=task_id, implementer="alpha", candidate_sha=cand1)
+        same_ok = [v.provider for v in same_prov if v.eligible]
+        assert same_ok and same_ok[0] == "alpha", [(v.provider, v.eligible, v.reason) for v in same_prov]
+        variants = pool.eligible_model_adapters(store, REVIEW, alpha_adapter, exclude_models=("model-a",))
+        assert [v.requested_model_for("review") for v in variants] == ["model-b", "model-c"]
+
+        pool.record_failure(store, REVIEW, task_id, "alpha", MODEL_UNAVAILABLE, model="model-b")
+        variants_after_model = pool.eligible_model_adapters(store, REVIEW, alpha_adapter, exclude_models=("model-a",))
+        assert [v.requested_model_for("review") for v in variants_after_model] == ["model-c"]
+
+        pool.record_failure(store, REVIEW, task_id, "alpha", "quota_exceeded")
+        exhausted = pool.evaluate(store, REVIEW, task_id=task_id, implementer="alpha", candidate_sha=cand1)
+        assert [v.provider for v in exhausted if v.eligible] == []
+
+        # 3. Audited rebase cand1 -> rebased_cand onto new_main, followed by audited remediation -> fixed_cand
+        _git("checkout", baseline)
+        (project / "other.py").write_text("y = 1\n", encoding="utf-8")
+        _git("add", "other.py")
+        _git("commit", "-m", "advance main")
+        new_main = _git("rev-parse", "HEAD")
+
+        (project / "app.py").write_text("x = 2\n", encoding="utf-8")
+        _git("add", "app.py")
+        _git("commit", "-m", "rebased")
+        rebased_cand = _git("rev-parse", "HEAD")
+
+        (project / "app.py").write_text("x = 3\n", encoding="utf-8")
+        _git("add", "app.py")
+        _git("commit", "-m", "remediated")
+        fixed_cand = _git("rev-parse", "HEAD")
+        store.add_candidate(task_id, rebased_cand, "alpha", durable_handoff=True)
+        store.bind_contract(task_id, rebased_cand, new_main, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+        store.add_audit_event(
+            "candidate.implementation_identity_derived",
+            {"task_id": task_id, "kind": "rebase", "candidate_sha": rebased_cand, "from_candidate": cand1},
+        )
+        store.add_audit_event(
+            "integration.rebased",
+            {"task_id": task_id, "from_candidate": cand1, "candidate_sha": rebased_cand, "onto": new_main, "ref": "refs/heads/main"},
+        )
+
+        # Audited remediation on rebased_cand -> fixed_cand
+        rem_id = store.add_task_remediation(task_id, "REVIEW", rebased_cand)
+        retry_id = store.add_audit_event(
+            "task.remediation_queued",
+            {"task_id": task_id, "candidate_sha": rebased_cand, "stage": "REVIEW", "budget_epoch": 0, "remediation_id": rem_id, "finding_count": 1},
+        )
+        store.conn.execute("UPDATE task_remediations SET retry_event_id=? WHERE id=?", (retry_id, rem_id))
+        claim2 = store.acquire_claim(task_id, "w2", 60.0)
+        assert claim2 is not None
+        store.conn.execute("UPDATE retry_attempts SET state='CLAIMED', claim_id=? WHERE retry_event_id=?", (claim2, retry_id))
+        store.conn.commit()
+        r2 = reserve_attempt(
+            store,
+            dc_replace(approved_impl_inputs, candidate_sha=rebased_cand),
+            claim_id=claim2, command=impl_cmd,
+        )
+        finish_attempt(store, r2, ExecutionStatus.SUCCEEDED, candidate_sha=fixed_cand)
+        store.add_candidate(task_id, fixed_cand, "alpha", durable_handoff=True)
+        store.bind_contract(task_id, fixed_cand, new_main, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+        store.release_claim(claim2)
+
+        rev_exec = store.start_execution(task_id=task_id, claim_id=None, kind=ExecutionKind.REVIEW, actor="beta")
+        store.finish_execution(rev_exec, ExecutionStatus.SUCCEEDED, candidate_sha=fixed_cand)
+
+    # 3. Simulate process restart with a fresh Store handle and verify gates + negative controls
+    restarted = Store(project / ".stagemesh" / "stagemesh.sqlite3")
+    with closing(restarted):
+        gate_ok = check_accountable_approval(
+            restarted,
+            project,
+            task_id,
+            BOUNDARY_INTEGRATION,
+            candidate_sha=fixed_cand,
+            reviewers=("beta",),
+        )
+        assert gate_ok is not None and gate_ok.allowed is True, gate_ok
+
+        # Negative control: non-independent reviewer (same as approver) must be denied
+        gate_conflict = check_accountable_approval(
+            restarted,
+            project,
+            task_id,
+            BOUNDARY_INTEGRATION,
+            candidate_sha=fixed_cand,
+            reviewers=(authority.approver_id,),
+        )
+        assert gate_conflict is not None and gate_conflict.allowed is False
+        assert gate_conflict.reason == APPROVAL_ROLE_CONFLICT
+
+        # Negative control: unlinked candidate on a different baseline must be denied as stale
+        unlinked = "f" * 40
+        restarted.add_candidate(task_id, unlinked, "alpha", durable_handoff=True)
+        restarted.bind_contract(task_id, unlinked, new_main, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+        gate_stale = check_accountable_approval(
+            restarted,
+            project,
+            task_id,
+            BOUNDARY_INTEGRATION,
+            candidate_sha=unlinked,
+            reviewers=("beta",),
+        )
+        assert gate_stale is not None and gate_stale.allowed is False
+        assert gate_stale.reason == APPROVAL_BINDING_STALE

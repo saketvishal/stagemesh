@@ -2309,14 +2309,27 @@ def _binding_baseline_matches_or_rebased(
             if isinstance(onto, str) and onto:
                 rebased_edges.setdefault(to_sha, []).append((from_sha, onto))
 
-    derived_rebase_children = {to_sha for to_sha, _ in derived_rebase_pairs}
+    def _has_cross_baseline_rebase(node: str) -> bool:
+        for _, onto in rebased_edges.get(node, ()):
+            if onto != approved_baseline:
+                return True
+        for to_sha, from_sha in derived_rebase_pairs:
+            if to_sha == node:
+                parent_binding = store.contract_binding(task_id, from_sha)
+                if (
+                    parent_binding is not None
+                    and parent_binding["baseline_sha"] is not None
+                    and str(parent_binding["baseline_sha"]) != approved_baseline
+                ):
+                    return True
+        return False
 
     def _anchor_repair_chain_acyclic(anchor_sha: str, visited: set[str]) -> bool:
-        """Verify that the approved-baseline anchor has no rebase edges (including derived-only)
-        and no ambiguous or cyclic repair edges."""
+        """Verify that the approved-baseline anchor has no cross-baseline rebase edges
+        (including derived-only) and no ambiguous or cyclic repair edges."""
         node = anchor_sha
         for _ in range(_MAX_LINEAGE):
-            if node in rebased_edges or node in derived_rebase_children:
+            if _has_cross_baseline_rebase(node):
                 return False
             p_edges = repair_edges.get(node) or []
             if not p_edges:

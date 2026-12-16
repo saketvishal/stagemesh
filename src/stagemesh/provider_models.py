@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
 from .config import load_config
+from .provider_catalog import catalog_definition, catalog_definitions
 from .providers import adapters_from_config
 from .redaction import SECRET_MARKERS, redact_output
 
@@ -154,7 +153,6 @@ def inspect_model_snapshot(project: Path, provider: str, stream: BinaryIO | None
 
 
 _ALIAS_SUFFIX = re.compile(r"(?::latest|-latest)\Z", re.IGNORECASE)
-_DISCOVERY_PROGRESS = re.compile(r"^\s*fetching\s+available\s+models", re.IGNORECASE)
 MODEL_FAILURE_SCOPES = frozenset({"model_specific", "provider_account"})
 
 
@@ -284,71 +282,18 @@ def model_qualification_record(
     }
 
 
-def _discover_agy_models(executable: str, timeout_seconds: float) -> dict[str, object]:
-    checked_at = time.time()
-    try:
-        completed = subprocess.run(
-            [executable, "models"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            "provider": "agy",
-            "status": "DISCOVERY_UNAVAILABLE",
-            "source": "cli:agy_models",
-            "available_models": [],
-            "checked_at": checked_at,
-            "error": str(exc)[:200],
-        }
-    if completed.returncode != 0:
-        return {
-            "provider": "agy",
-            "status": "DISCOVERY_UNAVAILABLE",
-            "source": "cli:agy_models",
-            "available_models": [],
-            "checked_at": checked_at,
-            "error": f"exit_code:{completed.returncode}",
-        }
-    lines = [
-        line for line in completed.stdout.replace("\r\n", "\n").splitlines()
-        if line.strip() and not _DISCOVERY_PROGRESS.match(line)
-    ]
-    status, models = _parse_agy_snapshot("\n".join(lines)) if lines else ("INVALID_SNAPSHOT", [])
-    return {
-        "provider": "agy",
-        "status": "DISCOVERED" if status == SNAPSHOT_INSPECTED else status,
-        "source": "cli:agy_models",
-        "available_models": models,
-        "checked_at": checked_at,
-    }
-
-
 def discover_provider_models(
     provider: str,
     command: Sequence[str] | None = None,
     *,
     timeout_seconds: float = 15.0,
 ) -> dict[str, object]:
-    """Read-only, non-billable discovery of account-available models where provider CLI supports it."""
+    """Read-only, non-billable discovery of account-available models via the provider's adapter hook."""
     checked_at = time.time()
-    name = provider.strip().casefold()
-    if name == "agy":
-        exe = command[0] if command else shutil.which("agy")
-        if not exe:
-            return {
-                "provider": provider,
-                "status": "PROVIDER_UNAVAILABLE",
-                "source": "cli:agy_models",
-                "available_models": [],
-                "checked_at": checked_at,
-            }
-        return _discover_agy_models(exe, timeout_seconds)
-    if name in {"codex", "claude", "grok"}:
+    definition = catalog_definition(provider)
+    if definition is not None and definition.discover_models is not None:
+        return definition.discover_models(command, timeout_seconds)
+    if definition is not None:
         return {
             "provider": provider,
             "status": "DISCOVERY_UNSUPPORTED",
@@ -519,99 +464,65 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
     return objects, duplicate_detected
 
 
-_CODEX_CLI_BANNER_RE = re.compile(r"^OpenAI Codex v\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
-_CODEX_CLI_DIVIDER = "--------"
-_CODEX_STDERR_DENIAL_MARKERS = (
-    "model_not_found",
-    "model_not_in_accessible_catalog",
-    "defaulting to fallback model",
-)
-
-
-def _extract_codex_cli_header_model(stderr: str) -> tuple[str | None, bool]:
-    """Return (verified_model, failed_closed) from the bounded Codex CLI startup header on stderr
-    strictly before the transcript begins (`user`/`codex`/`assistant`).
-
-    Returns `(model, False)` when a single valid Codex CLI header is present, `(None, False)` when
-    stderr contains no Codex CLI header or denial markers, and `(None, True)` when a Codex header is
-    malformed/conflicting or stderr contains model-denial markers (forcing callers to fail closed).
-    """
-    if not stderr:
-        return None, False
-    lower = stderr.casefold()
-    if any(marker in lower for marker in _CODEX_STDERR_DENIAL_MARKERS):
-        return None, True
-    lines = [line.rstrip("\r") for line in stderr.splitlines()]
-    models: list[str] = []
-    saw_banner = False
-    i = 0
-    while i < len(lines):
-        stripped = lines[i].strip()
-        if stripped in {"user", "codex", "assistant"}:
-            break  # never parse anything from prompt or model transcript
-        if _CODEX_CLI_BANNER_RE.match(stripped):
-            if i + 1 >= len(lines) or lines[i + 1].strip() != _CODEX_CLI_DIVIDER:
-                return None, True
-            saw_banner = True
-            i += 2
-            header_fields: dict[str, list[str]] = {}
-            closed = False
-            while i < len(lines):
-                entry = lines[i].strip()
-                if entry in {"user", "codex", "assistant"}:
-                    return None, True  # unclosed header ran into transcript
-                if entry == _CODEX_CLI_DIVIDER:
-                    closed = True
-                    i += 1
-                    break
-                if ":" in entry:
-                    key, val = entry.split(":", 1)
-                    header_fields.setdefault(key.strip().casefold(), []).append(val.strip())
-                i += 1
-            if not closed:
-                return None, True
-            model_vals = header_fields.get("model", [])
-            provider_vals = header_fields.get("provider", [])
-            session_vals = header_fields.get("session id", [])
-            if (
-                len(model_vals) != 1
-                or len(provider_vals) != 1
-                or len(session_vals) != 1
-                or not provider_vals[0]
-                or not session_vals[0]
-            ):
-                return None, True
-            cleaned = safe_model_id(model_vals[0])
+def _run_adapter_effective_model_parsers(
+    stdout: str,
+    stderr: str,
+    *,
+    provider: str | None = None,
+    parser: Callable[[str, str], tuple[str | None, bool]] | None = None,
+) -> tuple[str | None, bool]:
+    """Dispatch adapter-supplied effective-model parsers via ProviderDefinition without hardcoding provider names."""
+    hooks: list[Callable[[str, str], tuple[str | None, bool]]] = []
+    if parser is not None:
+        hooks.append(parser)
+    elif provider is not None:
+        definition = catalog_definition(provider)
+        if definition is not None and definition.parse_effective_model is not None:
+            hooks.append(definition.parse_effective_model)
+    else:
+        for definition in catalog_definitions():
+            if definition.parse_effective_model is not None and definition.parse_effective_model not in hooks:
+                hooks.append(definition.parse_effective_model)
+    found: list[str] = []
+    for hook in hooks:
+        model, failed = hook(stdout, stderr)
+        if failed:
+            return None, True
+        if model is not None:
+            cleaned = safe_model_id(model)
             if cleaned is None:
                 return None, True
-            models.append(cleaned)
-            continue
-        i += 1
-    if not models:
-        return None, saw_banner
-    unique = {m.casefold() for m in models}
+            found.append(cleaned)
+    if not found:
+        return None, False
+    unique = {m.casefold() for m in found}
     if len(unique) != 1:
         return None, True
-    return models[0], False
+    return found[0], False
 
 
-def extract_verified_effective_model(stdout: str, stderr: str = "", *, provider: str | None = None) -> str | None:
-    """Extract a verified effective model ID from structured provider result/turn telemetry envelopes
-    on stdout, or from a bounded Codex CLI startup header on stderr when running Codex and stdout
-    carries no telemetry.
+def extract_verified_effective_model(
+    stdout: str,
+    stderr: str = "",
+    *,
+    provider: str | None = None,
+    parser: Callable[[str, str], tuple[str | None, bool]] | None = None,
+) -> str | None:
+    """Extract a verified effective model ID from provider-neutral structured telemetry envelopes
+    on stdout, or from a registered adapter's ``parse_effective_model`` hook when stdout carries
+    no telemetry.
 
     Checks denial and model consistency across ALL candidate telemetry events (typed or headless, even with
-    missing/null usage) before extraction, and fails closed on duplicate JSON object keys or stderr
-    denial/conflict markers.
+    missing/null usage) before extraction, and fails closed on duplicate JSON object keys or adapter
+    parser denial/conflict signals.
     """
     objects, has_duplicate_keys = _strict_json_objects(stdout)
     if has_duplicate_keys:
         return None
-    allow_codex_header = provider is None or provider.casefold() == "codex"
-    codex_stderr_model, codex_stderr_failed = (
-        _extract_codex_cli_header_model(stderr) if allow_codex_header else (None, False)
+    adapter_model, adapter_failed = _run_adapter_effective_model_parsers(
+        stdout, stderr, provider=provider, parser=parser
     )
-    if codex_stderr_failed:
+    if adapter_failed:
         return None
     typed_extra_models: list[str] = []
     saw_telemetry_candidate = False
@@ -639,7 +550,7 @@ def extract_verified_effective_model(stdout: str, stderr: str = "", *, provider:
     if not envelopes:
         if saw_telemetry_candidate:
             return None
-        return codex_stderr_model
+        return adapter_model
     models: list[str] = list(typed_extra_models)
     for env in envelopes:
         if _model_provenance_denied(env):
@@ -662,6 +573,6 @@ def extract_verified_effective_model(stdout: str, stderr: str = "", *, provider:
     if len(unique) != 1:
         return None
     stdout_model = models[0]
-    if codex_stderr_model is not None and codex_stderr_model.casefold() != stdout_model.casefold():
+    if adapter_model is not None and adapter_model.casefold() != stdout_model.casefold():
         return None
     return stdout_model
