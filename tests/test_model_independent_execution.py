@@ -1485,3 +1485,83 @@ def test_contract_rebind_on_same_baseline_authorizes_fresh_planning_transition(t
         spec_path, _ = planning_artifact_paths(project, "task-contract-replan")
         assert json.loads(spec_path.read_text(encoding="utf-8"))["contract_hash"] == new_hash
         assert planning_challenge_path(project, "task-contract-replan").is_file()
+
+        # Later audited B->A and A->B rebinds must NOT invalidate the already-recorded CONTRACT_REPLAN receipt
+        from stagemesh.provider_operations import _history
+
+        store.add_audit_event(
+            "task.contract_rebound",
+            {"task_id": "task-contract-replan", "old_digest": new_hash, "new_digest": old_hash, "reason": "revert"},
+        )
+        store.add_audit_event(
+            "task.contract_rebound",
+            {"task_id": "task-contract-replan", "old_digest": old_hash, "new_digest": new_hash, "reason": "re-apply"},
+        )
+        records = _history(store)
+        replan_intents = [
+            row
+            for row in records
+            if row["event"] == "intent"
+            and row["inputs"].get("task_id") == "task-contract-replan"
+            and row["inputs"].get("authorization_digest") is not None
+        ]
+        assert len(replan_intents) == 2
+
+
+def test_contract_replan_rejects_unaudited_change_after_historical_reversal(tmp_path: Path) -> None:
+    """A historical A->B rebound followed by B->A must NOT authorize a later unaudited A->B change."""
+    from stagemesh.planning_execution import PlanningExecutionError
+    from stagemesh.recovery import rebind_contract
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "governance_profile": "governed-sdd",
+        "github": {"owner": "acme", "repo": "demo"},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "approval_authority": {
+                "version": 1,
+                "authority_id": "project-owner:acme/demo",
+                "approver_id": "github:tester",
+            },
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a)},
+            "beta": {"command": _cmd(stub_b)},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        hash_a, json_a = _create_task(store, project, "task-replan-tamper", baseline)
+        cfg = load_config(project, detect_remote=False)
+        contract_path = project / ".stagemesh" / "contracts" / "task-replan-tamper.json"
+        original_contract = json.loads(contract_path.read_text(encoding="utf-8"))
+
+        # Audited A->B, then audited B->A
+        contract_b = {**original_contract, "objective": "Contract B"}
+        contract_path.write_text(json.dumps(contract_b), encoding="utf-8")
+        rebind_ab = rebind_contract(store, project, "task-replan-tamper", force=True, reason="A to B")
+        hash_b, json_b = rebind_ab["new_digest"], rebind_ab["new_canonical_json"]
+
+        contract_path.write_text(json.dumps(original_contract), encoding="utf-8")
+        rebind_ba = rebind_contract(store, project, "task-replan-tamper", force=True, reason="B to A")
+        assert rebind_ba["new_digest"] == hash_a
+
+        # Plan on A
+        ensure_executed_planning(store, project, "task-replan-tamper", hash_a, json_a, baseline, config=cfg)
+
+        # Now simulate an UNAUDITED switch back to B (no new task.contract_rebound event)
+        contract_path.write_text(json.dumps(contract_b), encoding="utf-8")
+        store.conn.execute(
+            "UPDATE task_contracts SET digest=?, canonical_json=? WHERE task_id=?",
+            (hash_b, json_b, "task-replan-tamper"),
+        )
+        store.conn.commit()
+        with pytest.raises(PlanningExecutionError, match="planning_transition_authority_changed"):
+            ensure_executed_planning(store, project, "task-replan-tamper", hash_b, json_b, baseline, config=cfg)
