@@ -9,6 +9,7 @@ from pathlib import Path
 from .domain import ExecutionStatus
 from .persistence import Store
 from .provider_operations import (
+    EVENT as OP_EVENT,
     DispatchIntent,
     JsonObject,
     OperationInputs,
@@ -865,27 +866,36 @@ def _baseline_proof(
         old_contract_digest=old.contract_digest,
         new_contract_digest=current.contract_digest,
     )
+    prev_row = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.digest')=? "
+        "ORDER BY rowid ASC LIMIT 1",
+        (OP_EVENT, str(previous["digest"])),
+    ).fetchone()
+    if prev_row is None:
+        raise OperationRefusal("planning_transition_predecessor_unproven")
+    prev_rowid = int(prev_row["rowid"])
     matches = [
         row
-        for row in store.task_audit_events("planning.stale_spec_archived", current.task_id)
+        for row in store.conn.execute(
+            "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND rowid > ? ORDER BY rowid ASC",
+            ("planning.stale_spec_archived", current.task_id, prev_rowid),
+        ).fetchall()
         if json.loads(row["payload"], object_pairs_hook=_unique) == expected
     ]
     if not matches:
         raise OperationRefusal("planning_transition_archive_missing")
     archive_id = str(matches[0]["id"])
+    archive_rowid = int(matches[0]["rowid"])
     rebind_id: str | None = None
     if old.contract_digest != current.contract_digest:
-        archive_row = store.conn.execute(
-            "SELECT rowid FROM audit_events WHERE id=?",
-            (archive_id,),
-        ).fetchone()
-        if archive_row is None:
-            raise OperationRefusal("planning_transition_archive_missing")
         rebind_rows = store.conn.execute(
             "SELECT id, payload FROM audit_events WHERE event_type=? "
             "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
-            "AND rowid < ? ORDER BY rowid ASC",
-            ("task.contract_rebound", current.task_id, int(archive_row["rowid"])),
+            "AND rowid > ? AND rowid < ? ORDER BY rowid ASC",
+            ("task.contract_rebound", current.task_id, prev_rowid, archive_rowid),
         ).fetchall()
         expected_new = current.contract_digest
         for row in reversed(rebind_rows):

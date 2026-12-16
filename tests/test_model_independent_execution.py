@@ -1565,3 +1565,57 @@ def test_contract_replan_rejects_unaudited_change_after_historical_reversal(tmp_
         store.conn.commit()
         with pytest.raises(PlanningExecutionError, match="planning_transition_authority_changed"):
             ensure_executed_planning(store, project, "task-replan-tamper", hash_b, json_b, baseline, config=cfg)
+
+
+def test_contract_replan_ignores_pre_predecessor_archive_on_valid_replan(tmp_path: Path) -> None:
+    """An older A->B archive predating the predecessor intent must neither authorize an unaudited
+    change nor mask a later valid audited A->B replan."""
+    from stagemesh.recovery import rebind_contract
+    from stagemesh.spec_planning import planning_artifact_paths
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "governance_profile": "governed-sdd",
+        "github": {"owner": "acme", "repo": "demo"},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "approval_authority": {
+                "version": 1,
+                "authority_id": "project-owner:acme/demo",
+                "approver_id": "github:tester",
+            },
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a)},
+            "beta": {"command": _cmd(stub_b)},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        hash_a, json_a = _create_task(store, project, "task-replan-history", baseline)
+        cfg = load_config(project, detect_remote=False)
+        contract_path = project / ".stagemesh" / "contracts" / "task-replan-history.json"
+        original_contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        contract_b = {**original_contract, "objective": "Contract B"}
+
+        # First cycle: A -> B (audited), then back to A (audited), then plan on A
+        contract_path.write_text(json.dumps(contract_b), encoding="utf-8")
+        rebind_ab = rebind_contract(store, project, "task-replan-history", force=True, reason="First A to B")
+        hash_b, json_b = rebind_ab["new_digest"], rebind_ab["new_canonical_json"]
+        contract_path.write_text(json.dumps(original_contract), encoding="utf-8")
+        rebind_contract(store, project, "task-replan-history", force=True, reason="Revert B to A")
+
+        ensure_executed_planning(store, project, "task-replan-history", hash_a, json_a, baseline, config=cfg)
+
+        # Now perform a fresh audited A->B rebind after planning on A; must succeed cleanly
+        contract_path.write_text(json.dumps(contract_b), encoding="utf-8")
+        rebind_contract(store, project, "task-replan-history", force=True, reason="Second A to B")
+        ensure_executed_planning(store, project, "task-replan-history", hash_b, json_b, baseline, config=cfg)
+        spec_path, _ = planning_artifact_paths(project, "task-replan-history")
+        assert json.loads(spec_path.read_text(encoding="utf-8"))["contract_hash"] == hash_b
