@@ -772,7 +772,14 @@ def planning_authorizations(store: Store) -> list[JsonObject]:
             or value["version"] != 1
         ):
             raise OperationRefusal("planning_authorization_invalid")
-        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE", "MIGRATE_PROTOCOL3", "ANSWERED_REVISION"} or value[
+        if value["reason"] not in {
+            "BASELINE_REPLAN",
+            "CONTRACT_REPLAN",
+            "PLAN_REVISION",
+            "RECHALLENGE",
+            "MIGRATE_PROTOCOL3",
+            "ANSWERED_REVISION",
+        } or value[
             "role"
         ] not in {
             "PLANNER",
@@ -833,13 +840,14 @@ def _baseline_proof(
         old,
         baseline_sha=current.baseline_sha,
         candidate_sha=current.candidate_sha,
+        contract_digest=current.contract_digest,
         plan_digest=current.plan_digest,
         challenge_digest=current.challenge_digest,
         authorization_digest=None,
     )
     if (
         stable_old != replace(current, authorization_digest=None)
-        or old.baseline_sha == current.baseline_sha
+        or (old.baseline_sha == current.baseline_sha and old.contract_digest == current.contract_digest)
         or old.workload_digest is not None
         or current.workload_digest is not None
         or current.candidate_sha != current.baseline_sha
@@ -847,6 +855,18 @@ def _baseline_proof(
         or current.approval_digest is not None
     ):
         raise OperationRefusal("planning_transition_authority_changed")
+    rebind_id: str | None = None
+    if old.contract_digest != current.contract_digest:
+        rebinds = [
+            row
+            for row in store.task_audit_events("task.contract_rebound", current.task_id)
+            if (payload := json.loads(row["payload"], object_pairs_hook=_unique))
+            and payload.get("old_digest") == old.contract_digest
+            and payload.get("new_digest") == current.contract_digest
+        ]
+        if not rebinds:
+            raise OperationRefusal("planning_transition_authority_changed")
+        rebind_id = str(rebinds[-1]["id"])
     if current.role == "PLANNER" and current.plan_digest is not None:
         raise OperationRefusal("planning_transition_authority_changed")
     expected = dict(
@@ -865,6 +885,8 @@ def _baseline_proof(
     if not matches:
         raise OperationRefusal("planning_transition_archive_missing")
     proof: JsonObject = dict(archive_id=matches[0]["id"], archive_digest=_digest(expected))
+    if rebind_id is not None:
+        proof["contract_rebind_id"] = rebind_id
     if current.role == "CHALLENGER":
         planners = [
             row
@@ -886,8 +908,9 @@ def _transition_payload(
     store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
 ) -> JsonObject:
     old = _input(previous["inputs"])
-    if old.baseline_sha != current.baseline_sha:
-        reason, proof = "BASELINE_REPLAN", _baseline_proof(store, current, previous, history)
+    if old.baseline_sha != current.baseline_sha or old.contract_digest != current.contract_digest:
+        reason = "BASELINE_REPLAN" if old.baseline_sha != current.baseline_sha else "CONTRACT_REPLAN"
+        proof = _baseline_proof(store, current, previous, history)
     elif current.role == "CHALLENGER" and current.challenge_digest is not None:
         reason, proof = "MIGRATE_PROTOCOL3", _migration_proof(store, current, previous, history)
     else:

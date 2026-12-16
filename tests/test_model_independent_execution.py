@@ -1433,3 +1433,55 @@ def test_baseline_replan_allows_challenger_transition_after_failed_challenger_on
         spec_path, _ = planning_artifact_paths(project, "task-replan-fail-chal")
         assert json.loads(spec_path.read_text(encoding="utf-8"))["baseline_sha"] == new_baseline
         assert planning_challenge_path(project, "task-replan-fail-chal").is_file()
+
+
+def test_contract_rebind_on_same_baseline_authorizes_fresh_planning_transition(tmp_path: Path) -> None:
+    """After an audited contract rebind on the same baseline, ensure_executed_planning must retire the
+    stale plan and authorize a fresh PLANNER + CHALLENGER transition instead of failing with
+    planning_transition_authority_changed."""
+    from stagemesh.recovery import rebind_contract
+    from stagemesh.spec_planning import planning_artifact_paths, planning_challenge_path
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "governance_profile": "governed-sdd",
+        "github": {"owner": "acme", "repo": "demo"},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "approval_authority": {
+                "version": 1,
+                "authority_id": "project-owner:acme/demo",
+                "approver_id": "github:tester",
+            },
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a)},
+            "beta": {"command": _cmd(stub_b)},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        old_hash, old_json = _create_task(store, project, "task-contract-replan", baseline)
+        cfg = load_config(project, detect_remote=False)
+        ensure_executed_planning(store, project, "task-contract-replan", old_hash, old_json, baseline, config=cfg)
+
+        # Update the explicit contract file and rebind via StageMesh's audited rebind_contract
+        contract_path = project / ".stagemesh" / "contracts" / "task-contract-replan.json"
+        updated = json.loads(contract_path.read_text(encoding="utf-8"))
+        updated["objective"] = "Updated objective with refreshed spec pin"
+        contract_path.write_text(json.dumps(updated), encoding="utf-8")
+        rebound = rebind_contract(store, project, "task-contract-replan", force=True, reason="refresh spec pin")
+        new_hash = rebound["new_digest"]
+        new_json = rebound["new_canonical_json"]
+        assert new_hash != old_hash
+
+        ensure_executed_planning(store, project, "task-contract-replan", new_hash, new_json, baseline, config=cfg)
+        spec_path, _ = planning_artifact_paths(project, "task-contract-replan")
+        assert json.loads(spec_path.read_text(encoding="utf-8"))["contract_hash"] == new_hash
+        assert planning_challenge_path(project, "task-contract-replan").is_file()
