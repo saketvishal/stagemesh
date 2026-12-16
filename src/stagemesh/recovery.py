@@ -644,6 +644,7 @@ def rebind_contract(store: Store, project: Path, task_id: str, *, validate: bool
     # Even an unchanged rebind must repair a stage that has no current validation.
     if (
         candidate_sha is not None
+        and not _candidate_superseded(store, task_id, candidate_sha)
         and store.get_task(task_id)["stage"] in (Stage.REVIEW, Stage.INTEGRATE)
         and not store.has_bound_evidence(task_id, candidate_sha, EvidenceKind.VALIDATION, digest, EvidenceStatus.PASSED)
     ):
