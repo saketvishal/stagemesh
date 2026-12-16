@@ -313,7 +313,7 @@ class _ImplementationLineage:
             raise ValueError("invalid implementation executable qualification digest")
 
     def _is_superseded_legacy_origin(self, origin: dict) -> bool:
-        """Allow a pre-governed ancestor explicitly superseded by advance-baseline while keeping it in origins."""
+        """Allow a pre-governed ancestor explicitly superseded before governed IMPLEMENT began while keeping it in origins."""
         from .recovery import _candidate_superseded
 
         sha = origin.get("candidate_sha")
@@ -324,15 +324,45 @@ class _ImplementationLineage:
             return False
         if not _candidate_superseded(self.store, self.task, sha):
             return False
-        gov_row = self.store.conn.execute(
-            "SELECT MIN(created_at) AS earliest FROM audit_events "
-            "WHERE event_type=? "
-            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.event')='intent' "
-            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
-            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.inputs.role')='IMPLEMENT'",
-            (self.operations.EVENT, self.task),
+        qual = self.store.conn.execute(
+            "SELECT 1 FROM audit_events WHERE event_type='provider.dispatch_qualification' "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.execution_id')=? LIMIT 1",
+            (execution_id,),
         ).fetchone()
-        if gov_row is None or gov_row["earliest"] is None:
+        if qual is not None:
+            return False
+        gov_row = self.store.conn.execute(
+            "SELECT MIN(rowid) AS earliest_rowid, MIN(created_at) AS earliest_ts FROM audit_events "
+            "WHERE json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND ("
+            "  (event_type=? AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.event')='intent' "
+            "   AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.inputs.role')='IMPLEMENT') "
+            "  OR event_type=? "
+            "  OR (event_type='provider.dispatch_qualification' "
+            "      AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.inputs.role')='IMPLEMENT')"
+            ")",
+            (self.task, self.operations.EVENT, self.operations.AUTH_EVENT),
+        ).fetchone()
+        if gov_row is None or gov_row["earliest_rowid"] is None or gov_row["earliest_ts"] is None:
+            return False
+        earliest_rowid = int(gov_row["earliest_rowid"])
+        earliest_ts = float(gov_row["earliest_ts"])
+        superseded_before = False
+        for row in self.store.conn.execute(
+            "SELECT payload FROM audit_events WHERE event_type='task.baseline_advanced' "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND rowid < ?",
+            (self.task, earliest_rowid),
+        ).fetchall():
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            items = payload.get("superseded_candidates") if isinstance(payload, dict) else None
+            if isinstance(items, list) and sha in items:
+                superseded_before = True
+                break
+        if not superseded_before:
             return False
         exec_row = self.store.conn.execute(
             "SELECT started_at FROM executions WHERE id=? AND task_id=?",
@@ -340,7 +370,7 @@ class _ImplementationLineage:
         ).fetchone()
         if exec_row is None or exec_row["started_at"] is None:
             return False
-        return float(exec_row["started_at"]) < float(gov_row["earliest"])
+        return float(exec_row["started_at"]) < earliest_ts
 
     def _has_governed_or_repair_history(self) -> bool:
         if any(row["event"] == "intent" and row["task_id"] == self.task
@@ -436,8 +466,12 @@ def require_independent_implementation_lineage(
     """Governed review rejects every recorded contributor, including failed attempts."""
     from .provider_operations import OperationRefusal
     try:
+        from .recovery import _candidate_superseded
+
         if not valid_command_snapshot(reviewer):
             raise ValueError("invalid reviewer")
+        if _candidate_superseded(store, task, candidate):
+            raise ValueError("superseded candidate")
         lineage = _ImplementationLineage(store, task, root_candidate=candidate)
         identity = lineage.candidate(candidate)
         origins = sorted(lineage.origins.values(), key=lambda row: row["execution_id"])
