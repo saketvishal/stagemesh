@@ -283,7 +283,12 @@ def _stmt_directly_asserts(stmt: ast.stmt) -> bool:
 
 
 def _compound_has_assertion(stmt: ast.stmt) -> bool:
-    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+    if isinstance(stmt, ast.If):
+        if isinstance(stmt.test, ast.Constant):
+            branch = stmt.body if bool(stmt.test.value) else stmt.orelse
+            return _stmts_have_meaningful_assertion(branch)
+        return _stmts_have_meaningful_assertion(stmt.body) or _stmts_have_meaningful_assertion(stmt.orelse)
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
         return _stmts_have_meaningful_assertion(stmt.body) or _stmts_have_meaningful_assertion(stmt.orelse)
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
         return _stmts_have_meaningful_assertion(stmt.body)
