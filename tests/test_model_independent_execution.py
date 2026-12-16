@@ -1713,3 +1713,10 @@ def test_rebind_and_resume_do_not_revive_baseline_superseded_candidates(tmp_path
         resumed = resume_task(store, "task-superseded")
         assert resumed["stage"] == Stage.IMPLEMENT
         assert store.get_task("task-superseded")["stage"] == Stage.IMPLEMENT
+
+        # 3. Unchanged rebind_contract on a REVIEW task with a superseded-lineage candidate also resets to IMPLEMENT
+        store.advance_task("task-superseded", Stage.REVIEW)
+        rebound_repair = rebind_contract(store, project, "task-superseded", reason="repair superseded REVIEW stage")
+        assert rebound_repair["stage"] == Stage.IMPLEMENT
+        assert rebound_repair["stage_reset"] is True
+        assert store.get_task("task-superseded")["stage"] == Stage.IMPLEMENT

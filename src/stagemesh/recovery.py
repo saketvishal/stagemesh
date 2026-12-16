@@ -168,11 +168,21 @@ def _resume_at_validate(store: Store, task_id: str, task: Any) -> dict[str, Any]
         changes["unblocked"] = store.unblock_task(task_id)
     current = store.get_task(task_id)
     cand = store.latest_candidate(task_id)
-    if (
-        current["stage"] == Stage.IMPLEMENT
-        and cand is not None
-        and not _candidate_superseded(store, task_id, str(cand["sha"]))
-    ):
+    if cand is not None and _candidate_superseded(store, task_id, str(cand["sha"])):
+        if current["stage"] in (Stage.VALIDATE, Stage.REVIEW):
+            store.advance_task(task_id, Stage.IMPLEMENT)
+            record_audit(
+                store,
+                "task.advance",
+                {
+                    "task_id": task_id,
+                    "stage": Stage.IMPLEMENT,
+                    "reason": "operator repair: candidate lineage was superseded by baseline advance; restart at IMPLEMENT",
+                },
+            )
+            changes["stage_reset"] = True
+        return changes
+    if current["stage"] == Stage.IMPLEMENT and cand is not None:
         sha = str(cand["sha"])
         bound = store.contract_binding(task_id, sha)
         digest = str(bound["digest"]) if bound is not None else None
