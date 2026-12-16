@@ -440,3 +440,72 @@ def test_review_authorization_replay_rejects_corruption_even_with_rehashed_recei
         ledger.conn.commit()
     with pytest.raises(OperationRefusal):
         reserve(ledger, current, provider='fallback')
+
+
+@pytest.mark.parametrize('proof', ['valid', 'missing_approval', 'wrong_approval', 'approval_before_reset', 'missing_advance', 'missing_handoff'])
+def test_approved_baseline_restart_reopens_delivery_roles(ledger, monkeypatch, proof):
+    from stagemesh import provider_operations as operations
+
+    old_candidate, new_candidate = 'd' * 40, 'e' * 40
+    old = inputs(workload_digest=None)
+    original = reserve(ledger, old)
+    ledger.add_candidate('1', old_candidate, 'first', True)
+    finish_attempt(ledger, original, ExecutionStatus.SUCCEEDED, candidate_sha=old_candidate)
+    for role in ('REVIEW_NORMAL', 'REVIEW_ADVERSE'):
+        prior = reserve(ledger, replace(old, role=role, candidate_sha=old_candidate), provider='reviewer')
+        finish_attempt(ledger, prior, ExecutionStatus.FAILED, candidate_sha=old_candidate)
+
+    approval = {
+        'version': 2, 'task_id': '1', 'receipt_id': 'approval-restart',
+        'approver_id': 'github:owner', 'authority_id': 'project-owner:org/repo',
+        'authority_hash': 'f' * 64, 'decision': 'approve',
+        'baseline_sha': '9' * 40, 'contract_hash': old.contract_digest,
+        'planning_spec_hash': '8' * 64, 'planning_challenge_hash': '7' * 64,
+    }
+    current = replace(old, baseline_sha=approval['baseline_sha'],
+                      plan_digest=approval['planning_spec_hash'],
+                      challenge_digest=approval['planning_challenge_hash'],
+                      approval_digest=operations._digest(approval))
+    if proof == 'approval_before_reset':
+        ledger.record_planning_approval(approval)
+    if proof != 'missing_advance':
+        ledger.advance_task_baseline('1', current.baseline_sha, {
+            'task_id': '1', 'old_baseline': old.baseline_sha, 'new_baseline': current.baseline_sha,
+            'operator_action': 'ADVANCE_BASELINE', 'worktree_reset': True,
+            'superseded_candidates': [old_candidate],
+        })
+    if proof not in {'missing_approval', 'approval_before_reset'}:
+        ledger.record_planning_approval(
+            {**approval, 'planning_challenge_hash': '6' * 64} if proof == 'wrong_approval' else approval
+        )
+    # The live accountable approval gate is tested separately; this fixture tests durable replay.
+    monkeypatch.setattr(operations, '_require_selected_actor_approval', lambda *args: None)
+
+    if proof not in {'valid', 'missing_handoff'}:
+        with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
+            reserve(ledger, current)
+        return
+
+    with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
+        reserve(ledger, replace(current, candidate_sha=old_candidate))
+    restarted = reserve(ledger, current)
+    assert restarted.attempt == 1
+    ledger.add_candidate('1', new_candidate, 'first', proof != 'missing_handoff')
+    finish_attempt(ledger, restarted, ExecutionStatus.SUCCEEDED, candidate_sha=new_candidate)
+    if proof == 'missing_handoff':
+        with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
+            reserve(ledger, replace(current, role='REVIEW_NORMAL', candidate_sha=new_candidate), provider='reviewer')
+        return
+    for role in ('REVIEW_NORMAL', 'REVIEW_ADVERSE'):
+        review = reserve(ledger, replace(current, role=role, candidate_sha=new_candidate), provider='reviewer')
+        assert review.attempt == 1
+        finish_attempt(ledger, review, ExecutionStatus.SUCCEEDED, candidate_sha=new_candidate)
+    with pytest.raises(OperationRefusal, match='operation_candidate_recorded'):
+        reserve(ledger, current)
+    assert len([row for row in operations._history(ledger) if row['event'] == 'intent']) == 6
+
+    with ledger.conn:
+        ledger.conn.execute("DELETE FROM audit_events WHERE event_type='planning_approval_recorded'")
+    ledger.record_planning_approval(approval)
+    with pytest.raises(OperationRefusal, match='operation_history_invalid'):
+        operations._history(ledger)

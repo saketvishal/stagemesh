@@ -128,7 +128,7 @@ def _history(store: Store) -> list[JsonObject]:
     chains: dict[str, str] = {}
     intents: dict[str, list[JsonObject]] = {}
     executions: set[str] = set()
-    for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (EVENT,)):
+    for row in store.conn.execute('SELECT rowid,payload FROM audit_events WHERE event_type=? ORDER BY rowid', (EVENT,)):
         try:
             value = json.loads(row['payload'], object_pairs_hook=_unique)
             if not isinstance(value, dict) or value.get('event') not in _FIELDS:
@@ -143,7 +143,7 @@ def _history(store: Store) -> list[JsonObject]:
             if value['previous_digest'] != chains.get(key):
                 raise ValueError('chain')
             if value['event'] == 'intent':
-                _validate_replacement(store, value, intents.get(key, []), records)
+                _validate_replacement(store, value, intents.get(key, []), records, rowid=int(row['rowid']))
                 _validate_intent(store, value, intents.get(key, []), executions)
                 intents.setdefault(key, []).append(value)
                 executions.add(value['execution_id'])
@@ -162,7 +162,9 @@ def _history(store: Store) -> list[JsonObject]:
     return records
 
 
-def _validate_replacement(store: Store, value: JsonObject, previous: list[JsonObject], records: list[JsonObject]) -> None:
+def _validate_replacement(
+    store: Store, value: JsonObject, previous: list[JsonObject], records: list[JsonObject], *, rowid: int,
+) -> None:
     if previous:
         if _consumed_attempts(previous, records) >= 2:
             raise ValueError('operation budget exceeded')
@@ -172,8 +174,10 @@ def _validate_replacement(store: Store, value: JsonObject, previous: list[JsonOb
     current = _input(value['inputs'])
     if current.authorization_digest is not None:
         _validate_authorized_transition(store, value, records)
-    elif any(r['event'] == 'intent' and _input(r['inputs']).scope == current.scope and r['operation_digest'] != value['operation_digest'] for r in records):
-        raise OperationRefusal('operation_input_authorization_required')
+    else:
+        latest = next((r for r in reversed(records) if r['event'] == 'intent' and _input(r['inputs']).scope == current.scope), None)
+        if latest is not None and latest['operation_digest'] != value['operation_digest']:
+            _require_baseline_restart(store, current, latest, records, upper_rowid=rowid)
 
 
 def _validate_intent(store: Store, value: JsonObject, previous: list[JsonObject], executions: set[str]) -> None:
@@ -574,6 +578,100 @@ def _raw_inputs(inputs: OperationInputs) -> JsonObject:
     return asdict(replace(inputs, authorization_digest=None))
 
 
+
+def _restart_events(store: Store, task_id: str, event: str, after: int, before: int | None):
+    return store.conn.execute(
+        "SELECT rowid,payload FROM audit_events WHERE event_type=? AND rowid>? "
+        "AND (? IS NULL OR rowid<?) "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+        "ORDER BY rowid",
+        (event, after, before, before, task_id),
+    )
+
+
+def _restart_baseline(
+    store: Store, current: OperationInputs, previous: OperationInputs, terminal_candidate: object,
+    after: int, before: int | None,
+) -> int:
+    baseline = previous.baseline_sha
+    selected = None
+    for row in _restart_events(store, current.task_id, 'task.baseline_advanced', after, before):
+        event = json.loads(row['payload'], object_pairs_hook=_unique)
+        superseded = event.get('superseded_candidates')
+        prior_candidates = (previous.candidate_sha, terminal_candidate) if selected is None else ()
+        if (event.get('operator_action') != 'ADVANCE_BASELINE' or event.get('worktree_reset') is not True
+                or event.get('old_baseline') != baseline or not _hex(event.get('new_baseline'), (40, 64))
+                or event['new_baseline'] == baseline or not isinstance(superseded, list)
+                or any(sha is not None and sha not in superseded for sha in prior_candidates)
+                or (current.candidate_sha is not None and current.candidate_sha in superseded)):
+            raise OperationRefusal('operation_input_authorization_required')
+        baseline = str(event['new_baseline'])
+        selected = int(row['rowid'])
+    if selected is None or baseline != current.baseline_sha:
+        raise OperationRefusal('operation_input_authorization_required')
+    return selected
+
+
+def _restart_candidate_proven(store: Store, current: OperationInputs, records: list[JsonObject]) -> bool:
+    if current.role == 'IMPLEMENT':
+        return current.candidate_sha is None
+    if current.candidate_sha is None:
+        return False
+    candidate = store.conn.execute(
+        'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
+        (current.task_id, current.candidate_sha),
+    ).fetchone()
+    if candidate is None or candidate['durable_handoff'] != 1:
+        return False
+    implementation = next(
+        (r for r in reversed(records) if r['event'] == 'intent'
+         and _input(r['inputs']).scope == (current.task_id, 'IMPLEMENT')), None,
+    )
+    if implementation is None:
+        return False
+    inputs = _input(implementation['inputs'])
+    if _raw_inputs(inputs) != _raw_inputs(replace(current, role='IMPLEMENT', candidate_sha=inputs.candidate_sha)):
+        return False
+    return any(
+        r['event'] == 'terminal' and r['intent_digest'] == implementation['digest']
+        and r['status'] == ExecutionStatus.SUCCEEDED and r['candidate_sha'] == current.candidate_sha
+        for r in records
+    )
+
+
+def _require_baseline_restart(
+    store: Store, current: OperationInputs, latest: JsonObject, records: list[JsonObject],
+    *, upper_rowid: int | None = None,
+) -> None:
+    """Use only an audited workspace reset and a subsequent exact accountable approval."""
+    old = _input(latest['inputs'])
+    if (current.role not in {'IMPLEMENT', 'REVIEW_NORMAL', 'REVIEW_ADVERSE'}
+            or old.baseline_sha == current.baseline_sha
+            or not (current.plan_digest and current.challenge_digest and current.approval_digest)
+            or current.approval_digest == old.approval_digest
+            or replace(old, baseline_sha=current.baseline_sha, candidate_sha=current.candidate_sha,
+                       plan_digest=current.plan_digest, challenge_digest=current.challenge_digest,
+                       approval_digest=current.approval_digest, authorization_digest=None) != current
+            or not _restart_candidate_proven(store, current, records)):
+        raise OperationRefusal('operation_input_authorization_required')
+    previous = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.digest')=?",
+        (EVENT, latest['digest']),
+    ).fetchone()
+    terminal = next((r for r in records if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']), None)
+    if previous is None or terminal is None or terminal['status'] not in {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, 'NOT_STARTED'}:
+        raise OperationRefusal('operation_input_authorization_required')
+    reset = _restart_baseline(store, current, old, terminal['candidate_sha'], int(previous['rowid']), upper_rowid)
+    approvals = list(_restart_events(store, current.task_id, 'planning_approval_recorded', reset, upper_rowid))
+    approval = json.loads(approvals[-1]['payload'], object_pairs_hook=_unique) if approvals else {}
+    if ((approval.get('version'), approval.get('decision'), approval.get('baseline_sha'), approval.get('contract_hash'),
+         approval.get('planning_spec_hash'), approval.get('planning_challenge_hash'), _digest(approval))
+            != (2, 'approve', current.baseline_sha, current.contract_digest, current.plan_digest,
+                current.challenge_digest, current.approval_digest)):
+        raise OperationRefusal('operation_input_authorization_required')
+
+
 def _repair_inputs(
     store: Store, inputs: OperationInputs, claim_id: str | None, history: list[JsonObject], *, command: JsonObject | None = None,
 ) -> OperationInputs:
@@ -597,6 +695,9 @@ def _repair_inputs(
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')
+    if old.baseline_sha != inputs.baseline_sha and inputs.role in {'IMPLEMENT', 'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
+        _require_baseline_restart(store, inputs, latest, history)
+        return inputs
     if inputs.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
         from .provider_review_operations import authorize_review_repair
         return authorize_review_repair(store, inputs, latest, history)
