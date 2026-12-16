@@ -4,12 +4,14 @@
   "complexity_max": 12,
   "dead_code_min_confidence": 100,
   "strict_modules": [
+    "src/stagemesh/capability_preservation.py",
     "src/stagemesh/quality_policy.py",
     "scripts/quality_gate.py"
   ],
   "authorization_required": [
     ".github/**",
     ".gitignore",
+    ".stagemesh/accepted-capabilities.json",
     ".stagemesh/agent-policy.json",
     ".stagemesh/quality-policy.json",
     "build_backend.py",
@@ -22,6 +24,7 @@
     "scripts/quality_gate.py",
     "src/stagemesh/agent_policy.py",
     "src/stagemesh/candidate_inspection.py",
+    "src/stagemesh/capability_preservation.py",
     "src/stagemesh/quality_policy.py"
   ],
   "gates": [

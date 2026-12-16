@@ -22,6 +22,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from stagemesh.capability_preservation import (  # noqa: E402
+    CAPABILITIES_PATH,
+    CapabilityPreservationError,
+    CapabilityRegistry,
+    load_capability_registry,
+    verify_capability_preservation,
+)
 from stagemesh.quality_policy import QualityPolicyError, load_quality_policy  # noqa: E402
 
 
@@ -234,6 +241,51 @@ def _dead_code_checks(changes: ChangeSet, confidence: int) -> list[dict[str, obj
     ]
 
 
+def _head_matches_checkout(changes: ChangeSet) -> bool:
+    parents = _git("rev-list", "--parents", "-n", "1", "HEAD").split()
+    if not parents:
+        return False
+    checked_out = parents[0]
+    if changes.head == checked_out:
+        return True
+    # Only GitHub pull_request synthetic merge checkouts may differ from changes.head,
+    # and only when HEAD is a 2-parent merge of the exact base and PR head SHAs.
+    return (
+        os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        and changes.base is not None
+        and changes.base != changes.head
+        and len(parents) == 3
+        and set(parents[1:]) == {changes.base, changes.head}
+    )
+
+
+def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
+    if not _head_matches_checkout(changes):
+        raise QualityGateFailure(
+            f"capability preservation requires checked-out HEAD to match requested head ({changes.head})"
+        )
+    candidate_path = ROOT / CAPABILITIES_PATH
+    if not candidate_path.is_file():
+        raise QualityGateFailure(f"{CAPABILITIES_PATH.as_posix()} is missing")
+    try:
+        candidate_registry = load_capability_registry(candidate_path.read_text(encoding="utf-8"))
+        base_registry: CapabilityRegistry | None = None
+        if changes.base is not None:
+            rel_posix = CAPABILITIES_PATH.as_posix()
+            ls_out = _git("ls-tree", changes.base, "--", rel_posix)
+            if ls_out.strip():
+                base_text = _git("show", f"{changes.base}:{rel_posix}")
+                base_registry = load_capability_registry(base_text)
+        return verify_capability_preservation(
+            ROOT,
+            base_registry=base_registry,
+            candidate_registry=candidate_registry,
+            approved_disposition_digest=None,
+        )
+    except (OSError, CapabilityPreservationError) as exc:
+        raise QualityGateFailure(str(exc)) from exc
+
+
 def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
     policy = load_quality_policy(ROOT)
     if policy is None:
@@ -245,6 +297,7 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         )
     changes = _changes(mode, base, head)
     records: list[dict[str, object]] = []
+    preservation: dict[str, object] | None = None
     selected = "static" if mode == "fast" else mode
     if selected in {"static", "ci", "commit"}:
         records.extend(_static_checks(changes, policy.complexity_max))
@@ -252,6 +305,8 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         records.extend(_type_checks(changes, policy.strict_modules))
     if selected in {"dead-code", "ci", "commit"}:
         records.extend(_dead_code_checks(changes, policy.dead_code_min_confidence))
+    if selected in {"ci", "commit"}:
+        preservation = _capability_preservation_check(changes)
     return {
         "schema": "stagemesh.quality-gate/1",
         "status": "PASS",
@@ -263,6 +318,7 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         "changed_files": list(changes.changed),
         "added_files": list(changes.added),
         "commands": records,
+        "capability_preservation": preservation,
         "limits": {
             "complexity_max": policy.complexity_max,
             "dead_code_min_confidence": policy.dead_code_min_confidence,

@@ -50,10 +50,12 @@ MANDATORY_CHECKS = (
 _FULL_EXACT_PATHS = frozenset(
     {
         ".github/workflows/ci.yml",
+        ".stagemesh/accepted-capabilities.json",
         "agents.md",
         "build_backend.py",
         "pyproject.toml",
         "src/stagemesh/agent_policy.py",
+        "src/stagemesh/capability_preservation.py",
         "src/stagemesh/ci_validation_plan.py",
         "src/stagemesh/candidate_inspection.py",
         "src/stagemesh/cli.py",
