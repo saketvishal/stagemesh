@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .config import load_config
-from .provider_catalog import catalog_definition, catalog_definitions
+from .provider_catalog import PROVIDER_CATALOG, catalog_definition
 from .providers import adapters_from_config
 from .redaction import SECRET_MARKERS, redact_output
 
@@ -292,7 +292,10 @@ def discover_provider_models(
     checked_at = time.time()
     definition = catalog_definition(provider)
     if definition is not None and definition.discover_models is not None:
-        return definition.discover_models(command, timeout_seconds)
+        result = definition.discover_models(command, timeout_seconds)
+        if result.get("status") == "PROVIDER_UNAVAILABLE":
+            result = {**result, "provider": provider}
+        return result
     if definition is not None:
         return {
             "provider": provider,
@@ -469,27 +472,33 @@ def _run_adapter_effective_model_parsers(
     stderr: str,
     *,
     provider: str | None = None,
-    parser: Callable[[str, str], tuple[str | None, bool]] | None = None,
 ) -> tuple[str | None, bool]:
-    """Dispatch adapter-supplied effective-model parsers via ProviderDefinition without hardcoding provider names."""
+    """Dispatch the named provider's registered effective-model hook, failing closed on any hook fault.
+
+    Without a provider identity only the bundled adapters' hooks apply (legacy attestation of unattributed
+    output); an independently installed plugin can never supply or veto attestation for another provider.
+    """
     hooks: list[Callable[[str, str], tuple[str | None, bool]]] = []
-    if parser is not None:
-        hooks.append(parser)
-    elif provider is not None:
+    if provider is not None:
         definition = catalog_definition(provider)
         if definition is not None and definition.parse_effective_model is not None:
             hooks.append(definition.parse_effective_model)
     else:
-        for definition in catalog_definitions():
+        for definition in PROVIDER_CATALOG:
             if definition.parse_effective_model is not None and definition.parse_effective_model not in hooks:
                 hooks.append(definition.parse_effective_model)
     found: list[str] = []
     for hook in hooks:
-        model, failed = hook(stdout, stderr)
+        try:
+            model, failed = hook(stdout, stderr)
+        except Exception:  # noqa: BLE001 - an adapter hook fault must never manufacture attestation
+            return None, True
+        if failed is not False and failed is not True:
+            return None, True
         if failed:
             return None, True
         if model is not None:
-            cleaned = safe_model_id(model)
+            cleaned = safe_model_id(model) if isinstance(model, str) else None
             if cleaned is None:
                 return None, True
             found.append(cleaned)
@@ -506,7 +515,6 @@ def extract_verified_effective_model(
     stderr: str = "",
     *,
     provider: str | None = None,
-    parser: Callable[[str, str], tuple[str | None, bool]] | None = None,
 ) -> str | None:
     """Extract a verified effective model ID from provider-neutral structured telemetry envelopes
     on stdout, or from a registered adapter's ``parse_effective_model`` hook when stdout carries
@@ -520,7 +528,7 @@ def extract_verified_effective_model(
     if has_duplicate_keys:
         return None
     adapter_model, adapter_failed = _run_adapter_effective_model_parsers(
-        stdout, stderr, provider=provider, parser=parser
+        stdout, stderr, provider=provider
     )
     if adapter_failed:
         return None

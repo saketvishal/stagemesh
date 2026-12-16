@@ -2595,7 +2595,11 @@ def test_provider_models_and_core_routing_do_not_hardcode_bundled_provider_dispa
     bundled = frozenset(item.name.casefold() for item in provider_catalog.PROVIDER_CATALOG)
     assert bundled >= {"codex", "claude", "grok", "agy"}
 
-    for fn in (provider_models.discover_provider_models, provider_models.extract_verified_effective_model):
+    for fn in (
+        provider_models.discover_provider_models,
+        provider_models.extract_verified_effective_model,
+        provider_models._run_adapter_effective_model_parsers,
+    ):
         tree = ast.parse(inspect.getsource(fn))
         literals = {
             node.value.casefold()
@@ -2610,6 +2614,59 @@ def test_provider_models_and_core_routing_do_not_hardcode_bundled_provider_dispa
     )
     assert legacy.discover_models is None
     assert legacy.parse_effective_model is None
+
+
+def test_adapter_effective_model_hooks_cannot_weaken_attestation(monkeypatch) -> None:
+    """A plugin hook is scoped to its own provider, faults fail closed, and Codex denial markers cannot be bypassed."""
+    import inspect
+
+    from stagemesh import provider_catalog
+
+    def plugin_parse(_stdout: str, stderr: str):
+        return "plugin-model-1", False
+
+    def raising_parse(_stdout: str, _stderr: str):
+        raise RuntimeError("boom")
+
+    def int_model_parse(_stdout: str, _stderr: str):
+        return 7, False
+
+    entries = {
+        "acme_ok": {"name": "acme_ok", "executable": "acme-ok", "command": "acme-ok run", "parse_effective_model": plugin_parse},
+        "acme_raise": {"name": "acme_raise", "executable": "acme-r", "command": "acme-r run", "parse_effective_model": raising_parse},
+        "acme_int": {"name": "acme_int", "executable": "acme-i", "command": "acme-i run", "parse_effective_model": int_model_parse},
+    }
+
+    class _EP:
+        def __init__(self, name):
+            self.name = name
+
+        def load(self):
+            return entries[self.name]
+
+    class _EPs:
+        def select(self, *, group: str):
+            return [_EP(n) for n in entries] if group == provider_catalog.PROVIDER_PLUGIN_GROUP else []
+
+    monkeypatch.setattr(provider_catalog.metadata, "entry_points", lambda: _EPs())
+    provider_catalog._provider_plugins.cache_clear()
+    try:
+        plain = '{"verdict":"PASS","findings":[]}'
+        assert extract_verified_effective_model(plain, "", provider="acme_ok") == "plugin-model-1"
+        assert extract_verified_effective_model(plain, "", provider="someone_else") is None
+        # Unattributed output never consults an installed plugin (supply or veto).
+        assert extract_verified_effective_model(plain, "") is None
+        telemetry = '{"type":"result","usage":{"model":"real-model"},"provenance":"provider"}'
+        assert extract_verified_effective_model(telemetry, "") == "real-model"
+        # Hook faults and malformed returns fail closed.
+        assert extract_verified_effective_model(plain, "", provider="acme_raise") is None
+        assert extract_verified_effective_model(plain, "", provider="acme_int") is None
+        # Bundled Codex denial markers still veto valid stdout telemetry.
+        for marker in ("model_not_found", "model_not_in_accessible_catalog", "defaulting to fallback model"):
+            assert extract_verified_effective_model(telemetry, marker, provider="codex") is None
+        assert "parser" not in inspect.signature(extract_verified_effective_model).parameters
+    finally:
+        provider_catalog._provider_plugins.cache_clear()
 
 
 def test_composed_governed_lifecycle_end_to_end_with_controls(tmp_path: Path) -> None:
@@ -2880,3 +2937,22 @@ def test_composed_governed_lifecycle_end_to_end_with_controls(tmp_path: Path) ->
         )
         assert gate_stale is not None and gate_stale.allowed is False
         assert gate_stale.reason == APPROVAL_BINDING_STALE
+
+        # Negative control: an audited rebase whose source has no proven binding must be denied as stale.
+        ghost_source = "9" * 40
+        ghost_child = "8" * 40
+        restarted.add_candidate(task_id, ghost_child, "alpha", durable_handoff=True)
+        restarted.bind_contract(task_id, ghost_child, new_main, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+        restarted.add_audit_event(
+            "candidate.implementation_identity_derived",
+            {"task_id": task_id, "kind": "rebase", "candidate_sha": ghost_child, "from_candidate": ghost_source},
+        )
+        restarted.add_audit_event(
+            "integration.rebased",
+            {"task_id": task_id, "from_candidate": ghost_source, "candidate_sha": ghost_child, "onto": new_main, "ref": "refs/heads/main"},
+        )
+        gate_ghost = check_accountable_approval(
+            restarted, project, task_id, BOUNDARY_INTEGRATION, candidate_sha=ghost_child, reviewers=("beta",),
+        )
+        assert gate_ghost is not None and gate_ghost.allowed is False
+        assert gate_ghost.reason == APPROVAL_BINDING_STALE

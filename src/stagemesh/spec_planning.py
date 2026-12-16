@@ -2309,19 +2309,26 @@ def _binding_baseline_matches_or_rebased(
             if isinstance(onto, str) and onto:
                 rebased_edges.setdefault(to_sha, []).append((from_sha, onto))
 
+    def _binding_proves(sha: str) -> bool:
+        """A rebase source counts only with a bound, same-contract, non-null approved-baseline binding."""
+        source = store.contract_binding(task_id, sha)
+        return (
+            source is not None
+            and str(source["digest"]) == contract_hash
+            and source["baseline_sha"] is not None
+            and str(source["baseline_sha"]) == approved_baseline
+        )
+
     def _has_cross_baseline_rebase(node: str) -> bool:
-        for _, onto in rebased_edges.get(node, ()):
-            if onto != approved_baseline:
+        """Fail closed: any rebase edge touching the node must be proven same-baseline and same-contract."""
+        for from_sha, onto in rebased_edges.get(node, ()):
+            if onto != approved_baseline or (node, from_sha) not in derived_rebase_pairs:
+                return True
+            if not _binding_proves(from_sha):
                 return True
         for to_sha, from_sha in derived_rebase_pairs:
-            if to_sha == node:
-                parent_binding = store.contract_binding(task_id, from_sha)
-                if (
-                    parent_binding is not None
-                    and parent_binding["baseline_sha"] is not None
-                    and str(parent_binding["baseline_sha"]) != approved_baseline
-                ):
-                    return True
+            if to_sha == node and not _binding_proves(from_sha):
+                return True
         return False
 
     def _anchor_repair_chain_acyclic(anchor_sha: str, visited: set[str]) -> bool:
