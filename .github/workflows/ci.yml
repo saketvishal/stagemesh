@@ -79,6 +79,8 @@ jobs:
           path: |
             .stagemesh/ci/windows-shard-${{ matrix.shard }}-report.json
             .stagemesh/ci/windows-shard-${{ matrix.shard }}-journal.jsonl
+          include-hidden-files: true
+          overwrite: true
           if-no-files-found: warn
           retention-days: 7
 
@@ -112,6 +114,8 @@ jobs:
           path: |
             .stagemesh/ci/linux-shard-${{ matrix.shard }}-report.json
             .stagemesh/ci/linux-shard-${{ matrix.shard }}-journal.jsonl
+          include-hidden-files: true
+          overwrite: true
           if-no-files-found: warn
           retention-days: 7
 

@@ -392,9 +392,9 @@ def verify_and_merge_shard_reports(
     report_paths: Sequence[Path],
     *,
     expected_shards: int,
-    expected_head_sha: str = "",
+    expected_head_sha: str | None = None,
     expected_identity: RunIdentity | None = None,
-    journal_paths: Sequence[Path] = (),
+    journal_paths: Sequence[Path] | None = None,
     merged_report_path: Path | None = None,
     merged_journal_path: Path | None = None,
 ) -> dict[str, object]:
@@ -410,13 +410,15 @@ def verify_and_merge_shard_reports(
         raise ValueError(
             f"expected {expected_shards} shard report(s), received {len(report_paths)}"
         )
-    if journal_paths and len(journal_paths) != expected_shards:
-        raise ValueError(
-            f"expected {expected_shards} shard journal(s), received {len(journal_paths)}"
-        )
-    for jpath in journal_paths:
-        if not jpath.is_file() or not jpath.read_text(encoding="utf-8").strip():
-            raise ValueError(f"missing or empty shard journal: {jpath}")
+    if journal_paths is not None or merged_journal_path is not None:
+        if journal_paths is None or len(journal_paths) != expected_shards:
+            received = 0 if journal_paths is None else len(journal_paths)
+            raise ValueError(
+                f"expected {expected_shards} shard journal(s), received {received}"
+            )
+        for jpath in journal_paths:
+            if not jpath.is_file() or not jpath.read_text(encoding="utf-8").strip():
+                raise ValueError(f"missing or empty shard journal: {jpath}")
 
     reports_by_index: dict[int, dict[str, object]] = {}
     for path in report_paths:
@@ -472,10 +474,13 @@ def verify_and_merge_shard_reports(
         val = first_identity.get(key)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"shard 1 identity missing required non-empty field {key}")
-    if expected_head_sha and first_identity.get("expected_ci_head_sha") != expected_head_sha:
-        raise ValueError(
-            f"shard 1 expected_ci_head_sha {first_identity.get('expected_ci_head_sha')!r} does not match {expected_head_sha!r}"
-        )
+    if expected_head_sha is not None:
+        if not isinstance(expected_head_sha, str) or not expected_head_sha.strip():
+            raise ValueError("expected_head_sha must be a non-empty SHA")
+        if first_identity.get("expected_ci_head_sha") != expected_head_sha:
+            raise ValueError(
+                f"shard 1 expected_ci_head_sha {first_identity.get('expected_ci_head_sha')!r} does not match {expected_head_sha!r}"
+            )
     if expected_identity is not None:
         exp_dict = expected_identity.to_dict()
         for key in required_nonempty_keys:
@@ -557,7 +562,15 @@ def verify_and_merge_shard_reports(
             raise ValueError(f"shard {idx} lanes do not match total_lanes ({expected_lane_count})")
         if shard_nodeids and not report_lanes:
             raise ValueError(f"shard {idx} has nodeids but no lane execution records")
-        plan_lane_ids = [str(item.get("lane_id", "")) for item in report_plan if isinstance(item, dict)]
+        plan_lane_ids: list[str] = []
+        for plan_entry in report_plan:
+            if not isinstance(plan_entry, dict):
+                raise ValueError(f"shard {idx} execution_plan contains non-object entry")
+            plan_lid = plan_entry.get("lane_id")
+            if not isinstance(plan_lid, str) or not plan_lid.strip():
+                raise ValueError(f"shard {idx} execution_plan entry missing lane_id")
+            plan_lane_ids.append(plan_lid)
+            merged_plan.append(plan_entry)
         executed_lane_ids: list[str] = []
         for lane_entry in report_lanes:
             if not isinstance(lane_entry, dict) or lane_entry.get("passed") is not True:
@@ -570,9 +583,6 @@ def verify_and_merge_shard_reports(
             merged_lanes.append(lane_entry)
         if sorted(executed_lane_ids) != sorted(plan_lane_ids):
             raise ValueError(f"shard {idx} executed lanes do not match execution_plan")
-        for plan_entry in report_plan:
-            if isinstance(plan_entry, dict):
-                merged_plan.append(plan_entry)
         agg_passed += int(counts["passed"])
         agg_failed += int(counts["failed"])
         agg_skipped += int(counts["skipped"])
@@ -1594,7 +1604,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify and merge completed shard report JSON files (fail-closed)",
     )
     parser.add_argument("--expected-shards", type=int, help="Expected shard count for --verify-shards")
-    parser.add_argument("--shard-journals", nargs="*", type=Path, default=(), help="Optional shard journal paths to merge")
+    parser.add_argument("--shard-journals", nargs="*", type=Path, default=None, help="Optional shard journal paths to merge")
     parser.add_argument("--merged-report", type=Path, help="Destination path for merged shard report JSON")
     parser.add_argument("--merged-journal", type=Path, help="Destination path for merged shard journal JSONL")
     args = parser.parse_args(argv)

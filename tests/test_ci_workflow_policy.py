@@ -210,3 +210,6 @@ def test_concurrency_cancels_superseded_pr_runs_without_canceling_protected_even
     )
     assert text.count(force) == 3
     assert "github.event_name == 'push' ||" not in text
+    for job in _shard_jobs(text).values():
+        assert "include-hidden-files: true" in job
+        assert "overwrite: true" in job

@@ -1419,17 +1419,33 @@ def test_sharded_regression_execution_and_fail_closed_verification(tmp_path: Pat
     with pytest.raises(ValueError, match="duplicate nodeid across shards"):
         verify_and_merge_shard_reports([report_paths[0], bad_dup, report_paths[2]], expected_shards=3)
 
-    # Fail-closed 8: blank expected_ci_head_sha rejected when expected_head_sha is required
+    # Fail-closed 8: blank expected_head_sha or blank expected_ci_head_sha rejected
+    with pytest.raises(ValueError, match="expected_head_sha must be a non-empty SHA"):
+        verify_and_merge_shard_reports(report_paths, expected_shards=3, expected_head_sha="")
     with pytest.raises(ValueError, match="expected_ci_head_sha"):
         verify_and_merge_shard_reports(report_paths, expected_shards=3, expected_head_sha="a" * 40)
 
-    # Fail-closed 9: missing shard journal rejected
+    # Fail-closed 9: empty or missing shard journals rejected
+    with pytest.raises(ValueError, match="expected 3 shard journal"):
+        verify_and_merge_shard_reports(report_paths, expected_shards=3, journal_paths=[])
+    with pytest.raises(ValueError, match="expected 3 shard journal"):
+        verify_and_merge_shard_reports(
+            report_paths, expected_shards=3, merged_journal_path=tmp_path / "merged-empty.jsonl"
+        )
     with pytest.raises(ValueError, match="missing or empty shard journal"):
         verify_and_merge_shard_reports(
             report_paths, expected_shards=3, journal_paths=[journal_paths[0], tmp_path / "missing.jsonl", journal_paths[2]]
         )
 
-    # Fail-closed 10: resuming shard 1 journal as shard 2 must fail closed
+    # Fail-closed 10: malformed execution_plan entry rejected
+    bad_plan = tmp_path / "bad-plan.json"
+    d_plan = json.loads(report_paths[0].read_text(encoding="utf-8"))
+    d_plan["execution_plan"].append(None)
+    bad_plan.write_text(json.dumps(d_plan), encoding="utf-8")
+    with pytest.raises(ValueError, match="execution_plan contains non-object entry"):
+        verify_and_merge_shard_reports([bad_plan, report_paths[1], report_paths[2]], expected_shards=3)
+
+    # Fail-closed 11: resuming shard 1 journal as shard 2 must fail closed
     orch_mismatch = RegressionOrchestrator(
         lanes=tuple(lanes),
         jobs=1,
