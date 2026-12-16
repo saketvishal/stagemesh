@@ -211,7 +211,7 @@ def _saved_command_fingerprint(payload: dict[str, Any], adapter: object, capabil
     configured_models = _configured_smoke_models(adapter, capability)
     requested_model_fn = getattr(adapter, "requested_model_for", None)
     requested_model = requested_model_fn(capability) if callable(requested_model_fn) else None
-    if configured_models and isinstance(requested_model, str) and requested_model.strip():
+    if isinstance(requested_model, str) and requested_model.strip() in configured_models:
         model_fps = payload.get("model_command_fingerprints")
         if not isinstance(model_fps, dict):
             return None
