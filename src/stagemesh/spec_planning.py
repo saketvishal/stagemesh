@@ -2179,6 +2179,74 @@ def _trusted_planning_actor(store: Store, event_type: str, task_id: str, artifac
     return None
 
 
+def _authorized_candidate_repair_edges(
+    store: Store,
+    task_id: str,
+    *,
+    contract_hash: str | None = None,
+    approved_baseline: str | None = None,
+) -> dict[str, list[str]] | None:
+    """Return {produced_sha: [source_sha, ...]} for verified CANDIDATE_REPAIR IMPLEMENT operations,
+    or None if the authorization ledger is invalid or contains duplicate intent digests."""
+    from .provider_operations import OperationRefusal, _authorizations
+
+    try:
+        auth_receipts = _authorizations(store)
+    except OperationRefusal:
+        return None
+    repair_auth_digests = {
+        str(r["receipt_digest"])
+        for r in auth_receipts
+        if r.get("reason") == "CANDIDATE_REPAIR" and str(r.get("task_id") or "") == task_id
+    }
+    impl_intents: dict[str, tuple[str, str | None, str | None]] = {}
+    repair_edges: dict[str, list[str]] = {}
+    for row in store.conn.execute(
+        "SELECT payload FROM audit_events WHERE event_type='provider.operation' ORDER BY rowid ASC"
+    ):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or str(payload.get("task_id") or "") != task_id:
+            continue
+        op_event = payload.get("event")
+        if op_event == "intent":
+            digest = payload.get("digest")
+            if isinstance(digest, str) and digest in impl_intents:
+                return None  # duplicate intent digest fails closed
+            op_inputs = payload.get("inputs")
+            if (
+                isinstance(digest, str)
+                and digest
+                and isinstance(op_inputs, dict)
+                and op_inputs.get("role") == "IMPLEMENT"
+                and isinstance(op_inputs.get("candidate_sha"), str)
+                and op_inputs["candidate_sha"]
+            ):
+                auth_digest = op_inputs.get("authorization_digest")
+                if not isinstance(auth_digest, str) or auth_digest not in repair_auth_digests:
+                    continue
+                op_contract = op_inputs.get("contract_digest")
+                op_baseline = op_inputs.get("baseline_sha")
+                if contract_hash is not None and op_contract != contract_hash:
+                    continue
+                if approved_baseline is not None and op_baseline != approved_baseline:
+                    continue
+                impl_intents[digest] = (
+                    op_inputs["candidate_sha"],
+                    str(op_contract) if isinstance(op_contract, str) else None,
+                    str(op_baseline) if isinstance(op_baseline, str) else None,
+                )
+        elif op_event == "terminal" and payload.get("status") == "SUCCEEDED":
+            intent_digest = payload.get("intent_digest")
+            produced_sha = payload.get("candidate_sha")
+            info = impl_intents.get(str(intent_digest or ""))
+            if info is not None and isinstance(produced_sha, str) and produced_sha and produced_sha != info[0]:
+                repair_edges.setdefault(produced_sha, []).append(info[0])
+    return repair_edges
+
+
 def _binding_baseline_matches_or_rebased(
     store: Store,
     project: Path,
@@ -2188,20 +2256,23 @@ def _binding_baseline_matches_or_rebased(
     approved_baseline: str,
     binding: Any,
 ) -> bool:
-    """Accept an exact baseline match or a StageMesh-audited chain of integration.rebased and
-    same-baseline IMPLEMENT CANDIDATE_REPAIR transitions anchored to the approved
+    """Accept an exact approved baseline match or a StageMesh-audited chain of integration.rebased
+    and authorized same-baseline IMPLEMENT CANDIDATE_REPAIR transitions anchored to the approved
     (contract_hash, approved_baseline), with Git ancestry verified on every rebase hop."""
     current_baseline = binding["baseline_sha"]
-    if current_baseline is None or str(current_baseline) == approved_baseline:
-        return True
+    if current_baseline is None:
+        return False
+
+    repair_edges = _authorized_candidate_repair_edges(
+        store, task_id, contract_hash=contract_hash, approved_baseline=approved_baseline,
+    )
+    if repair_edges is None:
+        return False
 
     rebased_edges: dict[str, list[tuple[str, str]]] = {}
     derived_rebase_pairs: set[tuple[str, str]] = set()
-    impl_intents: dict[str, str] = {}
-    repair_edges: dict[str, list[str]] = {}
     for row in store.conn.execute(
-        "SELECT event_type, payload FROM audit_events "
-        "WHERE event_type IN (?, ?, 'provider.operation') ORDER BY rowid ASC",
+        "SELECT event_type, payload FROM audit_events WHERE event_type IN (?, ?) ORDER BY rowid ASC",
         ("integration.rebased", _DERIVATION_EVENT),
     ):
         try:
@@ -2210,37 +2281,38 @@ def _binding_baseline_matches_or_rebased(
             continue
         if not isinstance(payload, dict) or str(payload.get("task_id") or "") != task_id:
             continue
-        ev_type = row["event_type"]
-        if ev_type == "provider.operation":
-            op_event = payload.get("event")
-            if op_event == "intent":
-                op_inputs = payload.get("inputs")
-                if (
-                    isinstance(op_inputs, dict)
-                    and op_inputs.get("role") == "IMPLEMENT"
-                    and isinstance(op_inputs.get("candidate_sha"), str)
-                    and op_inputs["candidate_sha"]
-                    and isinstance(payload.get("digest"), str)
-                ):
-                    impl_intents[payload["digest"]] = op_inputs["candidate_sha"]
-            elif op_event == "terminal" and payload.get("status") == "SUCCEEDED":
-                intent_digest = payload.get("intent_digest")
-                produced_sha = payload.get("candidate_sha")
-                src_sha = impl_intents.get(str(intent_digest or ""))
-                if src_sha and isinstance(produced_sha, str) and produced_sha and produced_sha != src_sha:
-                    repair_edges.setdefault(produced_sha, []).append(src_sha)
-            continue
         to_sha = payload.get("candidate_sha")
         from_sha = payload.get("from_candidate")
         if not isinstance(to_sha, str) or not to_sha or not isinstance(from_sha, str) or not from_sha or to_sha == from_sha:
             continue
-        if ev_type == _DERIVATION_EVENT:
+        if row["event_type"] == _DERIVATION_EVENT:
             if payload.get("kind") == "rebase":
                 derived_rebase_pairs.add((to_sha, from_sha))
         else:
             onto = payload.get("onto")
             if isinstance(onto, str) and onto:
                 rebased_edges.setdefault(to_sha, []).append((from_sha, onto))
+
+    def _anchor_repair_chain_acyclic(anchor_sha: str, visited: set[str]) -> bool:
+        """Verify that the approved-baseline anchor has no rebase edges and no ambiguous or cyclic repair edges."""
+        node = anchor_sha
+        for _ in range(_MAX_LINEAGE):
+            if node in rebased_edges:
+                return False
+            p_edges = repair_edges.get(node) or []
+            if not p_edges:
+                return True
+            if len(p_edges) != 1:
+                return False
+            parent = p_edges[0]
+            if parent in visited:
+                return False
+            visited.add(parent)
+            node = parent
+        return False
+
+    if str(current_baseline) == approved_baseline:
+        return _anchor_repair_chain_acyclic(candidate_sha, {candidate_sha})
 
     cur = candidate_sha
     seen: set[str] = {cur}
@@ -2278,8 +2350,8 @@ def _binding_baseline_matches_or_rebased(
             return False
         seen.add(from_sha)
         if prev_baseline == approved_baseline:
-            if from_sha in rebased_edges:
-                return False  # reject cycles or further rebase edges closing through the anchor
+            if not _anchor_repair_chain_acyclic(from_sha, seen):
+                return False
             import subprocess
             for anc_sha, desc_sha in hop_baselines:
                 proc = subprocess.run(
@@ -2295,7 +2367,7 @@ def _binding_baseline_matches_or_rebased(
 
 
 def _candidate_lineage(store: Store, task_id: str, candidate_sha: str) -> set[str] | None:
-    """The candidate and its unambiguous ancestors through trusted StageMesh derivation events."""
+    """The candidate and its unambiguous ancestors through trusted StageMesh derivation and repair events."""
     derived: dict[str, set[str]] = {}
     event_kinds = {_DERIVATION_EVENT: None, **_INTEGRATION_DERIVATION_EVENTS}
     for event_type, expected_kind in event_kinds.items():
@@ -2318,6 +2390,16 @@ def _candidate_lineage(store: Store, task_id: str, candidate_sha: str) -> set[st
             ):
                 continue
             derived.setdefault(child, set()).add(parent)
+
+    repair_edges = _authorized_candidate_repair_edges(store, task_id)
+    if repair_edges is None:
+        return None
+    for child, parents in repair_edges.items():
+        if _SHA.fullmatch(child) is None:
+            continue
+        for parent in parents:
+            if _SHA.fullmatch(parent) is not None and child != parent:
+                derived.setdefault(child, set()).add(parent)
 
     lineage: set[str] = set()
     resolving: set[str] = set()
