@@ -2188,17 +2188,18 @@ def _authorized_candidate_repair_edges(
 ) -> dict[str, list[str]] | None:
     """Return {produced_sha: [source_sha, ...]} for verified CANDIDATE_REPAIR IMPLEMENT operations,
     or None if the authorization ledger is invalid or contains duplicate intent digests."""
-    from .provider_operations import OperationRefusal, _authorizations
+    from .provider_operations import OperationRefusal, _authorizations, _digest
 
     try:
         auth_receipts = _authorizations(store)
-    except OperationRefusal:
+    except (OperationRefusal, ValueError, TypeError):
         return None
-    repair_auth_digests = {
-        str(r["receipt_digest"])
+    repair_auth_by_digest = {
+        str(r["receipt_digest"]): r
         for r in auth_receipts
         if r.get("reason") == "CANDIDATE_REPAIR" and str(r.get("task_id") or "") == task_id
     }
+    seen_intent_digests: set[str] = set()
     impl_intents: dict[str, tuple[str, str | None, str | None]] = {}
     repair_edges: dict[str, list[str]] = {}
     for row in store.conn.execute(
@@ -2213,8 +2214,10 @@ def _authorized_candidate_repair_edges(
         op_event = payload.get("event")
         if op_event == "intent":
             digest = payload.get("digest")
-            if isinstance(digest, str) and digest in impl_intents:
-                return None  # duplicate intent digest fails closed
+            if isinstance(digest, str) and digest:
+                if digest in seen_intent_digests:
+                    return None  # duplicate intent digest fails closed even if filtered
+                seen_intent_digests.add(digest)
             op_inputs = payload.get("inputs")
             if (
                 isinstance(digest, str)
@@ -2225,7 +2228,16 @@ def _authorized_candidate_repair_edges(
                 and op_inputs["candidate_sha"]
             ):
                 auth_digest = op_inputs.get("authorization_digest")
-                if not isinstance(auth_digest, str) or auth_digest not in repair_auth_digests:
+                receipt = repair_auth_by_digest.get(str(auth_digest or ""))
+                if receipt is None:
+                    continue
+                allowance = receipt.get("allowance")
+                raw_inputs = {**op_inputs, "authorization_digest": None}
+                if (
+                    not isinstance(allowance, dict)
+                    or allowance.get("candidate_sha") != op_inputs["candidate_sha"]
+                    or receipt.get("new_inputs_digest") != _digest(raw_inputs)
+                ):
                     continue
                 op_contract = op_inputs.get("contract_digest")
                 op_baseline = op_inputs.get("baseline_sha")
@@ -2293,11 +2305,14 @@ def _binding_baseline_matches_or_rebased(
             if isinstance(onto, str) and onto:
                 rebased_edges.setdefault(to_sha, []).append((from_sha, onto))
 
+    derived_rebase_children = {to_sha for to_sha, _ in derived_rebase_pairs}
+
     def _anchor_repair_chain_acyclic(anchor_sha: str, visited: set[str]) -> bool:
-        """Verify that the approved-baseline anchor has no rebase edges and no ambiguous or cyclic repair edges."""
+        """Verify that the approved-baseline anchor has no rebase edges (including derived-only)
+        and no ambiguous or cyclic repair edges."""
         node = anchor_sha
         for _ in range(_MAX_LINEAGE):
-            if node in rebased_edges:
+            if node in rebased_edges or node in derived_rebase_children:
                 return False
             p_edges = repair_edges.get(node) or []
             if not p_edges:
