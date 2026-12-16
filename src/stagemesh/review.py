@@ -1210,10 +1210,13 @@ class Reviewer:
         can_refresh = False
         excluded_for_refresh: set[str] = set()
         for ad in normal_eligible_adapters:
+            normal_variants = _usable_variants(ad, "REVIEW", impl_commands)
             if implementer and _same_provider(ad.name, implementer):
+                for var in normal_variants:
+                    for cmd in _commands(var, "review"):
+                        excluded_for_refresh.add(command_digest(cmd))
                 continue
             aliases = ad.alias_map() if hasattr(ad, "alias_map") else {}
-            normal_variants = _usable_variants(ad, "REVIEW", impl_commands)
             adverse_models = (
                 {
                     canonical_model_id(req, aliases)
