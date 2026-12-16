@@ -2437,15 +2437,25 @@ def test_candidate_repair_on_rebased_candidate_and_codex_cli_stderr_model_extrac
         store.add_candidate(task_id, orig_sha, "beta", durable_handoff=True)
         store.release_claim(claim1)
 
-        # Record audited rebase from orig_sha -> rebased_sha
+        # Advance main by one unrelated commit so rebased_sha & fixed_sha live on descendant new_main
+        (project / "main_advance.txt").write_text("unrelated\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(project), "add", "main_advance.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(project), "commit", "-m", "main advance"], check=True, capture_output=True)
+        new_main = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        bound_task = store.task_contract(task_id)
+        assert bound_task is not None
+        store.bind_contract(task_id, orig_sha, baseline, int(bound_task["version"]), contract_hash, str(bound_task["canonical_json"]))
+
+        # Record audited rebase from orig_sha -> rebased_sha onto new_main
         store.add_candidate(task_id, rebased_sha, "beta", durable_handoff=True)
+        store.bind_contract(task_id, rebased_sha, new_main, int(bound_task["version"]), contract_hash, str(bound_task["canonical_json"]))
         store.add_audit_event(
             "candidate.implementation_identity_derived",
             {"task_id": task_id, "from_candidate": orig_sha, "candidate_sha": rebased_sha, "kind": "rebase", "command_digest": impl_cmd["command_digest"]},
         )
         store.add_audit_event(
             "integration.rebased",
-            {"task_id": task_id, "from_candidate": orig_sha, "candidate_sha": rebased_sha, "onto": baseline, "ref": "refs/heads/wave/staging"},
+            {"task_id": task_id, "from_candidate": orig_sha, "candidate_sha": rebased_sha, "onto": new_main, "ref": "refs/heads/wave/staging"},
         )
         # Queue remediation against rebased_sha
         rem_id = store.add_task_remediation(task_id, "REVIEW", rebased_sha)
@@ -2466,4 +2476,11 @@ def test_candidate_repair_on_rebased_candidate_and_codex_cli_stderr_model_extrac
         )
         r2 = reserve_attempt(store, repair_inputs, claim_id=claim2, command=impl_cmd)
         finish_attempt(store, r2, ExecutionStatus.SUCCEEDED, candidate_sha=fixed_sha)
+        store.add_candidate(task_id, fixed_sha, "beta", durable_handoff=True)
+        store.bind_contract(task_id, fixed_sha, new_main, int(bound_task["version"]), contract_hash, str(bound_task["canonical_json"]))
         assert recovery_problem(store, task_id=task_id) is None
+
+        from stagemesh.spec_planning import _binding_baseline_matches_or_rebased
+        fixed_binding = store.contract_binding(task_id, fixed_sha)
+        assert fixed_binding is not None
+        assert _binding_baseline_matches_or_rebased(store, project, task_id, fixed_sha, contract_hash, baseline, fixed_binding) is True

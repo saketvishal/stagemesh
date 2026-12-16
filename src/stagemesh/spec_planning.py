@@ -2188,16 +2188,20 @@ def _binding_baseline_matches_or_rebased(
     approved_baseline: str,
     binding: Any,
 ) -> bool:
-    """Accept an exact baseline match or a StageMesh-audited integration.rebased chain anchored to
-    the approved (contract_hash, approved_baseline) whose rebased baseline is a Git descendant."""
+    """Accept an exact baseline match or a StageMesh-audited chain of integration.rebased and
+    same-baseline IMPLEMENT CANDIDATE_REPAIR transitions anchored to the approved
+    (contract_hash, approved_baseline), with Git ancestry verified on every rebase hop."""
     current_baseline = binding["baseline_sha"]
     if current_baseline is None or str(current_baseline) == approved_baseline:
         return True
 
     rebased_edges: dict[str, list[tuple[str, str]]] = {}
     derived_rebase_pairs: set[tuple[str, str]] = set()
+    impl_intents: dict[str, str] = {}
+    repair_edges: dict[str, list[str]] = {}
     for row in store.conn.execute(
-        "SELECT event_type, payload FROM audit_events WHERE event_type IN (?, ?) ORDER BY rowid ASC",
+        "SELECT event_type, payload FROM audit_events "
+        "WHERE event_type IN (?, ?, 'provider.operation') ORDER BY rowid ASC",
         ("integration.rebased", _DERIVATION_EVENT),
     ):
         try:
@@ -2206,11 +2210,31 @@ def _binding_baseline_matches_or_rebased(
             continue
         if not isinstance(payload, dict) or str(payload.get("task_id") or "") != task_id:
             continue
+        ev_type = row["event_type"]
+        if ev_type == "provider.operation":
+            op_event = payload.get("event")
+            if op_event == "intent":
+                op_inputs = payload.get("inputs")
+                if (
+                    isinstance(op_inputs, dict)
+                    and op_inputs.get("role") == "IMPLEMENT"
+                    and isinstance(op_inputs.get("candidate_sha"), str)
+                    and op_inputs["candidate_sha"]
+                    and isinstance(payload.get("digest"), str)
+                ):
+                    impl_intents[payload["digest"]] = op_inputs["candidate_sha"]
+            elif op_event == "terminal" and payload.get("status") == "SUCCEEDED":
+                intent_digest = payload.get("intent_digest")
+                produced_sha = payload.get("candidate_sha")
+                src_sha = impl_intents.get(str(intent_digest or ""))
+                if src_sha and isinstance(produced_sha, str) and produced_sha and produced_sha != src_sha:
+                    repair_edges.setdefault(produced_sha, []).append(src_sha)
+            continue
         to_sha = payload.get("candidate_sha")
         from_sha = payload.get("from_candidate")
         if not isinstance(to_sha, str) or not to_sha or not isinstance(from_sha, str) or not from_sha or to_sha == from_sha:
             continue
-        if row["event_type"] == _DERIVATION_EVENT:
+        if ev_type == _DERIVATION_EVENT:
             if payload.get("kind") == "rebase":
                 derived_rebase_pairs.add((to_sha, from_sha))
         else:
@@ -2222,25 +2246,37 @@ def _binding_baseline_matches_or_rebased(
     seen: set[str] = {cur}
     hop_baselines: list[tuple[str, str]] = []
     for _ in range(_MAX_LINEAGE):
-        edges = rebased_edges.get(cur)
-        if not edges or len(edges) != 1:
-            return False
-        from_sha, onto = edges[0]
         cur_binding = store.contract_binding(task_id, cur)
-        if (
-            cur_binding is None
-            or str(cur_binding["digest"]) != contract_hash
-            or str(cur_binding["baseline_sha"] or "") != onto
-            or (cur, from_sha) not in derived_rebase_pairs
-            or from_sha in seen
-        ):
+        if cur_binding is None or str(cur_binding["digest"]) != contract_hash or cur_binding["baseline_sha"] is None:
+            return False
+        cur_baseline = str(cur_binding["baseline_sha"])
+        r_edges = rebased_edges.get(cur) or []
+        p_edges = repair_edges.get(cur) or []
+        if len(r_edges) == 1 and not p_edges:
+            from_sha, onto = r_edges[0]
+            if cur_baseline != onto or (cur, from_sha) not in derived_rebase_pairs or from_sha in seen:
+                return False
+            prev_binding = store.contract_binding(task_id, from_sha)
+            if prev_binding is None or str(prev_binding["digest"]) != contract_hash or prev_binding["baseline_sha"] is None:
+                return False
+            prev_baseline = str(prev_binding["baseline_sha"])
+            hop_baselines.append((prev_baseline, onto))
+        elif len(p_edges) == 1 and not r_edges:
+            from_sha = p_edges[0]
+            if from_sha in seen:
+                return False
+            prev_binding = store.contract_binding(task_id, from_sha)
+            if (
+                prev_binding is None
+                or str(prev_binding["digest"]) != contract_hash
+                or prev_binding["baseline_sha"] is None
+                or str(prev_binding["baseline_sha"]) != cur_baseline
+            ):
+                return False
+            prev_baseline = cur_baseline
+        else:
             return False
         seen.add(from_sha)
-        prev_binding = store.contract_binding(task_id, from_sha)
-        if prev_binding is None or str(prev_binding["digest"]) != contract_hash or prev_binding["baseline_sha"] is None:
-            return False
-        prev_baseline = str(prev_binding["baseline_sha"])
-        hop_baselines.append((prev_baseline, onto))
         if prev_baseline == approved_baseline:
             if from_sha in rebased_edges:
                 return False  # reject cycles or further rebase edges closing through the anchor
