@@ -370,10 +370,12 @@ def partition_lanes_into_shards(
         raise ValueError("duplicate lane_id in execution lanes")
     bins: list[list[Lane]] = [[] for _ in range(shard_count)]
     weights = [0.0] * shard_count
-    for lane in sorted(lanes, key=lambda item: (-item.estimated_seconds, item.lane_id)):
+    def _lane_weight(item: Lane) -> float:
+        return float(len(item.files)) if item.files else float(max(1.0, item.estimated_seconds))
+    for lane in sorted(lanes, key=lambda item: (-_lane_weight(item), -item.estimated_seconds, item.lane_id)):
         target = min(range(shard_count), key=lambda idx: (weights[idx], idx))
         bins[target].append(lane)
-        weights[target] += lane.estimated_seconds if lane.estimated_seconds > 0 else float(len(lane.files))
+        weights[target] += _lane_weight(lane)
     shards = tuple(
         tuple(sorted(bucket, key=lambda item: lane_order[item.lane_id]))
         for bucket in bins
