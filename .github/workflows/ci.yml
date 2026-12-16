@@ -14,10 +14,19 @@ on:
         type: choice
         options: [full]
 
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+        && format('stagemesh-ci-pr-{0}', github.event.pull_request.number)
+        || format('stagemesh-ci-{0}-{1}-{2}', github.event_name, github.ref, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   attribution:
     name: Attribution policy
     runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.validation-plan.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,9 +40,84 @@ jobs:
           STAGEMESH_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: python scripts/check_ci_range.py
+      - name: Compute audited validation plan
+        id: validation-plan
+        env:
+          STAGEMESH_CI_EVENT: ${{ github.event_name }}
+          STAGEMESH_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          STAGEMESH_CI_FORCE_FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: python scripts/ci_validation_plan.py --plan-file .stagemesh-ci-plan.json
+
+  windows-shard:
+    needs: attribution
+    if: ${{ needs.attribution.outputs.mode == 'full' }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python scripts/bootstrap_stagemesh.py --editable
+      - name: Authoritative Windows platform regression shard ${{ matrix.shard }}/3
+        env:
+          STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+        run: |
+          New-Item -ItemType Directory -Force .stagemesh\ci | Out-Null
+          .stagemesh\tooling\venv\Scripts\python.exe scripts/run_regression.py --profile windows-essential --jobs 1 --shard-index ${{ matrix.shard }} --shard-count 3 --journal .stagemesh\ci\windows-shard-${{ matrix.shard }}-journal.jsonl --report .stagemesh\ci\windows-shard-${{ matrix.shard }}-report.json
+      - name: Publish Windows shard ${{ matrix.shard }}/3 evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-windows-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: |
+            .stagemesh/ci/windows-shard-${{ matrix.shard }}-report.json
+            .stagemesh/ci/windows-shard-${{ matrix.shard }}-journal.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
+  linux-shard:
+    needs: attribution
+    if: ${{ needs.attribution.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python scripts/bootstrap_stagemesh.py --editable
+      - name: Authoritative complete regression shard ${{ matrix.shard }}/2
+        env:
+          STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+        run: |
+          mkdir -p .stagemesh/ci
+          .stagemesh/tooling/venv/bin/python scripts/run_regression.py --jobs 4 --shard-index ${{ matrix.shard }} --shard-count 2 --journal .stagemesh/ci/linux-shard-${{ matrix.shard }}-journal.jsonl --report .stagemesh/ci/linux-shard-${{ matrix.shard }}-report.json
+      - name: Publish Linux shard ${{ matrix.shard }}/2 evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-linux-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: |
+            .stagemesh/ci/linux-shard-${{ matrix.shard }}-report.json
+            .stagemesh/ci/linux-shard-${{ matrix.shard }}-journal.jsonl
+          if-no-files-found: warn
+          retention-days: 7
 
   windows:
-    needs: attribution
+    needs: [attribution, windows-shard]
+    if: ${{ always() && needs.attribution.result == 'success' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,13 +164,24 @@ jobs:
         run: .stagemesh\tooling\venv\Scripts\python.exe -m pytest -q tests/test_operator_ui_contract.py tests/test_operator_api.py tests/test_operator_doctor_api.py tests/test_operator_providers_api.py tests/test_operator_attention_api.py tests/test_operator_diagnostics_api.py tests/test_task_detail_api.py tests/test_execution_detail_api.py tests/test_activity.py tests/test_activity_cli.py tests/test_activity_evidence.py tests/test_activity_periods.py tests/test_api_server.py tests/test_ui_launcher.py tests/test_ui_assets.py tests/test_ui_browser_behavior.py tests/test_ui_error_policy.py tests/test_windows_user_installer.py tests/test_operator_report.py
       - name: Governed planning and window recovery
         run: .stagemesh\tooling\venv\Scripts\python.exe -m pytest -q tests/test_governance_profile.py tests/test_planning_execution.py tests/test_run_window.py tests/test_spec_planning_gate.py -k "governed or typed_next_action"
+      - name: Download Windows shard evidence
+        if: ${{ steps.validation-plan.outputs.mode == 'full' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: regression-windows-shard-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: .stagemesh/ci/shards
       - name: Authoritative Windows platform regression
         if: ${{ steps.validation-plan.outputs.mode == 'full' }}
         env:
           STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          WINDOWS_SHARD_RESULT: ${{ needs.windows-shard.result }}
         run: |
           New-Item -ItemType Directory -Force .stagemesh\ci | Out-Null
-          .stagemesh\tooling\venv\Scripts\python.exe scripts/run_regression.py --profile windows-essential --jobs 1 --journal .stagemesh\ci\windows-regression-journal.jsonl --report .stagemesh\ci\windows-regression-report.json
+          .stagemesh\tooling\venv\Scripts\python.exe scripts/run_regression.py --verify-shards .stagemesh\ci\shards\windows-shard-1-report.json .stagemesh\ci\shards\windows-shard-2-report.json .stagemesh\ci\shards\windows-shard-3-report.json --shard-journals .stagemesh\ci\shards\windows-shard-1-journal.jsonl .stagemesh\ci\shards\windows-shard-2-journal.jsonl .stagemesh\ci\shards\windows-shard-3-journal.jsonl --expected-shards 3 --merged-report .stagemesh\ci\windows-regression-report.json --merged-journal .stagemesh\ci\windows-regression-journal.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:WINDOWS_SHARD_RESULT -ne 'success') { Write-Error "windows-shard job result was $env:WINDOWS_SHARD_RESULT"; exit 1 }
       - name: Publish Windows platform evidence
         if: ${{ always() && steps.validation-plan.outputs.mode == 'full' }}
         uses: actions/upload-artifact@v4
@@ -100,7 +195,8 @@ jobs:
           retention-days: 14
 
   linux:
-    needs: attribution
+    needs: [attribution, linux-shard]
+    if: ${{ always() && needs.attribution.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -145,13 +241,26 @@ jobs:
       - name: Operator activity contract and read-only API
         if: ${{ steps.validation-plan.outputs.mode == 'operator' }}
         run: .stagemesh/tooling/venv/bin/python -m pytest -q tests/test_operator_ui_contract.py tests/test_operator_api.py tests/test_operator_doctor_api.py tests/test_operator_providers_api.py tests/test_operator_attention_api.py tests/test_operator_diagnostics_api.py tests/test_task_detail_api.py tests/test_execution_detail_api.py tests/test_activity.py tests/test_activity_cli.py tests/test_activity_evidence.py tests/test_activity_periods.py tests/test_api_server.py tests/test_ui_launcher.py tests/test_ui_assets.py tests/test_ui_browser_behavior.py tests/test_ui_error_policy.py tests/test_windows_user_installer.py tests/test_operator_report.py
+      - name: Download Linux shard evidence
+        if: ${{ steps.validation-plan.outputs.mode == 'full' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: regression-linux-shard-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: .stagemesh/ci/shards
       - name: Authoritative complete regression
         if: ${{ steps.validation-plan.outputs.mode == 'full' }}
         env:
           STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          LINUX_SHARD_RESULT: ${{ needs.linux-shard.result }}
         run: |
           mkdir -p .stagemesh/ci
-          .stagemesh/tooling/venv/bin/python scripts/run_regression.py --jobs 6 --journal .stagemesh/ci/linux-regression-journal.jsonl --report .stagemesh/ci/linux-regression-report.json
+          .stagemesh/tooling/venv/bin/python scripts/run_regression.py --verify-shards .stagemesh/ci/shards/linux-shard-1-report.json .stagemesh/ci/shards/linux-shard-2-report.json --shard-journals .stagemesh/ci/shards/linux-shard-1-journal.jsonl .stagemesh/ci/shards/linux-shard-2-journal.jsonl --expected-shards 2 --merged-report .stagemesh/ci/linux-regression-report.json --merged-journal .stagemesh/ci/linux-regression-journal.jsonl
+          if [ "$LINUX_SHARD_RESULT" != "success" ]; then
+            echo "linux-shard job result was $LINUX_SHARD_RESULT" >&2
+            exit 1
+          fi
       - name: Publish complete regression evidence
         if: ${{ always() && steps.validation-plan.outputs.mode == 'full' }}
         uses: actions/upload-artifact@v4

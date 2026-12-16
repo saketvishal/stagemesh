@@ -21,9 +21,16 @@ def _jobs(text: str) -> dict[str, str]:
     return {"windows": text[windows:linux], "linux": text[linux:]}
 
 
+def _shard_jobs(text: str) -> dict[str, str]:
+    ws = text.index("\n  windows-shard:\n")
+    ls = text.index("\n  linux-shard:\n")
+    win = text.index("\n  windows:\n")
+    return {"windows": text[ws:ls], "linux": text[ls:win]}
+
+
 def _attribution_job(text: str) -> str:
     start = text.index("\n  attribution:\n")
-    end = text.index("\n  windows:\n")
+    end = text.index("\n  windows-shard:\n")
     return text[start:end]
 
 
@@ -61,8 +68,9 @@ def test_mandatory_steps_never_depend_on_focused_mode() -> None:
     attribution_step = _step(attribution, "Attribution and static range policy")
     assert "if:" not in attribution_step
     assert "python scripts/check_ci_range.py" in attribution_step
-    for job in jobs.values():
-        assert "needs: attribution" in job
+    for os_name, job in jobs.items():
+        assert f"needs: [attribution, {os_name}-shard]" in job
+        assert "if: ${{ always() && needs.attribution.result == 'success' }}" in job
         for name in MANDATORY_STEPS:
             if name == "Attribution and static range policy":
                 continue
@@ -101,24 +109,48 @@ def test_component_mode_uses_validated_plan_file_on_each_required_os() -> None:
 
 
 def test_full_mode_has_one_authoritative_regression_and_published_evidence() -> None:
-    jobs = _jobs(WORKFLOW.read_text(encoding="utf-8"))
+    text = WORKFLOW.read_text(encoding="utf-8")
+    jobs = _jobs(text)
+    shards = _shard_jobs(text)
     full_condition = "if: ${{ steps.validation-plan.outputs.mode == 'full' }}"
+
+    win_shard = shards["windows"]
+    assert "needs: attribution" in win_shard
+    assert "if: ${{ needs.attribution.outputs.mode == 'full' }}" in win_shard
+    assert "fail-fast: false" in win_shard
+    assert "shard: [1, 2, 3]" in win_shard
+    assert "--profile windows-essential --jobs 1 --shard-index ${{ matrix.shard }} --shard-count 3" in win_shard
+    assert "STAGEMESH_CI_HEAD_SHA:" in win_shard
+
+    lin_shard = shards["linux"]
+    assert "needs: attribution" in lin_shard
+    assert "if: ${{ needs.attribution.outputs.mode == 'full' }}" in lin_shard
+    assert "fail-fast: false" in lin_shard
+    assert "shard: [1, 2]" in lin_shard
+    assert "--jobs 4 --shard-index ${{ matrix.shard }} --shard-count 2" in lin_shard
+    assert "--profile" not in lin_shard
+    assert "STAGEMESH_CI_HEAD_SHA:" in lin_shard
+
     windows = _step(jobs["windows"], "Authoritative Windows platform regression")
     assert full_condition in windows
     assert "scripts/run_regression.py" in windows
-    assert "--profile windows-essential --jobs 1" in windows
+    assert "--verify-shards" in windows
+    assert "--expected-shards 3" in windows
     assert "windows-regression-journal.jsonl" in windows
     assert "windows-regression-report.json" in windows
     assert "STAGEMESH_CI_HEAD_SHA:" in windows
+    assert "WINDOWS_SHARD_RESULT:" in windows
     assert "Authoritative complete regression" not in jobs["windows"]
 
     linux = _step(jobs["linux"], "Authoritative complete regression")
     assert full_condition in linux
     assert "scripts/run_regression.py" in linux
-    assert "--jobs 6" in linux and "--profile" not in linux
+    assert "--verify-shards" in linux
+    assert "--expected-shards 2" in linux
     assert "linux-regression-journal.jsonl" in linux
     assert "linux-regression-report.json" in linux
     assert "STAGEMESH_CI_HEAD_SHA:" in linux
+    assert "LINUX_SHARD_RESULT:" in linux
 
     publish_names = {
         "windows": "Publish Windows platform evidence",
@@ -158,9 +190,19 @@ def test_pr_merge_group_schedule_and_manual_runs_avoid_post_merge_duplicate() ->
     assert "  schedule:\n    - cron:" in pre_jobs
     assert "  workflow_dispatch:\n    inputs:\n      mode:" in pre_jobs
     assert "default: full" in pre_jobs and "options: [full]" in pre_jobs
+
+
+def test_concurrency_cancels_superseded_pr_runs_without_canceling_protected_events() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    pre_jobs = text[: text.index("\njobs:\n")]
+    assert "\nconcurrency:\n" in pre_jobs
+    assert "github.event_name == 'pull_request'" in pre_jobs
+    assert "format('stagemesh-ci-pr-{0}', github.event.pull_request.number)" in pre_jobs
+    assert "format('stagemesh-ci-{0}-{1}-{2}', github.event_name, github.ref, github.run_id)" in pre_jobs
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in pre_jobs
     force = (
         "github.event_name == 'schedule' || "
         "github.event_name == 'workflow_dispatch'"
     )
-    assert text.count(force) == 2
+    assert text.count(force) == 3
     assert "github.event_name == 'push' ||" not in text
