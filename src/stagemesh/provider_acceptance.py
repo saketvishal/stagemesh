@@ -484,6 +484,8 @@ def run_live_provider_smoke(
                             variant, timeout_seconds=timeout_seconds, keep_temp=keep_temp,
                             should_stop=should_stop, is_paused=is_paused,
                         )
+                if m_result.failure_reason == "provider_smoke_cancelled":
+                    return replace(m_result, command_fingerprints={}, model_command_fingerprints={})
                 m_after = provider_command_fingerprint(variant, capability)
                 stage_ok = (
                     m_result.implementation_ready and m_result.file_ok
