@@ -248,8 +248,15 @@ def _head_matches_checkout(changes: ChangeSet) -> bool:
     checked_out = parents[0]
     if changes.head == checked_out:
         return True
-    # GitHub pull_request checkouts use a synthetic merge commit whose parents include PR head and base.
-    return len(parents) >= 3 and changes.head in parents[1:] and (changes.base is None or changes.base in parents[1:])
+    # Only GitHub pull_request synthetic merge checkouts may differ from changes.head,
+    # and only when HEAD is a 2-parent merge of the exact base and PR head SHAs.
+    return (
+        os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        and changes.base is not None
+        and changes.base != changes.head
+        and len(parents) == 3
+        and set(parents[1:]) == {changes.base, changes.head}
+    )
 
 
 def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:

@@ -37,9 +37,6 @@ _CAP_KEYS = frozenset(
 )
 _DISP_KEYS = frozenset({"reason", "approval", "replacement_id"})
 _APPROVAL_KEYS = frozenset({"approver_id", "decision_ref"})
-_QUALITY_GATE_RUN_RE = re.compile(
-    r"^\s*(?:-\s+)?(?:run:\s*)?(?:\.[\\/])?(?:\.stagemesh[\\/]tooling[\\/]venv[\\/](?:bin[\\/]python|Scripts[\\/]python\.exe)|python(?:\.exe)?)\s+scripts[\\/]quality_gate\.py\s+--mode\s+ci(?:\s|$)"
-)
 
 
 class CapabilityPreservationError(ValueError):
@@ -241,16 +238,34 @@ def _is_nontrivial_assert(node: ast.Assert) -> bool:
     return True
 
 
+def _stmts_always_terminate(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if _stmt_always_terminates(stmt):
+            return True
+    return False
+
+
+def _stmt_always_terminates(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.If):
+        if isinstance(stmt.test, ast.Constant) and bool(stmt.test.value):
+            return _stmts_always_terminate(stmt.body)
+        if stmt.orelse:
+            return _stmts_always_terminate(stmt.body) and _stmts_always_terminate(stmt.orelse)
+    return False
+
+
 def _stmts_have_meaningful_assertion(stmts: list[ast.stmt]) -> bool:
     for stmt in stmts:
-        if isinstance(stmt, ast.Return):
-            return False
-        if isinstance(stmt, ast.Raise):
+        if isinstance(stmt, (ast.Return, ast.Raise)):
             return False
         if _stmt_directly_asserts(stmt):
             return True
         if _compound_has_assertion(stmt):
             return True
+        if _stmt_always_terminates(stmt):
+            return False
     return False
 
 
@@ -349,14 +364,17 @@ def _job_steps(job_text: str) -> list[str]:
     return [part for part in parts if part.startswith("      - ")]
 
 
+_STEP_IF_RE = re.compile(r"""^      (?:- |  )(?:if|'if'|"if")\s*:""")
+_STEP_RUN_RE = re.compile(
+    r"""^      (?:- |  )(?:run|'run'|"run")\s*:\s*(?:\.[\\/])?(?:\.stagemesh[\\/]tooling[\\/]venv[\\/](?:bin[\\/]python|Scripts[\\/]python\.exe)|python(?:\.exe)?)\s+scripts[\\/]quality_gate\.py\s+--mode\s+ci(?:\s|$)"""
+)
+
+
 def _step_unconditionally_executes_quality_gate(step_text: str) -> bool:
     lines = step_text.splitlines()
-    if any(re.match(r"^\s*(?:-\s+)?if\s*:", line) for line in lines):
+    if any(_STEP_IF_RE.match(line) for line in lines):
         return False
-    for line in lines:
-        if re.match(r"^\s*(?:-\s+)?run\s*:", line) and _QUALITY_GATE_RUN_RE.match(line):
-            return True
-    return False
+    return any(_STEP_RUN_RE.match(line) for line in lines)
 
 
 def _job_executes_quality_gate(job_text: str) -> bool:
