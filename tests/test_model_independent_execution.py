@@ -2254,3 +2254,117 @@ def test_review_model_identity_refresh_operation_is_single_use_and_replays_clean
                 reserve_attempt(store, gov_inputs, claim_id=None, command=pinned_cmd)
         finally:
             leave_review(tok)
+
+
+def test_rebased_candidate_preserves_accountable_approval_and_authorizes_review_transition(tmp_path: Path) -> None:
+    """An audited StageMesh integration.rebased candidate onto a Git descendant of the approved baseline
+    must satisfy _binding_baseline_matches_or_rebased and authorize REVIEW_NORMAL via single-use
+    REVIEW_CANDIDATE_REBASED, while un-audited or diverged baselines still fail closed."""
+    from stagemesh.provider_operations import OperationInputs, OperationRefusal, finish_attempt, recovery_problem, reserve_attempt
+    from stagemesh.provider_review_operations import REBASED_REVIEW_REASON, review_authorizations
+    from stagemesh.review_identity import record_implementation_derivation
+    from stagemesh.spec_planning import _binding_baseline_matches_or_rebased
+
+    log_file = tmp_path / "calls.jsonl"
+    impl_stub = _make_dual_role_stub(tmp_path, "prov_impl", log_file)
+    rev_stub = _make_dual_role_stub(tmp_path, "prov_rev", log_file)
+    cfg_data = {
+        "authorization": {"unattended_providers": ["beta", "alpha"]},
+        "routing": {
+            "require_independent_review": True,
+            "pools": {"IMPLEMENT": ["beta"], "REVIEW": ["alpha"]},
+        },
+        "providers": {
+            "beta": {"command": _cmd(impl_stub), "capabilities": ["IMPLEMENT"]},
+            "alpha": {"command": _cmd(rev_stub), "capabilities": ["REVIEW"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, cfg_data)
+    with closing(store):
+        task_id = "task-rebased-review"
+        _create_task(store, project, task_id, baseline)
+        cfg = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(cfg, unattended=True)
+        pool = ProviderPool(
+            adapters,
+            configured_stage_pools(cfg, adapters),
+            project=project,
+            require_independent=True,
+            log=ProviderLog(echo=False),
+        )
+        impl_res = PooledExecutor(pool).run(store, task_id, None, project)
+        assert impl_res.status is ExecutionStatus.SUCCEEDED and impl_res.candidate_sha is not None
+        orig_sha = impl_res.candidate_sha
+        bound = contract_for_candidate(store, task_id, orig_sha, project)
+
+        # Advance main by one unrelated commit (descendant of baseline) and record an audited rebase.
+        (project / "unrelated.txt").write_text("docs update\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(project), "add", "unrelated.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(project), "commit", "-m", "unrelated main advance"], check=True, capture_output=True)
+        new_main = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        rebased_sha = "a" * 40
+        store.add_candidate(task_id, rebased_sha, "beta", durable_handoff=True)
+        store.bind_contract(task_id, rebased_sha, new_main, bound.version, bound.digest, bound.canonical_json)
+
+        # Negative 1: Before integration.rebased is recorded, baseline mismatch fails closed.
+        rebased_binding = store.contract_binding(task_id, rebased_sha)
+        assert rebased_binding is not None
+        assert _binding_baseline_matches_or_rebased(store, project, task_id, rebased_sha, bound.digest, baseline, rebased_binding) is False
+
+        # Negative 2: REVIEW_NORMAL on un-audited candidate is refused.
+        alpha = next(a for a in adapters if a.name == "alpha")
+        rev_cmd = alpha.review_command_identity()
+        base_inputs = OperationInputs(
+            task_id=task_id,
+            repository="acme/demo",
+            baseline_sha=baseline,
+            contract_digest=bound.digest,
+            workload_digest=None,
+            role="REVIEW_NORMAL",
+            candidate_sha=orig_sha,
+            plan_digest=None,
+            challenge_digest=None,
+            approval_digest=None,
+        )
+        r_orig = reserve_attempt(store, base_inputs, claim_id=None, command=rev_cmd)
+        finish_attempt(store, r_orig, ExecutionStatus.SUCCEEDED, candidate_sha=orig_sha)
+        rebased_inputs = OperationInputs(
+            task_id=task_id,
+            repository="acme/demo",
+            baseline_sha=baseline,
+            contract_digest=bound.digest,
+            workload_digest=None,
+            role="REVIEW_NORMAL",
+            candidate_sha=rebased_sha,
+            plan_digest=None,
+            challenge_digest=None,
+            approval_digest=None,
+        )
+        with pytest.raises(OperationRefusal, match="operation_input_authorization_required"):
+            reserve_attempt(store, rebased_inputs, claim_id=None, command=rev_cmd)
+
+        # Positive: Record audited integration.rebased + derivation -> both approval check and REVIEW_NORMAL succeed.
+        record_implementation_derivation(store, task_id, orig_sha, rebased_sha, "rebase")
+        store.add_audit_event(
+            "integration.rebased",
+            {"task_id": task_id, "from_candidate": orig_sha, "candidate_sha": rebased_sha, "onto": new_main, "ref": "refs/heads/wave/staging"},
+        )
+        assert _binding_baseline_matches_or_rebased(store, project, task_id, rebased_sha, bound.digest, baseline, rebased_binding) is True
+        r_rebased = reserve_attempt(store, rebased_inputs, claim_id=None, command=rev_cmd)
+        finish_attempt(store, r_rebased, ExecutionStatus.SUCCEEDED, candidate_sha=rebased_sha)
+        rebased_receipts = [r for r in review_authorizations(store) if r.get("reason") == REBASED_REVIEW_REASON]
+        assert len(rebased_receipts) == 1
+        assert recovery_problem(store, task_id=task_id) is None
+
+        # Negative 3: A diverged (non-ancestor) baseline still fails closed even with an integration.rebased event.
+        diverged_sha = "b" * 40
+        store.add_candidate(task_id, diverged_sha, "beta", durable_handoff=True)
+        store.bind_contract(task_id, diverged_sha, "f" * 40, bound.version, bound.digest, bound.canonical_json)
+        record_implementation_derivation(store, task_id, rebased_sha, diverged_sha, "rebase")
+        store.add_audit_event(
+            "integration.rebased",
+            {"task_id": task_id, "from_candidate": rebased_sha, "candidate_sha": diverged_sha, "onto": "f" * 40, "ref": "refs/heads/wave/staging"},
+        )
+        diverged_binding = store.contract_binding(task_id, diverged_sha)
+        assert diverged_binding is not None
+        assert _binding_baseline_matches_or_rebased(store, project, task_id, diverged_sha, bound.digest, baseline, diverged_binding) is False

@@ -162,16 +162,20 @@ def finish_review(*, success: bool, reason: str | None = None, publish: Callable
 
 REPAIR_EVENT = 'provider.review_repair_authorized'
 MODEL_REFRESH_REASON = 'REVIEW_MODEL_IDENTITY_REFRESH'
+REBASED_REVIEW_REASON = 'REVIEW_CANDIDATE_REBASED'
 _REPAIR_FIELDS = {'version', 'reason', 'task_id', 'role', 'predecessor_operation',
     'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'implementation_intent',
     'implementation_terminal', 'implementation_authorization', 'allowance_digest', 'receipt_digest'}
 _MODEL_REFRESH_FIELDS = {'version', 'reason', 'task_id', 'role', 'candidate_sha', 'predecessor_operation',
     'predecessor_intent', 'predecessor_terminal', 'predecessor_evidence_id',
     'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'receipt_digest'}
+_REBASED_REVIEW_FIELDS = {'version', 'reason', 'task_id', 'role', 'from_candidate', 'candidate_sha',
+    'onto', 'rebased_event_id', 'predecessor_operation', 'predecessor_intent',
+    'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'receipt_digest'}
 
 
 def review_authorizations(store: Store) -> list[JsonObject]:
-    """Review reuses the consumed implementation repair or a single-use model-identity refresh."""
+    """Review reuses the consumed implementation repair, a rebase derivation, or a single-use model-identity refresh."""
     from . import provider_operations as ledger
     implementation = ledger._authorizations(store)
     records: list[JsonObject] = []
@@ -181,6 +185,9 @@ def review_authorizations(store: Store) -> list[JsonObject]:
         if isinstance(value, dict) and value.get('reason') == MODEL_REFRESH_REASON:
             _validate_model_refresh_receipt(value)
             key: tuple[str, ...] = ('model_refresh', str(value['predecessor_intent']), str(value['role']))
+        elif isinstance(value, dict) and value.get('reason') == REBASED_REVIEW_REASON:
+            _validate_rebased_review_receipt(value)
+            key = ('candidate_rebased', str(value['rebased_event_id']), str(value['role']))
         else:
             _validate_review_receipt(value, implementation)
             key = (str(value['implementation_intent']), str(value['role']))
@@ -189,6 +196,29 @@ def review_authorizations(store: Store) -> list[JsonObject]:
         consumed.add(key)
         records.append(value)
     return records
+
+
+def _validate_rebased_review_receipt(value: object) -> None:
+    from . import provider_operations as ledger
+    if not isinstance(value, dict) or set(value) != _REBASED_REVIEW_FIELDS:
+        raise OperationRefusal('operation_authorization_invalid')
+    if type(value['version']) is not int or value['version'] != 1 or value['reason'] != REBASED_REVIEW_REASON:
+        raise OperationRefusal('operation_authorization_invalid')
+    if (
+        value['role'] not in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}
+        or not ledger._text(value['task_id'])
+        or not ledger._text(value['from_candidate'])
+        or not ledger._text(value['candidate_sha'])
+        or not ledger._text(value['onto'])
+        or not ledger._text(value['rebased_event_id'])
+        or value['from_candidate'] == value['candidate_sha']
+    ):
+        raise OperationRefusal('operation_authorization_invalid')
+    hex_fields = _REBASED_REVIEW_FIELDS - {'version', 'reason', 'task_id', 'role', 'from_candidate', 'candidate_sha', 'onto', 'rebased_event_id'}
+    if any(not ledger._hex(value[key]) for key in hex_fields):
+        raise OperationRefusal('operation_authorization_invalid')
+    if value['receipt_digest'] != ledger._digest({key: val for key, val in value.items() if key != 'receipt_digest'}):
+        raise OperationRefusal('operation_authorization_invalid')
 
 
 def _validate_model_refresh_receipt(value: object) -> None:
@@ -444,9 +474,106 @@ def _successful_repair(inputs: OperationInputs, old: OperationInputs, records: l
     return latest, outcomes[0]
 
 
+def _audited_rebase_chain(store: Store, task_id: str, from_candidate: str, to_candidate: str) -> tuple[str, str]:
+    """Return (latest_rebased_event_id, latest_onto) if `to_candidate` is derived from `from_candidate`
+    by an unambiguous audited integration.rebased + candidate.implementation_identity_derived(kind=rebase) chain."""
+    rebased_edges: dict[str, list[tuple[str, str, str]]] = {}
+    derived_pairs: set[tuple[str, str]] = set()
+    for row in store.conn.execute(
+        "SELECT id, event_type, payload FROM audit_events WHERE event_type IN ('integration.rebased', 'candidate.implementation_identity_derived') ORDER BY rowid ASC"
+    ):
+        try:
+            payload = json.loads(row['payload'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or str(payload.get('task_id') or '') != task_id:
+            continue
+        to_sha = payload.get('candidate_sha')
+        src_sha = payload.get('from_candidate')
+        if not isinstance(to_sha, str) or not to_sha or not isinstance(src_sha, str) or not src_sha or to_sha == src_sha:
+            continue
+        if row['event_type'] == 'candidate.implementation_identity_derived':
+            if payload.get('kind') == 'rebase':
+                derived_pairs.add((to_sha, src_sha))
+        else:
+            onto = payload.get('onto')
+            if isinstance(onto, str) and onto:
+                rebased_edges.setdefault(to_sha, []).append((str(row['id']), src_sha, onto))
+    cur = to_candidate
+    seen: set[str] = {cur}
+    latest_event_id: str | None = None
+    latest_onto: str | None = None
+    for _ in range(32):
+        edges = rebased_edges.get(cur)
+        if not edges or len(edges) != 1:
+            raise OperationRefusal('operation_input_authorization_required')
+        ev_id, src_sha, onto = edges[0]
+        if (cur, src_sha) not in derived_pairs or src_sha in seen:
+            raise OperationRefusal('operation_input_authorization_required')
+        if latest_event_id is None:
+            latest_event_id, latest_onto = ev_id, onto
+        if src_sha == from_candidate:
+            return latest_event_id, latest_onto or onto
+        seen.add(src_sha)
+        cur = src_sha
+    raise OperationRefusal('operation_input_authorization_required')
+
+
+def _review_rebased_receipt(store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]) -> JsonObject:
+    from . import provider_operations as ledger
+    old = ledger._input(previous['inputs'])
+    if (
+        old.role != inputs.role
+        or old.candidate_sha == inputs.candidate_sha
+        or not old.candidate_sha
+        or not inputs.candidate_sha
+        or replace(old, candidate_sha=inputs.candidate_sha, authorization_digest=None) != replace(inputs, authorization_digest=None)
+    ):
+        raise OperationRefusal('operation_input_authorization_required')
+    _known_review_predecessor(previous, records)
+    rebased_event_id, onto = _audited_rebase_chain(store, inputs.task_id, old.candidate_sha, inputs.candidate_sha)
+    candidates = store.conn.execute(
+        'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
+        (inputs.task_id, inputs.candidate_sha),
+    ).fetchall()
+    if len(candidates) != 1 or candidates[0][0] != 1:
+        raise OperationRefusal('operation_candidate_unproven')
+    value: JsonObject = dict(
+        version=1,
+        reason=REBASED_REVIEW_REASON,
+        task_id=inputs.task_id,
+        role=inputs.role,
+        from_candidate=old.candidate_sha,
+        candidate_sha=inputs.candidate_sha,
+        onto=onto,
+        rebased_event_id=rebased_event_id,
+        predecessor_operation=previous['operation_digest'],
+        predecessor_intent=previous['digest'],
+        old_inputs_digest=ledger._digest(previous['inputs']),
+        new_inputs_digest=ledger._digest(ledger._raw_inputs(inputs)),
+        authority_digest=ledger._repair_authority(inputs),
+    )
+    value['receipt_digest'] = ledger._digest(value)
+    return value
+
+
 def authorize_review_repair(store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]) -> OperationInputs:
-    value = _review_repair_receipt(store, inputs, previous, records)
-    existing = [r for r in review_authorizations(store) if (r['implementation_intent'], r['role']) == (value['implementation_intent'], value['role'])]
+    try:
+        value = _review_repair_receipt(store, inputs, previous, records)
+        existing = [
+            r for r in review_authorizations(store)
+            if r.get('reason') == 'REVIEW_CANDIDATE_REPAIR'
+            and (r['implementation_intent'], r['role']) == (value['implementation_intent'], value['role'])
+        ]
+    except OperationRefusal as exc:
+        if str(exc) != 'operation_input_authorization_required':
+            raise
+        value = _review_rebased_receipt(store, inputs, previous, records)
+        existing = [
+            r for r in review_authorizations(store)
+            if r.get('reason') == REBASED_REVIEW_REASON
+            and (r['rebased_event_id'], r['role']) == (value['rebased_event_id'], value['role'])
+        ]
     if existing and existing != [value]:
         raise OperationRefusal('operation_authorization_conflict')
     if not existing:
@@ -479,6 +606,8 @@ def validate_review_transition(store: Store, value: JsonObject, records: list[Js
             before_time=receipt_time,
             expected_evidence_id=str(receipts[0]['predecessor_evidence_id']),
         )
+    elif receipts[0].get('reason') == REBASED_REVIEW_REASON:
+        expected = _review_rebased_receipt(store, current, previous[-1], prefix)
     else:
         expected = _review_repair_receipt(store, current, previous[-1], prefix)
     if receipts[0] != expected:

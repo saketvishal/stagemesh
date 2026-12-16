@@ -2099,7 +2099,9 @@ def _boundary_decision(
         if (
             binding is None
             or str(binding["digest"]) != contract_hash
-            or (binding["baseline_sha"] is not None and str(binding["baseline_sha"]) != baseline_sha)
+            or not _binding_baseline_matches_or_rebased(
+                store, project, task_id, candidate_sha, contract_hash, baseline_sha, binding,
+            )
         ):
             return _approval_block(
                 APPROVAL_BINDING_STALE, "candidate contract binding differs from the approved contract or baseline", NEXT_OBTAIN_APPROVAL
@@ -2175,6 +2177,79 @@ def _trusted_planning_actor(store: Store, event_type: str, task_id: str, artifac
         ):
             return str(execution["actor"])
     return None
+
+
+def _binding_baseline_matches_or_rebased(
+    store: Store,
+    project: Path,
+    task_id: str,
+    candidate_sha: str,
+    contract_hash: str,
+    approved_baseline: str,
+    binding: Mapping[str, object],
+) -> bool:
+    """Accept an exact baseline match or a StageMesh-audited integration.rebased chain anchored to
+    the approved (contract_hash, approved_baseline) whose rebased baseline is a Git descendant."""
+    current_baseline = binding["baseline_sha"]
+    if current_baseline is None or str(current_baseline) == approved_baseline:
+        return True
+    target_baseline = str(current_baseline)
+
+    rebased_edges: dict[str, list[tuple[str, str]]] = {}
+    derived_rebase_pairs: set[tuple[str, str]] = set()
+    for row in store.conn.execute(
+        "SELECT event_type, payload FROM audit_events WHERE event_type IN (?, ?) ORDER BY rowid ASC",
+        ("integration.rebased", _DERIVATION_EVENT),
+    ):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or str(payload.get("task_id") or "") != task_id:
+            continue
+        to_sha = payload.get("candidate_sha")
+        from_sha = payload.get("from_candidate")
+        if not isinstance(to_sha, str) or not to_sha or not isinstance(from_sha, str) or not from_sha or to_sha == from_sha:
+            continue
+        if row["event_type"] == _DERIVATION_EVENT:
+            if payload.get("kind") == "rebase":
+                derived_rebase_pairs.add((to_sha, from_sha))
+        else:
+            onto = payload.get("onto")
+            if isinstance(onto, str) and onto:
+                rebased_edges.setdefault(to_sha, []).append((from_sha, onto))
+
+    cur = candidate_sha
+    seen: set[str] = {cur}
+    for _ in range(_MAX_LINEAGE):
+        edges = rebased_edges.get(cur)
+        if not edges or len(edges) != 1:
+            return False
+        from_sha, onto = edges[0]
+        cur_binding = store.contract_binding(task_id, cur)
+        if (
+            cur_binding is None
+            or str(cur_binding["digest"]) != contract_hash
+            or str(cur_binding["baseline_sha"] or "") != onto
+            or (cur, from_sha) not in derived_rebase_pairs
+            or from_sha in seen
+        ):
+            return False
+        seen.add(from_sha)
+        prev_binding = store.contract_binding(task_id, from_sha)
+        if prev_binding is None or str(prev_binding["digest"]) != contract_hash:
+            return False
+        if prev_binding["baseline_sha"] is None or str(prev_binding["baseline_sha"]) == approved_baseline:
+            # Verify in Git that the approved baseline is an ancestor of the rebased baseline.
+            import subprocess
+            proc = subprocess.run(
+                ["git", "-C", str(project), "merge-base", "--is-ancestor", approved_baseline, target_baseline],
+                capture_output=True,
+                check=False,
+            )
+            return proc.returncode == 0
+        cur = from_sha
+    return False
 
 
 def _candidate_lineage(store: Store, task_id: str, candidate_sha: str) -> set[str] | None:
