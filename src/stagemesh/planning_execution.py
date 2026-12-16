@@ -1611,6 +1611,7 @@ def _require_same_provider_planning_distinct(
     other_receipt: dict[str, Any],
     current_adapter: RuntimeCommandAdapter,
     *,
+    current_role: str,
     allow_same_provider_models: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
     other_provider = str(other_receipt["provider"])
@@ -1622,8 +1623,9 @@ def _require_same_provider_planning_distinct(
             "planning_roles_not_independent",
             "same-provider planning independence is not authorized by project policy",
         )
-    from .provider_models import models_are_distinct
+    from .provider_models import canonical_model_id, models_are_distinct
 
+    other_role = "PLANNER" if current_role.upper() == "CHALLENGER" else "CHALLENGER"
     other_req = other_receipt.get("requested_model") if isinstance(other_receipt.get("requested_model"), str) else None
     other_eff = (
         other_receipt.get("verified_effective_model")
@@ -1632,19 +1634,37 @@ def _require_same_provider_planning_distinct(
     )
     current_req, current_eff = _last_planning_model_evidence.get()
     aliases = current_adapter.alias_map() if hasattr(current_adapter, "alias_map") else {}
-    auth_models: list[str] = list(getattr(current_adapter, "models", ()))
-    for _, role_entries in getattr(current_adapter, "role_models", ()):
-        auth_models.extend(role_entries)
+    models_for = getattr(current_adapter, "models_for_role", None)
+    current_allowed = tuple(models_for(current_role)) if callable(models_for) else tuple(getattr(current_adapter, "models", ()))
+    other_allowed = tuple(models_for(other_role)) if callable(models_for) else tuple(getattr(current_adapter, "models", ()))
+    combined_allowed = tuple(dict.fromkeys([*current_allowed, *other_allowed]))
+    if not current_allowed or not other_allowed or not combined_allowed:
+        raise PlanningExecutionError(
+            "planning_roles_not_independent",
+            "same-provider planning independence refused: no authorized role models",
+        )
     distinct, reason = models_are_distinct(
         other_req, other_eff, current_req, current_eff,
         aliases=aliases, require_verified_effective=True,
-        authorized_models=tuple(dict.fromkeys(auth_models)),
+        authorized_models=combined_allowed,
     )
     if not distinct:
         code = "effective_model_unverified" if reason == "effective_model_unverified" else "planning_roles_not_independent"
         raise PlanningExecutionError(
             code,
             f"same-provider planning independence refused: {reason}",
+        )
+    cur_norm = {canonical_model_id(m, aliases) for m in current_allowed}
+    oth_norm = {canonical_model_id(m, aliases) for m in other_allowed}
+    if (
+        canonical_model_id(current_eff, aliases) not in cur_norm
+        or canonical_model_id(other_eff, aliases) not in oth_norm
+        or (current_req is not None and canonical_model_id(current_req, aliases) not in cur_norm)
+        or (other_req is not None and canonical_model_id(other_req, aliases) not in oth_norm)
+    ):
+        raise PlanningExecutionError(
+            "planning_roles_not_independent",
+            "same-provider planning independence refused: model not authorized for role",
         )
     return other_eff, current_eff, "same_provider_distinct_verified_model"
 
@@ -1660,7 +1680,7 @@ def _freeze_planner_revision_with_independence(
     allow_same_provider_models: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     _require_same_provider_planning_distinct(
-        challenger, planner_adapter, allow_same_provider_models=allow_same_provider_models,
+        challenger, planner_adapter, current_role="PLANNER", allow_same_provider_models=allow_same_provider_models,
     )
     return _freeze_planner(payload, contract_hash, baseline_sha, project)
 
@@ -1677,7 +1697,7 @@ def _freeze_challenge_with_independence(
     planner_provider = str(planner["provider"])
     challenger_provider = challenger_adapter.name
     planner_model, challenger_model, independence_basis = _require_same_provider_planning_distinct(
-        planner, challenger_adapter, allow_same_provider_models=allow_same_provider_models,
+        planner, challenger_adapter, current_role="CHALLENGER", allow_same_provider_models=allow_same_provider_models,
     )
     return _freeze_challenge(
         payload,

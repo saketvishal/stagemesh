@@ -1267,9 +1267,12 @@ class ProviderPool:
         preferred_providers: tuple[str, ...] = (),
         prior_role_providers: tuple[str, ...] = (),
         prior_role_identities: tuple[dict[str, object], ...] = (),
+        review_role: str | None = None,
         project: Path | None = None,
     ) -> tuple[FallbackReviewAdapter | None, list[Verdict]]:
-        verdicts = self.evaluate(store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha)
+        verdicts = self.evaluate(
+            store, REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha, role=review_role,
+        )
         blocked_commands = set(excluded_command_digests)
         if self.require_independent and implementer and not blocked_commands:
             frozen = implementation_identity(store, task_id, candidate_sha)
@@ -1346,6 +1349,7 @@ class ProviderPool:
                         store,
                         REVIEW,
                         adapter,
+                        role=review_role,
                         exclude_models=tuple(exclude_for_adapter),
                     )
                     if is_same_impl and frozen_impl is not None:
@@ -1369,7 +1373,7 @@ class ProviderPool:
                     ]
                     priority_2.extend(variants)
                 else:
-                    variants = self.eligible_model_adapters(store, REVIEW, adapter)
+                    variants = self.eligible_model_adapters(store, REVIEW, adapter, role=review_role)
                     if blocked_commands:
                         variants = [
                             v for v in variants

@@ -1175,6 +1175,8 @@ class Reviewer:
                                 prior_role_kwargs["prior_role_providers"] = (str(normal["provider"]),)
                             if has_varkw or "prior_role_identities" in param_names:
                                 prior_role_kwargs["prior_role_identities"] = (normal,)
+                            if role == ROLE_ADVERSE and (has_varkw or "review_role" in param_names):
+                                prior_role_kwargs["review_role"] = "REVIEW_ADVERSE"
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
                             **_pool_project_context(selection_pool, project),

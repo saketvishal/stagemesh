@@ -379,10 +379,8 @@ def _model_usage_single_model(envelope: Mapping[str, object]) -> str | None:
     (model_key, stats), = raw.items()
     if not isinstance(model_key, str) or not isinstance(stats, dict) or not stats:
         return None
-    if not any(
-        key in stats and type(stats[key]) is int and stats[key] >= 0
-        for key in _MODEL_USAGE_COUNT_KEYS
-    ):
+    present_counts = [stats[key] for key in _MODEL_USAGE_COUNT_KEYS if key in stats]
+    if not present_counts or not all(type(v) is int and v >= 0 for v in present_counts) or not any(v > 0 for v in present_counts):
         return None
     return safe_model_id(model_key)
 
