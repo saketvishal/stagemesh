@@ -1806,3 +1806,128 @@ def test_governed_candidate_with_superseded_legacy_ancestor_keeps_ancestor_exclu
         # Superseded legacy candidate itself cannot be reviewed directly
         with pytest.raises(OperationRefusal, match="operation_review_identity_unverified"):
             require_independent_implementation_lineage(store, "task-legacy-lineage", legacy_sha, reviewer_cmd)
+
+
+def test_governed_candidate_repair_accepts_bounded_recovery_round_allowance(tmp_path: Path) -> None:
+    """A bounded recovery round (REPAIR_WORKTREE / SWITCH_PROVIDER) queued without a task_remediations
+    row must authorize CANDIDATE_REPAIR when backed by a preceding remediation.recovery_round event,
+    and fail closed when that round event is missing."""
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.provider_operations import (
+        OperationInputs,
+        OperationRefusal,
+        _history,
+        bind_process,
+        finish_attempt,
+        reserve_attempt,
+    )
+    from stagemesh.remediation_recovery import ROUND_EVENT
+    from stagemesh.review_identity import command_snapshot
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "providers": {"alpha": {"command": _cmd(stub_a)}},
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, _ = _create_task(store, project, "task-rec-round", baseline)
+        first_sha = "c" * 40
+        cmd = command_snapshot("alpha", ["alpha-cli"])
+
+        # Initial governed IMPLEMENT succeeds with first_sha
+        first_inputs = OperationInputs(
+            task_id="task-rec-round",
+            repository="acme/demo",
+            baseline_sha=baseline,
+            contract_digest=contract_hash,
+            workload_digest=None,
+            role="IMPLEMENT",
+            candidate_sha=None,
+            plan_digest=None,
+            challenge_digest=None,
+            approval_digest=None,
+        )
+        r1 = reserve_attempt(store, first_inputs, claim_id=None, command=cmd)
+        bind_process(store, r1, pid=100, process_create_time=10.0, boot_id="boot", executable=str(tmp_path / "a.exe"))
+        store.finish_execution(r1.execution_id, ExecutionStatus.SUCCEEDED, first_sha)
+        finish_attempt(store, r1, ExecutionStatus.SUCCEEDED, candidate_sha=first_sha)
+        store.add_candidate("task-rec-round", first_sha, "alpha", durable_handoff=True)
+
+        # Case 1: task.remediation_queued with recovery_round=1 but NO preceding remediation.recovery_round -> refused
+        bad_retry_id = store.add_audit_event(
+            "task.remediation_queued",
+            {
+                "task_id": "task-rec-round",
+                "candidate_sha": first_sha,
+                "stage": "REVIEW",
+                "finding_count": 1,
+                "recovery_round": 1,
+                "recovery_action": "REPAIR_WORKTREE",
+            },
+        )
+        claim1 = store.acquire_claim("task-rec-round", "worker-1", 60.0)
+        assert claim1 is not None
+        store.conn.execute(
+            "UPDATE retry_attempts SET state='CLAIMED', claim_id=? WHERE retry_event_id=?",
+            (claim1, bad_retry_id),
+        )
+        store.conn.commit()
+        repair_inputs = OperationInputs(
+            task_id="task-rec-round",
+            repository="acme/demo",
+            baseline_sha=baseline,
+            contract_digest=contract_hash,
+            workload_digest=None,
+            role="IMPLEMENT",
+            candidate_sha=first_sha,
+            plan_digest=None,
+            challenge_digest=None,
+            approval_digest=None,
+        )
+        with pytest.raises(OperationRefusal, match="operation_allowance_invalid"):
+            reserve_attempt(store, repair_inputs, claim_id=claim1, command=cmd)
+        store.conn.execute("UPDATE retry_attempts SET state='FAILED', claim_id=NULL WHERE retry_event_id=?", (bad_retry_id,))
+        store.release_claim(claim1)
+
+        # Case 2: Valid remediation.recovery_round followed by task.remediation_queued -> authorized & revalidates
+        store.add_audit_event(
+            ROUND_EVENT,
+            {
+                "task_id": "task-rec-round",
+                "candidate_sha": first_sha,
+                "stage": "REVIEW",
+                "action": "REPAIR_WORKTREE",
+                "cause": "remediation_exhausted",
+                "round": 1,
+            },
+        )
+        good_retry_id = store.add_audit_event(
+            "task.remediation_queued",
+            {
+                "task_id": "task-rec-round",
+                "candidate_sha": first_sha,
+                "stage": "REVIEW",
+                "finding_count": 1,
+                "recovery_round": 1,
+                "recovery_action": "REPAIR_WORKTREE",
+            },
+        )
+        claim2 = store.acquire_claim("task-rec-round", "worker-1", 60.0)
+        assert claim2 is not None
+        store.conn.execute(
+            "UPDATE retry_attempts SET state='CLAIMED', claim_id=? WHERE retry_event_id=?",
+            (claim2, good_retry_id),
+        )
+        store.conn.commit()
+        r2 = reserve_attempt(store, repair_inputs, claim_id=claim2, command=cmd)
+        assert r2.execution_id is not None
+        records = _history(store)
+        authorized_intents = [
+            row for row in records
+            if row["event"] == "intent"
+            and row["execution_id"] == r2.execution_id
+            and row["inputs"].get("authorization_digest") is not None
+        ]
+        assert len(authorized_intents) == 1
