@@ -2233,10 +2233,14 @@ def _authorized_candidate_repair_edges(
                     continue
                 allowance = receipt.get("allowance")
                 raw_inputs = {**op_inputs, "authorization_digest": None}
+                try:
+                    raw_digest = _digest(raw_inputs)
+                except (TypeError, ValueError):
+                    continue
                 if (
                     not isinstance(allowance, dict)
                     or allowance.get("candidate_sha") != op_inputs["candidate_sha"]
-                    or receipt.get("new_inputs_digest") != _digest(raw_inputs)
+                    or receipt.get("new_inputs_digest") != raw_digest
                 ):
                     continue
                 op_contract = op_inputs.get("contract_digest")
