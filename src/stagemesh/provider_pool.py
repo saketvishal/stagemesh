@@ -1220,47 +1220,6 @@ class ProviderPool:
                 return False, f"no review provider is available{suffix}. REVIEW pool: {describe_verdicts(review)}", impl, review
         return True, "", impl, review
 
-    def _has_independent_pair(
-        self,
-        store: Store,
-        implementers: list[RuntimeCommandAdapter],
-        reviewers: list[RuntimeCommandAdapter],
-    ) -> bool:
-        for i in implementers:
-            for r in reviewers:
-                if r.name.casefold() != i.name.casefold():
-                    if _distinct(r, i):
-                        return True
-                    continue
-                if self._model_routing_enabled():
-                    if not self.allow_same_provider_model_independence:
-                        continue
-                    aliases = r.alias_map() if hasattr(r, "alias_map") else {}
-                    i_models = self.eligible_model_adapters(store, IMPLEMENT, i)
-                    r_models = self.eligible_model_adapters(store, REVIEW, r)
-                    for im in i_models:
-                        i_req = im.requested_model_for("code") if hasattr(im, "requested_model_for") else None
-                        for rm in r_models:
-                            r_req = rm.requested_model_for("review") if hasattr(rm, "requested_model_for") else None
-                            if _distinct(rm, im):
-                                distinct, _ = models_are_distinct(
-                                    i_req, None, r_req, None, aliases=aliases, require_verified_effective=False,
-                                )
-                                if distinct:
-                                    return True
-                elif _distinct(r, i):
-                    i_req = i.requested_model_for("code") if hasattr(i, "requested_model_for") else None
-                    r_req = r.requested_model_for("review") if hasattr(r, "requested_model_for") else None
-                    if i_req and r_req:
-                        aliases = r.alias_map() if hasattr(r, "alias_map") else {}
-                        distinct, _ = models_are_distinct(
-                            i_req, None, r_req, None, aliases=aliases, require_verified_effective=False,
-                        )
-                        if not distinct:
-                            continue
-                    return True
-        return False
-
     def review_adapter(
         self, store: Store, task_id: str, candidate_sha: str, implementer: str | None,
         *, excluded_providers: tuple[str, ...] = (), excluded_command_digests: tuple[str, ...] = (),
