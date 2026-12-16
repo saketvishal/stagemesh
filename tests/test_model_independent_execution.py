@@ -1365,3 +1365,71 @@ def test_restore_completed_planning_skips_stale_spec_before_retirement(tmp_path:
         spec_path, _ = planning_artifact_paths(project, "task-stale-restore")
         fresh_spec = json.loads(spec_path.read_text(encoding="utf-8"))
         assert fresh_spec["baseline_sha"] == new_baseline
+
+
+def test_baseline_replan_allows_challenger_transition_after_failed_challenger_on_old_baseline(tmp_path: Path) -> None:
+    """When a challenger failed terminally on an old baseline and the task advances to a new baseline,
+    _baseline_proof must allow the new challenger to run against the new baseline's fresh plan
+    instead of raising planning_transition_predecessor_unproven."""
+    from stagemesh.spec_planning import planning_artifact_paths, planning_challenge_path
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    fail_flag = tmp_path / "fail_challenger.flag"
+    fail_flag.write_text("1", encoding="utf-8")
+    stub_b = tmp_path / "prov_b_toggle.py"
+    stub_b.write_text(
+        "import json, pathlib, sys\n"
+        f"flag = pathlib.Path({str(fail_flag)!r})\n"
+        "text = sys.stdin.read()\n"
+        "if flag.exists():\n"
+        "    print('not json output')\n"
+        "    sys.exit(0)\n"
+        "out = {'verdict': 'accept', 'findings': [], 'decision_requests': [], 'required_decisions': []}\n"
+        "print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "governance_profile": "governed-sdd",
+        "github": {"owner": "acme", "repo": "demo"},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "approval_authority": {
+                "version": 1,
+                "authority_id": "project-owner:acme/demo",
+                "approver_id": "github:tester",
+            },
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a)},
+            "beta": {"command": _cmd(stub_b)},
+        },
+    }
+    project, store, old_baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, contract_json = _create_task(store, project, "task-replan-fail-chal", old_baseline)
+        cfg = load_config(project, detect_remote=False)
+        with pytest.raises(PlanningExecutionError):
+            ensure_executed_planning(
+                store, project, "task-replan-fail-chal", contract_hash, contract_json, old_baseline, config=cfg,
+            )
+        # Challenger failed terminally on old_baseline; now heal challenger and advance baseline
+        fail_flag.unlink()
+        (project / "app.txt").write_text("VALUE=new_base_2\n", encoding="utf-8")
+        _git(project, "add", "app.txt")
+        _git(project, "commit", "-m", "advance baseline 2")
+        new_baseline = _git(project, "rev-parse", "HEAD")
+        store.conn.execute("UPDATE task_baselines SET baseline_sha=? WHERE task_id=?", (new_baseline, "task-replan-fail-chal"))
+        store.conn.execute("UPDATE task_contracts SET baseline_sha=? WHERE task_id=?", (new_baseline, "task-replan-fail-chal"))
+        store.conn.commit()
+
+        ensure_executed_planning(
+            store, project, "task-replan-fail-chal", contract_hash, contract_json, new_baseline, config=cfg,
+        )
+        spec_path, _ = planning_artifact_paths(project, "task-replan-fail-chal")
+        assert json.loads(spec_path.read_text(encoding="utf-8"))["baseline_sha"] == new_baseline
+        assert planning_challenge_path(project, "task-replan-fail-chal").is_file()

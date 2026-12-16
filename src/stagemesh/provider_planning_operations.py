@@ -811,7 +811,24 @@ def _baseline_proof(
     store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
 ) -> JsonObject:
     old = _input(previous["inputs"])
-    prior = _prior_result(store, previous, history)
+    if old.role == "PLANNER":
+        prior = _prior_result(store, previous, history)
+        artifact = prior.artifact_digest
+    else:
+        terminals = [
+            row
+            for row in history
+            if row["event"] == "terminal" and row["intent_digest"] == previous["digest"]
+        ]
+        if len(terminals) != 1 or terminals[0]["status"] not in (
+            ExecutionStatus.SUCCEEDED,
+            ExecutionStatus.FAILED,
+            "NOT_STARTED",
+        ):
+            raise OperationRefusal("planning_transition_predecessor_unproven")
+        if terminals[0]["status"] == ExecutionStatus.SUCCEEDED:
+            _prior_result(store, previous, history)
+        artifact = old.plan_digest
     stable_old = replace(
         old,
         baseline_sha=current.baseline_sha,
@@ -832,7 +849,6 @@ def _baseline_proof(
         raise OperationRefusal("planning_transition_authority_changed")
     if current.role == "PLANNER" and current.plan_digest is not None:
         raise OperationRefusal("planning_transition_authority_changed")
-    artifact = prior.artifact_digest if old.role == "PLANNER" else old.plan_digest
     expected = dict(
         task_id=current.task_id,
         artifact_digest=artifact,
