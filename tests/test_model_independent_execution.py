@@ -2665,6 +2665,14 @@ def test_adapter_effective_model_hooks_cannot_weaken_attestation(monkeypatch) ->
         for marker in ("model_not_found", "model_not_in_accessible_catalog", "defaulting to fallback model"):
             assert extract_verified_effective_model(telemetry, marker, provider="codex") is None
         assert "parser" not in inspect.signature(extract_verified_effective_model).parameters
+
+        # Case-distinct registrations never select each other's hooks; ambiguous folded names resolve to nothing.
+        entries["Acme_Case"] = {"name": "Acme_Case", "executable": "a1", "command": "a1 run", "parse_effective_model": plugin_parse}
+        entries["acme_case"] = {"name": "acme_case", "executable": "a2", "command": "a2 run", "parse_effective_model": raising_parse}
+        provider_catalog._provider_plugins.cache_clear()
+        assert provider_catalog.catalog_definition("Acme_Case").parse_effective_model is plugin_parse
+        assert provider_catalog.catalog_definition("acme_case").parse_effective_model is raising_parse
+        assert provider_catalog.catalog_definition("ACME_CASE") is None
     finally:
         provider_catalog._provider_plugins.cache_clear()
 
@@ -2956,3 +2964,17 @@ def test_composed_governed_lifecycle_end_to_end_with_controls(tmp_path: Path) ->
         )
         assert gate_ghost is not None and gate_ghost.allowed is False
         assert gate_ghost.reason == APPROVAL_BINDING_STALE
+
+        # Negative control on the exact-approved-baseline path: a derived rebase whose source has no binding.
+        ghost_same_child = "7" * 40
+        restarted.add_candidate(task_id, ghost_same_child, "alpha", durable_handoff=True)
+        restarted.bind_contract(task_id, ghost_same_child, baseline, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+        restarted.add_audit_event(
+            "candidate.implementation_identity_derived",
+            {"task_id": task_id, "kind": "rebase", "candidate_sha": ghost_same_child, "from_candidate": "6" * 40},
+        )
+        gate_same = check_accountable_approval(
+            restarted, project, task_id, BOUNDARY_INTEGRATION, candidate_sha=ghost_same_child, reviewers=("beta",),
+        )
+        assert gate_same is not None and gate_same.allowed is False
+        assert gate_same.reason == APPROVAL_BINDING_STALE

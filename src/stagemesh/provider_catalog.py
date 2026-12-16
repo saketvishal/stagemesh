@@ -311,14 +311,20 @@ def catalog_definitions() -> tuple[ProviderDefinition, ...]:
 
 
 def catalog_definition(name: str) -> ProviderDefinition | None:
-    """Return the registered bundled or plugin ProviderDefinition for ``name`` (case-insensitive)."""
-    normalized = name.strip().casefold()
-    if not normalized:
+    """Return the registered ProviderDefinition for ``name``.
+
+    An exact name match always wins. Otherwise a case-insensitive match is used only when it is
+    unambiguous, so case-distinct registrations can never select each other's adapter hooks.
+    """
+    if not isinstance(name, str) or not name.strip():
         return None
-    for item in catalog_definitions():
-        if item.name.casefold() == normalized:
+    definitions = catalog_definitions()
+    for item in definitions:
+        if item.name == name:
             return item
-    return None
+    folded = name.strip().casefold()
+    matches = [item for item in definitions if item.name.casefold() == folded]
+    return matches[0] if len(matches) == 1 else None
 
 
 def catalog_names() -> tuple[str, ...]:
