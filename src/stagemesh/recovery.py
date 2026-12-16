@@ -119,6 +119,46 @@ def _require_repairable(store: Store, task_id: str) -> Any:
     return task
 
 
+def _candidate_superseded(store: Store, task_id: str, sha: str) -> bool:
+    """Return True if *sha* or any rebase/cherry-pick ancestor was superseded by advance-baseline."""
+    superseded: set[str] = set()
+    for row in store.task_audit_events("task.baseline_advanced", task_id):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            for item in payload.get("superseded_candidates") or ():
+                if isinstance(item, str) and item:
+                    superseded.add(item)
+    if not superseded:
+        return False
+    if sha in superseded:
+        return True
+    parents: dict[str, set[str]] = {}
+    for row in store.task_audit_events("candidate.implementation_identity_derived", task_id):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            child = payload.get("candidate_sha")
+            parent = payload.get("from_candidate")
+            if isinstance(child, str) and isinstance(parent, str) and child and parent:
+                parents.setdefault(child, set()).add(parent)
+    seen: set[str] = set()
+    stack = [sha]
+    while stack:
+        current_sha = stack.pop()
+        if current_sha in seen:
+            continue
+        seen.add(current_sha)
+        if current_sha in superseded:
+            return True
+        stack.extend(parents.get(current_sha, ()))
+    return False
+
+
 def _resume_at_validate(store: Store, task_id: str, task: Any) -> dict[str, Any]:
     """After a repair: unblock a blocked task and, when a candidate is waiting in IMPLEMENT, send it to the appropriate stage."""
     changes: dict[str, Any] = {"unblocked": False, "stage_reset": False}
@@ -126,7 +166,11 @@ def _resume_at_validate(store: Store, task_id: str, task: Any) -> dict[str, Any]
         changes["unblocked"] = store.unblock_task(task_id)
     current = store.get_task(task_id)
     cand = store.latest_candidate(task_id)
-    if current["stage"] == Stage.IMPLEMENT and cand is not None:
+    if (
+        current["stage"] == Stage.IMPLEMENT
+        and cand is not None
+        and not _candidate_superseded(store, task_id, str(cand["sha"]))
+    ):
         sha = str(cand["sha"])
         bound = store.contract_binding(task_id, sha)
         digest = str(bound["digest"]) if bound is not None else None
@@ -156,34 +200,49 @@ def resume_task(
     current = store.get_task(task_id)
     cand = store.latest_candidate(task_id)
     advanced_to: Stage | None = None
+    advance_reason: str | None = None
     if cand is not None:
         sha = str(cand["sha"])
-        bound = store.contract_binding(task_id, sha)
-        digest = str(bound["digest"]) if bound is not None else None
         stage = Stage(current["stage"])
-        if digest and store.has_bound_evidence(task_id, sha, EvidenceKind.VALIDATION, digest, EvidenceStatus.PASSED):
-            review_passed = store.has_bound_evidence(
-                task_id, sha, EvidenceKind.REVIEW, digest, EvidenceStatus.PASSED
-            )
-            review_gate_passed = (
-                review_passed
-                and (
-                    adverse_policy is None
-                    or adverse_gate(store, task_id, sha, digest, adverse_policy).allowed
+        if _candidate_superseded(store, task_id, sha):
+            if stage in (Stage.VALIDATE, Stage.REVIEW):
+                store.advance_task(task_id, Stage.IMPLEMENT)
+                advanced_to = Stage.IMPLEMENT
+                advance_reason = "stage-specific resumption: candidate lineage was superseded by baseline advance; restart at IMPLEMENT"
+        else:
+            bound = store.contract_binding(task_id, sha)
+            digest = str(bound["digest"]) if bound is not None else None
+            if digest and store.has_bound_evidence(task_id, sha, EvidenceKind.VALIDATION, digest, EvidenceStatus.PASSED):
+                review_passed = store.has_bound_evidence(
+                    task_id, sha, EvidenceKind.REVIEW, digest, EvidenceStatus.PASSED
                 )
-            )
-            if review_gate_passed:
-                if stage in (Stage.IMPLEMENT, Stage.VALIDATE, Stage.REVIEW):
-                    store.advance_task(task_id, Stage.INTEGRATE)
-                    advanced_to = Stage.INTEGRATE
-            elif stage in (Stage.IMPLEMENT, Stage.VALIDATE):
-                store.advance_task(task_id, Stage.REVIEW)
-                advanced_to = Stage.REVIEW
-        elif stage == Stage.IMPLEMENT and cand["durable_handoff"]:
-            store.advance_task(task_id, Stage.VALIDATE)
-            advanced_to = Stage.VALIDATE
+                review_gate_passed = (
+                    review_passed
+                    and (
+                        adverse_policy is None
+                        or adverse_gate(store, task_id, sha, digest, adverse_policy).allowed
+                    )
+                )
+                if review_gate_passed:
+                    if stage in (Stage.IMPLEMENT, Stage.VALIDATE, Stage.REVIEW):
+                        store.advance_task(task_id, Stage.INTEGRATE)
+                        advanced_to = Stage.INTEGRATE
+                elif stage in (Stage.IMPLEMENT, Stage.VALIDATE):
+                    store.advance_task(task_id, Stage.REVIEW)
+                    advanced_to = Stage.REVIEW
+            elif stage == Stage.IMPLEMENT and cand["durable_handoff"]:
+                store.advance_task(task_id, Stage.VALIDATE)
+                advanced_to = Stage.VALIDATE
     if advanced_to is not None:
-        record_audit(store, "task.advance", {"task_id": task_id, "stage": advanced_to, "reason": f"stage-specific resumption: resume at {advanced_to}"})
+        record_audit(
+            store,
+            "task.advance",
+            {
+                "task_id": task_id,
+                "stage": advanced_to,
+                "reason": advance_reason or f"stage-specific resumption: resume at {advanced_to}",
+            },
+        )
     return {"unblocked": unblocked, "stage": store.get_task(task_id)["stage"]}
 
 

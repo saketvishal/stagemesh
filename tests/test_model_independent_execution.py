@@ -1656,3 +1656,60 @@ def test_contract_replan_ignores_pre_predecessor_archive_on_valid_replan(tmp_pat
         rebind_contract(store, project, "task-replan-history", force=True, reason="Second A to B")
         ensure_executed_planning(store, project, "task-replan-history", hash_b, json_b, baseline, config=cfg)
         assert json.loads(spec_path.read_text(encoding="utf-8"))["contract_hash"] == hash_b
+
+
+def test_rebind_and_resume_do_not_revive_baseline_superseded_candidates(tmp_path: Path) -> None:
+    """After advance_baseline supersedes prior candidates and resets a task to IMPLEMENT,
+    rebind_contract must NOT revive the superseded candidate into VALIDATE, and resume_task
+    must return a task whose candidate derives from a superseded candidate back to IMPLEMENT."""
+    from stagemesh.domain import Stage
+    from stagemesh.recovery import rebind_contract, resume_task
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "providers": {"alpha": {"command": _cmd(stub_a)}},
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        _create_task(store, project, "task-superseded", baseline)
+        old_sha = "1" * 40
+        derived_sha = "2" * 40
+        store.add_candidate("task-superseded", old_sha, "alpha", durable_handoff=True)
+        store.advance_task("task-superseded", Stage.IMPLEMENT)
+        store.add_audit_event(
+            "task.baseline_advanced",
+            {
+                "task_id": "task-superseded",
+                "old_baseline": "0" * 40,
+                "new_baseline": baseline,
+                "superseded_candidates": [old_sha],
+            },
+        )
+
+        # 1. rebind_contract must keep task in IMPLEMENT (must NOT revive old_sha into VALIDATE)
+        contract_path = project / ".stagemesh" / "contracts" / "task-superseded.json"
+        updated = json.loads(contract_path.read_text(encoding="utf-8"))
+        updated["objective"] = "Updated objective after baseline advance"
+        contract_path.write_text(json.dumps(updated), encoding="utf-8")
+        rebound = rebind_contract(store, project, "task-superseded", force=True, reason="refresh after baseline advance")
+        assert rebound["stage"] == Stage.IMPLEMENT
+        assert store.get_task("task-superseded")["stage"] == Stage.IMPLEMENT
+
+        # 2. If a derived candidate from old_sha ended up in REVIEW, resume_task must return it to IMPLEMENT
+        store.add_candidate("task-superseded", derived_sha, "alpha", durable_handoff=True)
+        store.add_audit_event(
+            "candidate.implementation_identity_derived",
+            {
+                "task_id": "task-superseded",
+                "from_candidate": old_sha,
+                "candidate_sha": derived_sha,
+                "kind": "rebase",
+                "command_digest": "3" * 64,
+            },
+        )
+        store.advance_task("task-superseded", Stage.REVIEW)
+        resumed = resume_task(store, "task-superseded")
+        assert resumed["stage"] == Stage.IMPLEMENT
+        assert store.get_task("task-superseded")["stage"] == Stage.IMPLEMENT
