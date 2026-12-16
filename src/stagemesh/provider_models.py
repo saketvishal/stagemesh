@@ -549,7 +549,9 @@ def _extract_codex_cli_header_model(stderr: str) -> tuple[str | None, bool]:
         stripped = lines[i].strip()
         if stripped in {"user", "codex", "assistant"}:
             break  # never parse anything from prompt or model transcript
-        if _CODEX_CLI_BANNER_RE.match(stripped) and i + 1 < len(lines) and lines[i + 1].strip() == _CODEX_CLI_DIVIDER:
+        if _CODEX_CLI_BANNER_RE.match(stripped):
+            if i + 1 >= len(lines) or lines[i + 1].strip() != _CODEX_CLI_DIVIDER:
+                return None, True
             saw_banner = True
             i += 2
             header_fields: dict[str, list[str]] = {}
