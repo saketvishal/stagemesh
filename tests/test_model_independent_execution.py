@@ -1720,3 +1720,89 @@ def test_rebind_and_resume_do_not_revive_baseline_superseded_candidates(tmp_path
         assert rebound_repair["stage"] == Stage.IMPLEMENT
         assert rebound_repair["stage_reset"] is True
         assert store.get_task("task-superseded")["stage"] == Stage.IMPLEMENT
+
+
+def test_governed_candidate_with_superseded_legacy_ancestor_keeps_ancestor_excluded(tmp_path: Path) -> None:
+    """A fresh governed candidate whose lineage passes through a pre-governed superseded ancestor
+    must remain reviewable by an independent provider while still excluding both the legacy ancestor
+    provider and the current governed implementer, and refusing review of the superseded candidate itself."""
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.provider_operations import (
+        OperationInputs,
+        OperationRefusal,
+        bind_process,
+        finish_attempt,
+        reserve_attempt,
+    )
+    from stagemesh.review_identity import (
+        command_snapshot,
+        record_implementation_identity,
+        require_independent_implementation_lineage,
+    )
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha"]},
+        "providers": {"alpha": {"command": _cmd(stub_a)}},
+    }
+    project, store, baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, _ = _create_task(store, project, "task-legacy-lineage", baseline)
+        legacy_sha = "a" * 40
+        fresh_sha = "b" * 40
+        legacy_cmd = command_snapshot("legacy", ["legacy-cli"])
+        fresh_cmd = command_snapshot("fresh", ["fresh-cli"])
+        reviewer_cmd = command_snapshot("independent", ["independent-cli"])
+
+        # 1. Pre-governed legacy execution (started well before governed IMPLEMENT began)
+        legacy_exec = store.start_execution(task_id="task-legacy-lineage", claim_id=None, kind=ExecutionKind.IMPLEMENTATION, actor="legacy")
+        store.conn.execute("UPDATE executions SET started_at=? WHERE id=?", (1000.0, legacy_exec))
+        store.conn.commit()
+        store.finish_execution(legacy_exec, ExecutionStatus.SUCCEEDED, legacy_sha)
+        store.add_candidate("task-legacy-lineage", legacy_sha, "legacy", durable_handoff=True)
+        record_implementation_identity(store, "task-legacy-lineage", legacy_sha, legacy_exec, legacy_cmd)
+
+        # 2. Audited baseline advance supersedes legacy_sha
+        store.add_audit_event(
+            "task.baseline_advanced",
+            {
+                "task_id": "task-legacy-lineage",
+                "old_baseline": "0" * 40,
+                "new_baseline": baseline,
+                "superseded_candidates": [legacy_sha],
+            },
+        )
+
+        # 3. Governed IMPLEMENT execution referencing legacy_sha as parent produces fresh_sha
+        inputs = OperationInputs(
+            task_id="task-legacy-lineage",
+            repository="acme/demo",
+            baseline_sha=baseline,
+            contract_digest=contract_hash,
+            workload_digest=None,
+            role="IMPLEMENT",
+            candidate_sha=legacy_sha,
+            plan_digest=None,
+            challenge_digest=None,
+            approval_digest=None,
+        )
+        receipt = reserve_attempt(store, inputs, claim_id=None, command=fresh_cmd)
+        bind_process(store, receipt, pid=1234, process_create_time=2000.0, boot_id="boot", executable=str(tmp_path / "fresh.exe"))
+        store.finish_execution(receipt.execution_id, ExecutionStatus.SUCCEEDED, fresh_sha)
+        finish_attempt(store, receipt, ExecutionStatus.SUCCEEDED, candidate_sha=fresh_sha)
+        store.add_candidate("task-legacy-lineage", fresh_sha, "fresh", durable_handoff=True)
+        record_implementation_identity(store, "task-legacy-lineage", fresh_sha, receipt.execution_id, fresh_cmd)
+
+        # Independent reviewer is allowed and BOTH legacy + fresh providers are recorded in lineage
+        proof = require_independent_implementation_lineage(store, "task-legacy-lineage", fresh_sha, reviewer_cmd)
+        assert proof["providers"] == ["fresh", "legacy"]
+
+        # Legacy contributor and fresh implementer are BOTH still excluded
+        for excluded in (legacy_cmd, fresh_cmd):
+            with pytest.raises(OperationRefusal, match="operation_review_not_independent"):
+                require_independent_implementation_lineage(store, "task-legacy-lineage", fresh_sha, excluded)
+
+        # Superseded legacy candidate itself cannot be reviewed directly
+        with pytest.raises(OperationRefusal, match="operation_review_identity_unverified"):
+            require_independent_implementation_lineage(store, "task-legacy-lineage", legacy_sha, reviewer_cmd)

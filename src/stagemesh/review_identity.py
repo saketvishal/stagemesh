@@ -180,9 +180,10 @@ def implementation_identity(store: Store, task_id: str, candidate_sha: str) -> d
 class _ImplementationLineage:
     """Project verified operation ancestry without inferring provider accounts."""
 
-    def __init__(self, store: Store, task: str):
+    def __init__(self, store: Store, task: str, *, root_candidate: str | None = None):
         from . import provider_operations as operations
         self.store, self.task, self.operations = store, task, operations
+        self.root_candidate = root_candidate
         self.history = operations._history(store)
         self.origins: dict[str, dict] = {}
         self.visiting: set[str] = set()
@@ -257,7 +258,7 @@ class _ImplementationLineage:
         matches = [row for row in self.history if row["event"] == "intent"
                    and row["execution_id"] == origin["execution_id"]]
         if not matches:
-            if self._has_governed_or_repair_history():
+            if self._has_governed_or_repair_history() and not self._is_superseded_legacy_origin(origin):
                 raise ValueError("incomplete governed implementation history")
             self.origins[origin["execution_id"]] = {
                 **origin, "provider": identity["provider"], "command_digest": identity["command_digest"],
@@ -310,6 +311,36 @@ class _ImplementationLineage:
             {key: value for key, value in proof.items() if key != "receipt_digest"}
         ):
             raise ValueError("invalid implementation executable qualification digest")
+
+    def _is_superseded_legacy_origin(self, origin: dict) -> bool:
+        """Allow a pre-governed ancestor explicitly superseded by advance-baseline while keeping it in origins."""
+        from .recovery import _candidate_superseded
+
+        sha = origin.get("candidate_sha")
+        execution_id = origin.get("execution_id")
+        if not isinstance(sha, str) or not isinstance(execution_id, str):
+            return False
+        if self.root_candidate is None or _candidate_superseded(self.store, self.task, self.root_candidate):
+            return False
+        if not _candidate_superseded(self.store, self.task, sha):
+            return False
+        gov_row = self.store.conn.execute(
+            "SELECT MIN(created_at) AS earliest FROM audit_events "
+            "WHERE event_type=? "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.event')='intent' "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.inputs.role')='IMPLEMENT'",
+            (self.operations.EVENT, self.task),
+        ).fetchone()
+        if gov_row is None or gov_row["earliest"] is None:
+            return False
+        exec_row = self.store.conn.execute(
+            "SELECT started_at FROM executions WHERE id=? AND task_id=?",
+            (execution_id, self.task),
+        ).fetchone()
+        if exec_row is None or exec_row["started_at"] is None:
+            return False
+        return float(exec_row["started_at"]) < float(gov_row["earliest"])
 
     def _has_governed_or_repair_history(self) -> bool:
         if any(row["event"] == "intent" and row["task_id"] == self.task
@@ -407,7 +438,7 @@ def require_independent_implementation_lineage(
     try:
         if not valid_command_snapshot(reviewer):
             raise ValueError("invalid reviewer")
-        lineage = _ImplementationLineage(store, task)
+        lineage = _ImplementationLineage(store, task, root_candidate=candidate)
         identity = lineage.candidate(candidate)
         origins = sorted(lineage.origins.values(), key=lambda row: row["execution_id"])
         providers = sorted({row["provider"].casefold() for row in origins})

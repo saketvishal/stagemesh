@@ -431,6 +431,10 @@ def _current_delivery_inputs(store: Store, project: object, task: str, role: str
     plan, challenge, approval = _implementation_planning(store, project, task, str(baseline), str(bound.digest),
         boundary='task_pickup')  # Collect authority; reservation verifies the actual selected actor.
     candidate = store.latest_candidate(task)
+    if candidate is not None:
+        from .recovery import _candidate_superseded
+        if _candidate_superseded(store, task, str(candidate['sha'])):
+            candidate = None
     result = OperationInputs(task, f'{config.github.owner}/{config.github.repo}'.casefold(), str(baseline), str(bound.digest),
         None if workload is None else _digest({'task_id': task, **workload}), role,
         None if candidate is None else str(candidate['sha']), plan, challenge, approval)
