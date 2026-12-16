@@ -128,9 +128,11 @@ def _candidate_superseded(store: Store, task_id: str, sha: str) -> bool:
         except (TypeError, ValueError):
             continue
         if isinstance(payload, dict):
-            for item in payload.get("superseded_candidates") or ():
-                if isinstance(item, str) and item:
-                    superseded.add(item)
+            items = payload.get("superseded_candidates")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str) and item:
+                        superseded.add(item)
     if not superseded:
         return False
     if sha in superseded:
@@ -194,17 +196,20 @@ def resume_task(
 ) -> dict[str, Any]:
     """Resume a stuck or blocked task at the earliest incomplete stage warranted by its candidate and bound evidence."""
     task = _require_repairable(store, task_id)
+    cand = store.latest_candidate(task_id)
+    superseded_cand = cand is not None and _candidate_superseded(store, task_id, str(cand["sha"]))
+    if superseded_cand and Stage(task["stage"]) == Stage.INTEGRATE:
+        return {"unblocked": False, "stage": task["stage"]}
     unblocked = False
     if task["status"] == TaskStatus.BLOCKED:
         unblocked = store.unblock_task(task_id)
     current = store.get_task(task_id)
-    cand = store.latest_candidate(task_id)
     advanced_to: Stage | None = None
     advance_reason: str | None = None
     if cand is not None:
         sha = str(cand["sha"])
         stage = Stage(current["stage"])
-        if _candidate_superseded(store, task_id, sha):
+        if superseded_cand:
             if stage in (Stage.VALIDATE, Stage.REVIEW):
                 store.advance_task(task_id, Stage.IMPLEMENT)
                 advanced_to = Stage.IMPLEMENT
