@@ -241,26 +241,49 @@ def _is_nontrivial_assert(node: ast.Assert) -> bool:
     return True
 
 
-def _stmt_has_meaningful_assertion(stmt: ast.stmt) -> bool:
-    for child in ast.walk(stmt):
-        if isinstance(child, ast.Assert) and _is_nontrivial_assert(child):
+def _stmts_have_meaningful_assertion(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Return):
+            return False
+        if isinstance(stmt, ast.Raise):
+            return False
+        if _stmt_directly_asserts(stmt):
             return True
-        if isinstance(child, ast.Call):
-            name = _call_name(child)
-            if name in _ASSERT_CALL_NAMES or name.startswith(("_assert", "assert_")):
+        if _compound_has_assertion(stmt):
+            return True
+    return False
+
+
+def _stmt_directly_asserts(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Assert):
+        return _is_nontrivial_assert(stmt)
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        name = _call_name(stmt.value)
+        return name in _ASSERT_CALL_NAMES or name.startswith(("_assert", "assert_"))
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            if isinstance(item.context_expr, ast.Call) and _call_name(item.context_expr) in _ASSERT_CALL_NAMES:
                 return True
     return False
 
 
-def _body_has_meaningful_assertion(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    for stmt in func.body:
-        if isinstance(stmt, ast.Return):
-            return False
-        if _stmt_has_meaningful_assertion(stmt):
-            return True
-        if isinstance(stmt, ast.Raise):
-            return False
+def _compound_has_assertion(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        return _stmts_have_meaningful_assertion(stmt.body) or _stmts_have_meaningful_assertion(stmt.orelse)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _stmts_have_meaningful_assertion(stmt.body)
+    if isinstance(stmt, ast.Try):
+        return (
+            _stmts_have_meaningful_assertion(stmt.body)
+            or any(_stmts_have_meaningful_assertion(h.body) for h in stmt.handlers)
+            or _stmts_have_meaningful_assertion(stmt.orelse)
+            or _stmts_have_meaningful_assertion(stmt.finalbody)
+        )
     return False
+
+
+def _body_has_meaningful_assertion(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return _stmts_have_meaningful_assertion(func.body)
 
 
 def _body_calls_skip(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -317,11 +340,27 @@ def _job_block(text: str, job_name: str) -> str | None:
     return tail[: match.start()] if match is not None else tail
 
 
-def _job_executes_quality_gate(job_text: str) -> bool:
-    for line in job_text.splitlines():
-        if _QUALITY_GATE_RUN_RE.match(line):
+def _job_steps(job_text: str) -> list[str]:
+    steps_idx = job_text.find("\n    steps:\n")
+    if steps_idx < 0:
+        return []
+    body = job_text[steps_idx + len("\n    steps:\n") :]
+    parts = re.split(r"(?m)^(?=      - )", body)
+    return [part for part in parts if part.startswith("      - ")]
+
+
+def _step_unconditionally_executes_quality_gate(step_text: str) -> bool:
+    lines = step_text.splitlines()
+    if any(re.match(r"^\s*(?:-\s+)?if\s*:", line) for line in lines):
+        return False
+    for line in lines:
+        if re.match(r"^\s*(?:-\s+)?run\s*:", line) and _QUALITY_GATE_RUN_RE.match(line):
             return True
     return False
+
+
+def _job_executes_quality_gate(job_text: str) -> bool:
+    return any(_step_unconditionally_executes_quality_gate(step) for step in _job_steps(job_text))
 
 
 def _check_ci_workflow_preservation(repo_root: Path) -> list[str]:

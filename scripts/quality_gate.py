@@ -241,11 +241,21 @@ def _dead_code_checks(changes: ChangeSet, confidence: int) -> list[dict[str, obj
     ]
 
 
+def _head_matches_checkout(changes: ChangeSet) -> bool:
+    parents = _git("rev-list", "--parents", "-n", "1", "HEAD").split()
+    if not parents:
+        return False
+    checked_out = parents[0]
+    if changes.head == checked_out:
+        return True
+    # GitHub pull_request checkouts use a synthetic merge commit whose parents include PR head and base.
+    return len(parents) >= 3 and changes.head in parents[1:] and (changes.base is None or changes.base in parents[1:])
+
+
 def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
-    checked_out = _git("rev-parse", "HEAD")
-    if changes.head != checked_out:
+    if not _head_matches_checkout(changes):
         raise QualityGateFailure(
-            f"capability preservation requires checked-out HEAD ({checked_out}) to match requested head ({changes.head})"
+            f"capability preservation requires checked-out HEAD to match requested head ({changes.head})"
         )
     candidate_path = ROOT / CAPABILITIES_PATH
     if not candidate_path.is_file():

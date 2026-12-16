@@ -136,6 +136,15 @@ def test_negative_control_missing_noop_trivial_or_skipped_test_is_refused(tmp_pa
     with pytest.raises(CapabilityPreservationError, match="appears to be a no-op"):
         verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
 
+    # 3b. Unreachable assertion after return inside a compound statement
+    (root / "tests" / "test_sample.py").write_text(
+        "def test_positive_feature() -> None:\n    if True:\n        return\n        assert 1 + 1 == 2\n\n"
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CapabilityPreservationError, match="appears to be a no-op"):
+        verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
+
     # 4. Module-level pytestmark skip
     (root / "tests" / "test_sample.py").write_text(
         "import pytest\npytestmark = pytest.mark.skip(reason='disabled')\n\n"
@@ -200,6 +209,17 @@ def test_negative_control_self_authorized_retirement_echo_ci_and_strict_json(tmp
         "  attribution:\n    runs-on: ubuntu-latest\n"
         "  windows:\n    runs-on: windows-latest\n    steps:\n      - run: echo python scripts/quality_gate.py --mode ci\n"
         "  linux:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo python scripts/quality_gate.py --mode ci\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CapabilityPreservationError, match="does not execute scripts/quality_gate.py --mode ci"):
+        verify_capability_preservation(root, base_registry=base, candidate_registry=base)
+
+    # Conditional `if: ${{ false }}` step must fail closed
+    (root / ".github" / "workflows" / "ci.yml").write_text(
+        "name: CI\njobs:\n"
+        "  attribution:\n    runs-on: ubuntu-latest\n"
+        "  windows:\n    runs-on: windows-latest\n    steps:\n      - if: ${{ false }}\n        run: python scripts/quality_gate.py --mode ci\n"
+        "  linux:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python scripts/quality_gate.py --mode ci\n",
         encoding="utf-8",
     )
     with pytest.raises(CapabilityPreservationError, match="does not execute scripts/quality_gate.py --mode ci"):
