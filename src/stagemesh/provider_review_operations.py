@@ -244,7 +244,7 @@ def _matching_unmodeled_normal_evidence(
         raise OperationRefusal('operation_input_authorization_required')
     rows = store.conn.execute(
         "SELECT id, payload, created_at FROM evidence "
-        "WHERE task_id=? AND candidate_sha=? AND kind='REVIEW' ORDER BY rowid ASC",
+        "WHERE task_id=? AND candidate_sha=? AND kind='REVIEW' AND status='PASSED' ORDER BY rowid ASC",
         (task_id, candidate_sha),
     ).fetchall()
     matched_id: str | None = None
@@ -294,11 +294,14 @@ def _review_model_refresh_receipt(
     ):
         raise OperationRefusal('operation_input_authorization_required')
     prev_cmd = previous.get('command')
+    cmd_aliases = set(command.get('alias_digests') or ()) if isinstance(command, dict) else set()
+    prev_aliases = set(prev_cmd.get('alias_digests') or ()) if isinstance(prev_cmd, dict) else set()
     if (
         not isinstance(command, dict)
         or not isinstance(prev_cmd, dict)
         or not ledger._text(command.get('command_digest'))
-        or command.get('command_digest') in set(prev_cmd.get('alias_digests') or ())
+        or not cmd_aliases
+        or bool(cmd_aliases & prev_aliases)
     ):
         raise OperationRefusal('operation_input_authorization_required')
     _known_review_predecessor(previous, records)
@@ -353,7 +356,8 @@ def authorize_review_model_refresh(
     from .config import load_config
     if not load_config(scope.project, detect_remote=False).allow_same_provider_model_independence:
         raise OperationRefusal('operation_input_authorization_required')
-    value = _review_model_refresh_receipt(store, inputs, previous, records, command=command)
+    now = time.time()
+    value = _review_model_refresh_receipt(store, inputs, previous, records, command=command, before_time=now)
     existing = [
         r for r in review_authorizations(store)
         if r.get('reason') == MODEL_REFRESH_REASON
@@ -364,7 +368,7 @@ def authorize_review_model_refresh(
     if not existing:
         store.conn.execute(
             'INSERT INTO audit_events VALUES (?,?,?,?)',
-            (str(uuid.uuid4()), REPAIR_EVENT, json.dumps(value, sort_keys=True), time.time()),
+            (str(uuid.uuid4()), REPAIR_EVENT, json.dumps(value, sort_keys=True), now),
         )
     return replace(inputs, authorization_digest=str(value['receipt_digest']))
 

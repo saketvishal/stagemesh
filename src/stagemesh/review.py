@@ -1162,6 +1162,9 @@ class Reviewer:
         verdicts = selection_pool.evaluate(
             store, Stage.REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha, role="REVIEW_ADVERSE",
         )
+        normal_verdicts = selection_pool.evaluate(
+            store, Stage.REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha, role="REVIEW",
+        )
         impl_commands = set(frozen_implementer.get("alias_digests") or ())
         both_commands = impl_commands | set(normal.get("alias_digests") or ())
         authority_project = project if project is not None else getattr(selection_pool, "project", None)
@@ -1185,6 +1188,7 @@ class Reviewer:
             for v in verdicts
             if v.eligible and v.provider in getattr(selection_pool, "adapters", {})
         ]
+        adverse_eligible_names = {ad.name.casefold() for ad in eligible_adapters}
         # Priority 1: if any cross-provider ADVERSE reviewer is eligible, reuse historic NORMAL and proceed to ADVERSE.
         for ad in eligible_adapters:
             if normal_provider and _same_provider(ad.name, normal_provider):
@@ -1195,21 +1199,31 @@ class Reviewer:
                 return None
 
         # Priority 2: refresh NORMAL only if a provider independent of the implementer can execute both
-        # REVIEW_NORMAL and REVIEW_ADVERSE with proven distinct canonical models. Exclude any NORMAL
-        # variant that would consume the provider's sole ADVERSE model.
+        # REVIEW and REVIEW_ADVERSE with proven distinct canonical models. Exclude any REVIEW variant
+        # across all REVIEW-eligible providers (including REVIEW-only providers) that would not leave
+        # a distinct REVIEW_ADVERSE model available on that same provider.
+        normal_eligible_adapters = [
+            selection_pool.adapters[v.provider]
+            for v in normal_verdicts
+            if v.eligible and v.provider in getattr(selection_pool, "adapters", {})
+        ]
         can_refresh = False
         excluded_for_refresh: set[str] = set()
-        for ad in eligible_adapters:
+        for ad in normal_eligible_adapters:
             if implementer and _same_provider(ad.name, implementer):
                 continue
             aliases = ad.alias_map() if hasattr(ad, "alias_map") else {}
             normal_variants = _usable_variants(ad, "REVIEW", impl_commands)
-            adverse_models = {
-                canonical_model_id(req, aliases)
-                for var in _usable_variants(ad, "REVIEW_ADVERSE", impl_commands)
-                for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
-                if isinstance(req, str) and req.strip()
-            }
+            adverse_models = (
+                {
+                    canonical_model_id(req, aliases)
+                    for var in _usable_variants(ad, "REVIEW_ADVERSE", impl_commands)
+                    for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
+                    if isinstance(req, str) and req.strip()
+                }
+                if ad.name.casefold() in adverse_eligible_names
+                else set()
+            )
             for var in normal_variants:
                 req = var.requested_model_for("review") if hasattr(var, "requested_model_for") else None
                 if not isinstance(req, str) or not req.strip():
