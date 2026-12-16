@@ -816,7 +816,12 @@ def _prior_result(store: Store, intent: JsonObject, history: list[JsonObject]) -
 
 
 def _baseline_proof(
-    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+    store: Store,
+    current: OperationInputs,
+    previous: JsonObject,
+    history: list[JsonObject],
+    *,
+    upper_rowid: int | None = None,
 ) -> JsonObject:
     old = _input(previous["inputs"])
     if old.role == "PLANNER":
@@ -875,46 +880,57 @@ def _baseline_proof(
     if prev_row is None:
         raise OperationRefusal("planning_transition_predecessor_unproven")
     prev_rowid = int(prev_row["rowid"])
-    matches = [
-        row
-        for row in store.conn.execute(
+    rebind_id: str | None = None
+    archive_after = prev_rowid
+    if old.contract_digest != current.contract_digest:
+        if upper_rowid is None:
+            rebind_rows = store.conn.execute(
+                "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+                "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+                "AND rowid > ? ORDER BY rowid ASC",
+                ("task.contract_rebound", current.task_id, prev_rowid),
+            ).fetchall()
+        else:
+            rebind_rows = store.conn.execute(
+                "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+                "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+                "AND rowid > ? AND rowid < ? ORDER BY rowid ASC",
+                ("task.contract_rebound", current.task_id, prev_rowid, upper_rowid),
+            ).fetchall()
+        expected_new = current.contract_digest
+        for row in reversed(rebind_rows):
+            payload = json.loads(row["payload"], object_pairs_hook=_unique)
+            if payload.get("new_digest") != expected_new:
+                break
+            expected_new = payload.get("old_digest")
+            if expected_new == old.contract_digest:
+                rebind_id = str(rebind_rows[-1]["id"])
+                archive_after = int(rebind_rows[-1]["rowid"])
+                break
+        if rebind_id is None:
+            raise OperationRefusal("planning_transition_authority_changed")
+    if upper_rowid is None:
+        archive_rows = store.conn.execute(
             "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
             "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
             "AND rowid > ? ORDER BY rowid ASC",
-            ("planning.stale_spec_archived", current.task_id, prev_rowid),
+            ("planning.stale_spec_archived", current.task_id, archive_after),
         ).fetchall()
+    else:
+        archive_rows = store.conn.execute(
+            "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND rowid > ? AND rowid < ? ORDER BY rowid ASC",
+            ("planning.stale_spec_archived", current.task_id, archive_after, upper_rowid),
+        ).fetchall()
+    matches = [
+        row
+        for row in archive_rows
         if json.loads(row["payload"], object_pairs_hook=_unique) == expected
     ]
     if not matches:
         raise OperationRefusal("planning_transition_archive_missing")
-    archive_id: str | None = None
-    rebind_id: str | None = None
-    if old.contract_digest != current.contract_digest:
-        for match in matches:
-            rebind_rows = store.conn.execute(
-                "SELECT id, payload FROM audit_events WHERE event_type=? "
-                "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
-                "AND rowid > ? AND rowid < ? ORDER BY rowid ASC",
-                ("task.contract_rebound", current.task_id, prev_rowid, int(match["rowid"])),
-            ).fetchall()
-            expected_new = current.contract_digest
-            matched_rebind: str | None = None
-            for row in reversed(rebind_rows):
-                payload = json.loads(row["payload"], object_pairs_hook=_unique)
-                if payload.get("new_digest") != expected_new:
-                    break
-                expected_new = payload.get("old_digest")
-                if expected_new == old.contract_digest:
-                    matched_rebind = str(rebind_rows[-1]["id"])
-                    break
-            if matched_rebind is not None:
-                archive_id = str(match["id"])
-                rebind_id = matched_rebind
-                break
-        if archive_id is None or rebind_id is None:
-            raise OperationRefusal("planning_transition_authority_changed")
-    else:
-        archive_id = str(matches[0]["id"])
+    archive_id = str(matches[0]["id"])
     proof: JsonObject = dict(archive_id=archive_id, archive_digest=_digest(expected))
     if rebind_id is not None:
         proof["contract_rebind_id"] = rebind_id
@@ -936,12 +952,17 @@ def _baseline_proof(
 
 
 def _transition_payload(
-    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+    store: Store,
+    current: OperationInputs,
+    previous: JsonObject,
+    history: list[JsonObject],
+    *,
+    upper_rowid: int | None = None,
 ) -> JsonObject:
     old = _input(previous["inputs"])
     if old.baseline_sha != current.baseline_sha or old.contract_digest != current.contract_digest:
         reason = "BASELINE_REPLAN" if old.baseline_sha != current.baseline_sha else "CONTRACT_REPLAN"
-        proof = _baseline_proof(store, current, previous, history)
+        proof = _baseline_proof(store, current, previous, history, upper_rowid=upper_rowid)
     elif current.role == "CHALLENGER" and current.challenge_digest is not None:
         reason, proof = "MIGRATE_PROTOCOL3", _migration_proof(store, current, previous, history)
     else:
@@ -1192,8 +1213,18 @@ def validate_planning_transition(
         for row in history
         if row["event"] == "intent" and _input(row["inputs"]).scope == current.scope
     ]
-    expected = (_transition_payload(store, current, predecessors[-1], history) if predecessors
-                else _initial_transition_payload(store, current, history))
+    auth_row = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.receipt_digest')=? "
+        "ORDER BY rowid ASC LIMIT 1",
+        (AUTH_EVENT, str(current.authorization_digest)),
+    ).fetchone()
+    upper_rowid = int(auth_row["rowid"]) if auth_row is not None else None
+    expected = (
+        _transition_payload(store, current, predecessors[-1], history, upper_rowid=upper_rowid)
+        if predecessors
+        else _initial_transition_payload(store, current, history)
+    )
     if expected != matches[0]:
         raise OperationRefusal("planning_authorization_invalid")
     if not predecessors and current.role == "CHALLENGER":

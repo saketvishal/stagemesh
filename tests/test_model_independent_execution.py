@@ -1556,7 +1556,28 @@ def test_contract_replan_rejects_unaudited_change_after_historical_reversal(tmp_
         # Plan on A
         ensure_executed_planning(store, project, "task-replan-tamper", hash_a, json_a, baseline, config=cfg)
 
-        # Now simulate an UNAUDITED switch back to B (no new task.contract_rebound event)
+        # Audited A->B + stale archive, then audited reversal B->A (without issuing a receipt on B)
+        from stagemesh.spec_planning import freeze_planning_spec, planning_artifact_paths
+
+        spec_path, _ = planning_artifact_paths(project, "task-replan-tamper")
+        prior_spec_digest = freeze_planning_spec(json.loads(spec_path.read_text(encoding="utf-8"))).digest
+        contract_path.write_text(json.dumps(contract_b), encoding="utf-8")
+        rebind_contract(store, project, "task-replan-tamper", force=True, reason="Post-plan A to B")
+        store.add_audit_event(
+            "planning.stale_spec_archived",
+            {
+                "task_id": "task-replan-tamper",
+                "artifact_digest": prior_spec_digest,
+                "old_baseline": baseline,
+                "new_baseline": baseline,
+                "old_contract_digest": hash_a,
+                "new_contract_digest": hash_b,
+            },
+        )
+        contract_path.write_text(json.dumps(original_contract), encoding="utf-8")
+        rebind_contract(store, project, "task-replan-tamper", force=True, reason="Post-plan B to A reversal")
+
+        # Now simulate an UNAUDITED switch back to B (no new task.contract_rebound event after reversal)
         contract_path.write_text(json.dumps(contract_b), encoding="utf-8")
         store.conn.execute(
             "UPDATE task_contracts SET digest=?, canonical_json=? WHERE task_id=?",
