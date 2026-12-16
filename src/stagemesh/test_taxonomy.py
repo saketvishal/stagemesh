@@ -357,7 +357,7 @@ FILE_TIER_MAP: dict[str, TestTier] = {
     "tests/test_provider_cooldown.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_provider_pause.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_provider_pool.py": TestTier.INTEGRATION_PROCESS,
-    "tests/test_capability_preservation.py": TestTier.PURE_UNIT,
+    "tests/test_capability_preservation.py": TestTier.COMPONENT_CONTRACT,
     "tests/test_quality_gate.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_quota_live_retry.py": TestTier.INTEGRATION_PROCESS,
     "tests/test_reattribution.py": TestTier.INTEGRATION_PROCESS,
