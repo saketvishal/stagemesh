@@ -639,6 +639,8 @@ def _repair_allowance(store: Store, inputs: OperationInputs, claim_id: str | Non
         event = _repair_event(store, allowance)
         allowance['queue_digest'] = _digest(event)
     elif len(rows) == 0:
+        if not _text(claim_id):
+            raise OperationRefusal('operation_input_authorization_required')
         retries = store.conn.execute(
             "SELECT * FROM retry_attempts WHERE task_id=? AND claim_id=? AND kind='remediation' AND state='CLAIMED'",
             (inputs.task_id, claim_id),
@@ -656,7 +658,7 @@ def _repair_allowance(store: Store, inputs: OperationInputs, claim_id: str | Non
         if not isinstance(raw_event, dict) or raw_event.get('candidate_sha') != inputs.candidate_sha:
             raise OperationRefusal('operation_input_authorization_required')
         allowance = {
-            'id': f'recovery-round:{retry_event_id}',
+            'id': '',
             'task_id': inputs.task_id,
             'stage': raw_event.get('stage'),
             'candidate_sha': inputs.candidate_sha,
@@ -664,7 +666,8 @@ def _repair_allowance(store: Store, inputs: OperationInputs, claim_id: str | Non
             'recovery_action': raw_event.get('recovery_action'),
             'retry_event_id': retry_event_id,
         }
-        event = _recovery_repair_event(store, allowance)
+        event, round_event_id = _recovery_repair_event(store, allowance, require_id=False)
+        allowance['id'] = f'recovery-round:{round_event_id}'
         allowance['queue_digest'] = _digest(event)
     else:
         raise OperationRefusal('operation_input_authorization_required')
@@ -686,11 +689,11 @@ def _repair_event(store: Store, allowance: JsonObject) -> JsonObject:
     return value
 
 
-def _recovery_repair_event(store: Store, allowance: JsonObject) -> JsonObject:
+def _recovery_repair_event(store: Store, allowance: JsonObject, *, require_id: bool = True) -> tuple[JsonObject, str]:
     from .remediation_recovery import MAX_EXHAUSTION_ROUNDS, ROUND_EVENT
 
     retry_event_id = allowance.get('retry_event_id')
-    if not _text(retry_event_id) or allowance.get('id') != f'recovery-round:{retry_event_id}':
+    if not _text(retry_event_id):
         raise OperationRefusal('operation_allowance_invalid')
     row = store.conn.execute(
         "SELECT rowid, payload FROM audit_events WHERE id=? AND event_type='task.remediation_queued'",
@@ -712,23 +715,29 @@ def _recovery_repair_event(store: Store, allowance: JsonObject) -> JsonObject:
     if value.get('stage') not in {'VALIDATE', 'REVIEW', 'INTEGRATE'}:
         raise OperationRefusal('operation_allowance_invalid')
     round_rows = store.conn.execute(
-        "SELECT payload FROM audit_events WHERE event_type=? "
+        "SELECT id, payload FROM audit_events WHERE event_type=? "
         "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
-        "AND rowid < ?",
+        "AND rowid < ? ORDER BY rowid DESC",
         (ROUND_EVENT, allowance['task_id'], int(row['rowid'])),
     ).fetchall()
-    matched_round = any(
-        isinstance(parsed := json.loads(r['payload'], object_pairs_hook=_unique), dict)
-        and parsed.get('task_id') == allowance['task_id']
-        and parsed.get('candidate_sha') == allowance['candidate_sha']
-        and parsed.get('stage') == allowance['stage']
-        and parsed.get('action') == allowance['recovery_action']
-        and parsed.get('round') == allowance['recovery_round']
-        for r in round_rows
-    )
-    if not matched_round:
+    matched_round_id: str | None = None
+    for r in round_rows:
+        parsed = json.loads(r['payload'], object_pairs_hook=_unique)
+        if (
+            isinstance(parsed, dict)
+            and parsed.get('task_id') == allowance['task_id']
+            and parsed.get('candidate_sha') == allowance['candidate_sha']
+            and parsed.get('stage') == allowance['stage']
+            and parsed.get('action') == allowance['recovery_action']
+            and parsed.get('round') == allowance['recovery_round']
+        ):
+            matched_round_id = str(r['id'])
+            break
+    if matched_round_id is None:
         raise OperationRefusal('operation_allowance_invalid')
-    return value
+    if require_id and allowance.get('id') != f'recovery-round:{matched_round_id}':
+        raise OperationRefusal('operation_allowance_invalid')
+    return value, matched_round_id
 
 
 def _authorizations(store: Store) -> list[JsonObject]:
@@ -754,7 +763,9 @@ def _authorizations(store: Store) -> list[JsonObject]:
                 raise OperationRefusal('operation_allowance_invalid')
             event = _repair_event(store, allowance)
         elif set(allowance) == recovery_fields:
-            event = _recovery_repair_event(store, allowance)
+            if not _text(value['claim_id']):
+                raise OperationRefusal('operation_allowance_invalid')
+            event, _round_id = _recovery_repair_event(store, allowance)
         else:
             raise OperationRefusal('operation_allowance_invalid')
         if _digest(event) != allowance['queue_digest'] or allowance['id'] in consumed or value['task_id'] != allowance['task_id']:
