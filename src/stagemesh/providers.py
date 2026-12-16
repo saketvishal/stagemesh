@@ -943,7 +943,7 @@ class RuntimeCommandAdapter:
             impl_model_identity = attach_model_evidence(
                 command_identity,
                 requested_model=pinned_model(command),
-                verified_effective_model=extract_verified_effective_model(stdout, stderr),
+                verified_effective_model=extract_verified_effective_model(stdout, stderr, provider=self.name),
                 model_policy=impl_model_policy,
             )
             store.add_candidate(task_id, sha, self.name, durable_handoff=True)
@@ -1318,7 +1318,7 @@ class RuntimeCommandAdapter:
                 attach_model_evidence(
                     command_identity,
                     requested_model=pinned_model(command),
-                    verified_effective_model=extract_verified_effective_model(stdout, stderr),
+                    verified_effective_model=extract_verified_effective_model(stdout, stderr, provider=self.name),
                     model_policy=rev_model_policy,
                 )
             )

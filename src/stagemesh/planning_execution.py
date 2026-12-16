@@ -1302,7 +1302,7 @@ def _run_role_once(
         from .provider_models import extract_verified_effective_model
 
         requested_model = pinned_model(command)
-        verified_effective_model = extract_verified_effective_model(stdout, stderr)
+        verified_effective_model = extract_verified_effective_model(stdout, stderr, provider=adapter.name)
         token = _last_planning_model_evidence.set((requested_model, verified_effective_model))
         try:
             accepted = accept(payload)

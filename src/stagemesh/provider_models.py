@@ -519,9 +519,8 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
     return objects, duplicate_detected
 
 
-_CODEX_CLI_BANNER_RE = re.compile(r"^OpenAI Codex v\d+\.\d+\.\d+")
+_CODEX_CLI_BANNER_RE = re.compile(r"^OpenAI Codex v\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
 _CODEX_CLI_DIVIDER = "--------"
-_CODEX_CLI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
 _CODEX_STDERR_DENIAL_MARKERS = (
     "model_not_found",
     "model_not_in_accessible_catalog",
@@ -529,28 +528,36 @@ _CODEX_STDERR_DENIAL_MARKERS = (
 )
 
 
-def _extract_codex_cli_header_model(stderr: str) -> str | None:
-    """Extract the verified effective model from the bounded Codex CLI startup header on stderr
-    strictly before the transcript begins (`user`/`codex`/`assistant`), failing closed on
-    missing session/provider metadata, conflicting headers, or model-fallback errors."""
+def _extract_codex_cli_header_model(stderr: str) -> tuple[str | None, bool]:
+    """Return (verified_model, failed_closed) from the bounded Codex CLI startup header on stderr
+    strictly before the transcript begins (`user`/`codex`/`assistant`).
+
+    Returns `(model, False)` when a single valid Codex CLI header is present, `(None, False)` when
+    stderr contains no Codex CLI header or denial markers, and `(None, True)` when a Codex header is
+    malformed/conflicting or stderr contains model-denial markers (forcing callers to fail closed).
+    """
     if not stderr:
-        return None
+        return None, False
     lower = stderr.casefold()
     if any(marker in lower for marker in _CODEX_STDERR_DENIAL_MARKERS):
-        return None
+        return None, True
     lines = [line.rstrip("\r") for line in stderr.splitlines()]
     models: list[str] = []
+    saw_banner = False
     i = 0
     while i < len(lines):
         stripped = lines[i].strip()
         if stripped in {"user", "codex", "assistant"}:
             break  # never parse anything from prompt or model transcript
         if _CODEX_CLI_BANNER_RE.match(stripped) and i + 1 < len(lines) and lines[i + 1].strip() == _CODEX_CLI_DIVIDER:
+            saw_banner = True
             i += 2
             header_fields: dict[str, list[str]] = {}
             closed = False
             while i < len(lines):
                 entry = lines[i].strip()
+                if entry in {"user", "codex", "assistant"}:
+                    return None, True  # unclosed header ran into transcript
                 if entry == _CODEX_CLI_DIVIDER:
                     closed = True
                     i += 1
@@ -560,7 +567,7 @@ def _extract_codex_cli_header_model(stderr: str) -> str | None:
                     header_fields.setdefault(key.strip().casefold(), []).append(val.strip())
                 i += 1
             if not closed:
-                return None
+                return None, True
             model_vals = header_fields.get("model", [])
             provider_vals = header_fields.get("provider", [])
             session_vals = header_fields.get("session id", [])
@@ -570,27 +577,39 @@ def _extract_codex_cli_header_model(stderr: str) -> str | None:
                 or len(session_vals) != 1
                 or not provider_vals[0]
                 or not session_vals[0]
-                or not _CODEX_CLI_MODEL_RE.match(model_vals[0])
             ):
-                return None
-            models.append(model_vals[0])
+                return None, True
+            cleaned = safe_model_id(model_vals[0])
+            if cleaned is None:
+                return None, True
+            models.append(cleaned)
             continue
         i += 1
     if not models:
-        return None
+        return None, saw_banner
     unique = {m.casefold() for m in models}
-    return models[0] if len(unique) == 1 else None
+    if len(unique) != 1:
+        return None, True
+    return models[0], False
 
 
-def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | None:
+def extract_verified_effective_model(stdout: str, stderr: str = "", *, provider: str | None = None) -> str | None:
     """Extract a verified effective model ID from structured provider result/turn telemetry envelopes
-    on stdout, or from a bounded Codex CLI startup header on stderr when stdout carries no telemetry.
+    on stdout, or from a bounded Codex CLI startup header on stderr when running Codex and stdout
+    carries no telemetry.
 
     Checks denial and model consistency across ALL candidate telemetry events (typed or headless, even with
-    missing/null usage) before extraction, and fails closed on duplicate JSON object keys.
+    missing/null usage) before extraction, and fails closed on duplicate JSON object keys or stderr
+    denial/conflict markers.
     """
     objects, has_duplicate_keys = _strict_json_objects(stdout)
     if has_duplicate_keys:
+        return None
+    allow_codex_header = provider is None or provider.casefold() == "codex"
+    codex_stderr_model, codex_stderr_failed = (
+        _extract_codex_cli_header_model(stderr) if allow_codex_header else (None, False)
+    )
+    if codex_stderr_failed:
         return None
     typed_extra_models: list[str] = []
     saw_telemetry_candidate = False
@@ -618,7 +637,7 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     if not envelopes:
         if saw_telemetry_candidate:
             return None
-        return _extract_codex_cli_header_model(stderr)
+        return codex_stderr_model
     models: list[str] = list(typed_extra_models)
     for env in envelopes:
         if _model_provenance_denied(env):
@@ -641,7 +660,6 @@ def extract_verified_effective_model(stdout: str, stderr: str = "") -> str | Non
     if len(unique) != 1:
         return None
     stdout_model = models[0]
-    codex_stderr_model = _extract_codex_cli_header_model(stderr)
     if codex_stderr_model is not None and codex_stderr_model.casefold() != stdout_model.casefold():
         return None
     return stdout_model
