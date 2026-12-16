@@ -2666,6 +2666,10 @@ def test_adapter_effective_model_hooks_cannot_weaken_attestation(monkeypatch) ->
             assert extract_verified_effective_model(telemetry, marker, provider="codex") is None
         assert "parser" not in inspect.signature(extract_verified_effective_model).parameters
 
+        # Unregistered differently-cased configured provider must never inherit a registered plugin's hook.
+        assert extract_verified_effective_model(plain, "", provider="Acme_Ok") is None
+        assert provider_catalog.catalog_definition("Acme_Ok", exact=True) is None
+
         # Case-distinct registrations never select each other's hooks; ambiguous folded names resolve to nothing.
         entries["Acme_Case"] = {"name": "Acme_Case", "executable": "a1", "command": "a1 run", "parse_effective_model": plugin_parse}
         entries["acme_case"] = {"name": "acme_case", "executable": "a2", "command": "a2 run", "parse_effective_model": raising_parse}
@@ -2978,3 +2982,18 @@ def test_composed_governed_lifecycle_end_to_end_with_controls(tmp_path: Path) ->
         )
         assert gate_same is not None and gate_same.allowed is False
         assert gate_same.reason == APPROVAL_BINDING_STALE
+
+        # Negative control: incomplete rebase (derived kind="rebase" from proven same-baseline cand1,
+        # without matching integration.rebased receipt) must fail closed as stale.
+        incomplete_rebase_child = "5" * 40
+        restarted.add_candidate(task_id, incomplete_rebase_child, "alpha", durable_handoff=True)
+        restarted.bind_contract(task_id, incomplete_rebase_child, baseline, int(bound["version"]), contract_hash, str(bound["canonical_json"]))
+        restarted.add_audit_event(
+            "candidate.implementation_identity_derived",
+            {"task_id": task_id, "kind": "rebase", "candidate_sha": incomplete_rebase_child, "from_candidate": cand1},
+        )
+        gate_incomplete = check_accountable_approval(
+            restarted, project, task_id, BOUNDARY_INTEGRATION, candidate_sha=incomplete_rebase_child, reviewers=("beta",),
+        )
+        assert gate_incomplete is not None and gate_incomplete.allowed is False
+        assert gate_incomplete.reason == APPROVAL_BINDING_STALE

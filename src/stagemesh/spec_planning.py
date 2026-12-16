@@ -2320,15 +2320,19 @@ def _binding_baseline_matches_or_rebased(
         )
 
     def _has_cross_baseline_rebase(node: str) -> bool:
-        """Fail closed: any rebase edge touching the node must be proven same-baseline and same-contract."""
-        for from_sha, onto in rebased_edges.get(node, ()):
+        """Fail closed: any rebase edge touching the node must have both a matching derivation
+        and a matching integration.rebased receipt with onto == approved_baseline and a proven
+        same-contract, approved-baseline source binding."""
+        node_rebased = set(rebased_edges.get(node, ()))
+        for from_sha, onto in node_rebased:
             if onto != approved_baseline or (node, from_sha) not in derived_rebase_pairs:
                 return True
             if not _binding_proves(from_sha):
                 return True
         for to_sha, from_sha in derived_rebase_pairs:
-            if to_sha == node and not _binding_proves(from_sha):
-                return True
+            if to_sha == node:
+                if (from_sha, approved_baseline) not in node_rebased or not _binding_proves(from_sha):
+                    return True
         return False
 
     def _anchor_repair_chain_acyclic(anchor_sha: str, visited: set[str]) -> bool:

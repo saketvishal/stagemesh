@@ -310,11 +310,12 @@ def catalog_definitions() -> tuple[ProviderDefinition, ...]:
     return tuple(definitions)
 
 
-def catalog_definition(name: str) -> ProviderDefinition | None:
+def catalog_definition(name: str, *, exact: bool = False) -> ProviderDefinition | None:
     """Return the registered ProviderDefinition for ``name``.
 
-    An exact name match always wins. Otherwise a case-insensitive match is used only when it is
-    unambiguous, so case-distinct registrations can never select each other's adapter hooks.
+    An exact name match always wins. When ``exact=True`` (used for runtime attestation), only an
+    exact name match is accepted so a configured non-catalog provider cannot inherit a differently
+    cased plugin's hooks. Otherwise a case-insensitive match is used only when unambiguous.
     """
     if not isinstance(name, str) or not name.strip():
         return None
@@ -322,6 +323,8 @@ def catalog_definition(name: str) -> ProviderDefinition | None:
     for item in definitions:
         if item.name == name:
             return item
+    if exact:
+        return None
     folded = name.strip().casefold()
     matches = [item for item in definitions if item.name.casefold() == folded]
     return matches[0] if len(matches) == 1 else None

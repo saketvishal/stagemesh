@@ -480,7 +480,7 @@ def _run_adapter_effective_model_parsers(
     """
     hooks: list[Callable[[str, str], tuple[str | None, bool]]] = []
     if provider is not None:
-        definition = catalog_definition(provider)
+        definition = catalog_definition(provider, exact=True)
         if definition is not None and definition.parse_effective_model is not None:
             hooks.append(definition.parse_effective_model)
     else:
