@@ -164,11 +164,14 @@ def _candidate_superseded(store: Store, task_id: str, sha: str) -> bool:
 def _resume_at_validate(store: Store, task_id: str, task: Any) -> dict[str, Any]:
     """After a repair: unblock a blocked task and, when a candidate is waiting in IMPLEMENT, send it to the appropriate stage."""
     changes: dict[str, Any] = {"unblocked": False, "stage_reset": False}
+    cand = store.latest_candidate(task_id)
+    superseded_cand = cand is not None and _candidate_superseded(store, task_id, str(cand["sha"]))
+    if superseded_cand and Stage(task["stage"]) == Stage.INTEGRATE:
+        return changes
     if task["status"] == TaskStatus.BLOCKED:
         changes["unblocked"] = store.unblock_task(task_id)
     current = store.get_task(task_id)
-    cand = store.latest_candidate(task_id)
-    if cand is not None and _candidate_superseded(store, task_id, str(cand["sha"])):
+    if superseded_cand:
         if current["stage"] in (Stage.VALIDATE, Stage.REVIEW):
             store.advance_task(task_id, Stage.IMPLEMENT)
             record_audit(
