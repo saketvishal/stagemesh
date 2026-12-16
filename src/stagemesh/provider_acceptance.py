@@ -208,16 +208,18 @@ def _dispatch_executable(token: str, launch_cwd: Path | None) -> str | None:
 
 
 def _saved_command_fingerprint(payload: dict[str, Any], adapter: object, capability: str) -> str | None:
+    configured_models = _configured_smoke_models(adapter, capability)
     requested_model_fn = getattr(adapter, "requested_model_for", None)
     requested_model = requested_model_fn(capability) if callable(requested_model_fn) else None
-    if isinstance(requested_model, str) and requested_model.strip():
+    if configured_models and isinstance(requested_model, str) and requested_model.strip():
         model_fps = payload.get("model_command_fingerprints")
-        if isinstance(model_fps, dict):
-            cap_fps = model_fps.get(capability)
-            if isinstance(cap_fps, dict):
-                saved_model_fp = cap_fps.get(requested_model.strip())
-                if isinstance(saved_model_fp, str):
-                    return saved_model_fp
+        if not isinstance(model_fps, dict):
+            return None
+        cap_fps = model_fps.get(capability)
+        if not isinstance(cap_fps, dict):
+            return None
+        saved_model_fp = cap_fps.get(requested_model.strip())
+        return saved_model_fp if isinstance(saved_model_fp, str) else None
     fingerprints = payload.get("command_fingerprints")
     if isinstance(fingerprints, dict):
         saved = fingerprints.get(capability)
@@ -231,7 +233,11 @@ def _configured_smoke_models(adapter: object, capability: str) -> list[str]:
     for item in getattr(adapter, "models", ()) or ():
         if isinstance(item, str) and item.strip() and item.strip() not in models:
             models.append(item.strip())
-    role_keys = ("IMPLEMENT",) if capability == "code" else ("REVIEW", "PLANNER", "CHALLENGER")
+    role_keys = (
+        ("IMPLEMENT",)
+        if capability == "code"
+        else ("REVIEW", "REVIEW_NORMAL", "REVIEW_ADVERSE", "PLANNER", "CHALLENGER")
+    )
     for role_name, entries in getattr(adapter, "role_models", ()) or ():
         if str(role_name).strip().upper() in role_keys:
             for item in entries or ():
@@ -454,6 +460,9 @@ def run_live_provider_smoke(
                     variant = replace(variant, capabilities=(capability,))
                 except TypeError:
                     pass
+                requested_fn = getattr(variant, "requested_model_for", None)
+                if not callable(requested_fn) or requested_fn(capability) != model:
+                    continue
                 m_before = provider_command_fingerprint(variant, capability)
                 if m_before is None:
                     continue
