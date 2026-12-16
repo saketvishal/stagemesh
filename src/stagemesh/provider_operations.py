@@ -612,10 +612,16 @@ def _restart_baseline(
     return selected
 
 
-def _restart_candidate_proven(current: OperationInputs, records: list[JsonObject]) -> bool:
+def _restart_candidate_proven(store: Store, current: OperationInputs, records: list[JsonObject]) -> bool:
     if current.role == 'IMPLEMENT':
         return current.candidate_sha is None
     if current.candidate_sha is None:
+        return False
+    candidate = store.conn.execute(
+        'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
+        (current.task_id, current.candidate_sha),
+    ).fetchone()
+    if candidate is None or candidate['durable_handoff'] != 1:
         return False
     implementation = next(
         (r for r in reversed(records) if r['event'] == 'intent'
@@ -646,7 +652,7 @@ def _require_baseline_restart(
             or replace(old, baseline_sha=current.baseline_sha, candidate_sha=current.candidate_sha,
                        plan_digest=current.plan_digest, challenge_digest=current.challenge_digest,
                        approval_digest=current.approval_digest, authorization_digest=None) != current
-            or not _restart_candidate_proven(current, records)):
+            or not _restart_candidate_proven(store, current, records)):
         raise OperationRefusal('operation_input_authorization_required')
     previous = store.conn.execute(
         "SELECT rowid FROM audit_events WHERE event_type=? "

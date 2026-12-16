@@ -442,7 +442,7 @@ def test_review_authorization_replay_rejects_corruption_even_with_rehashed_recei
         reserve(ledger, current, provider='fallback')
 
 
-@pytest.mark.parametrize('proof', ['valid', 'missing_approval', 'wrong_approval', 'approval_before_reset', 'missing_advance'])
+@pytest.mark.parametrize('proof', ['valid', 'missing_approval', 'wrong_approval', 'approval_before_reset', 'missing_advance', 'missing_handoff'])
 def test_approved_baseline_restart_reopens_delivery_roles(ledger, monkeypatch, proof):
     from stagemesh import provider_operations as operations
 
@@ -481,7 +481,7 @@ def test_approved_baseline_restart_reopens_delivery_roles(ledger, monkeypatch, p
     # The live accountable approval gate is tested separately; this fixture tests durable replay.
     monkeypatch.setattr(operations, '_require_selected_actor_approval', lambda *args: None)
 
-    if proof != 'valid':
+    if proof not in {'valid', 'missing_handoff'}:
         with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
             reserve(ledger, current)
         return
@@ -490,8 +490,12 @@ def test_approved_baseline_restart_reopens_delivery_roles(ledger, monkeypatch, p
         reserve(ledger, replace(current, candidate_sha=old_candidate))
     restarted = reserve(ledger, current)
     assert restarted.attempt == 1
-    ledger.add_candidate('1', new_candidate, 'first', True)
+    ledger.add_candidate('1', new_candidate, 'first', proof != 'missing_handoff')
     finish_attempt(ledger, restarted, ExecutionStatus.SUCCEEDED, candidate_sha=new_candidate)
+    if proof == 'missing_handoff':
+        with pytest.raises(OperationRefusal, match='operation_input_authorization_required'):
+            reserve(ledger, replace(current, role='REVIEW_NORMAL', candidate_sha=new_candidate), provider='reviewer')
+        return
     for role in ('REVIEW_NORMAL', 'REVIEW_ADVERSE'):
         review = reserve(ledger, replace(current, role=role, candidate_sha=new_candidate), provider='reviewer')
         assert review.attempt == 1
