@@ -461,8 +461,10 @@ def run_live_provider_smoke(
             )
             if not base_stage_ok:
                 continue
+            base_requested_fn = getattr(adapter, "requested_model_for", None)
+            base_requested = base_requested_fn(capability) if callable(base_requested_fn) else None
             for model in _configured_smoke_models(adapter, capability):
-                variant = with_model(model, capability)
+                variant = adapter if base_requested == model else with_model(model, capability)
                 try:
                     variant = replace(variant, capabilities=(capability,))
                 except TypeError:
