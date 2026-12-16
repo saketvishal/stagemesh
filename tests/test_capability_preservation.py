@@ -70,7 +70,7 @@ def test_repository_accepted_capabilities_registry_passes_live_repo() -> None:
     assert plan.mode == FULL
 
 
-def test_negative_control_removed_capability_is_refused(tmp_path: Path) -> None:
+def test_negative_control_removed_capability_and_unapproved_target_swap_refused(tmp_path: Path) -> None:
     root, raw = _make_fixture(tmp_path)
     base = load_capability_registry(json.dumps(raw))
     cand_raw = copy.deepcopy(raw)
@@ -90,55 +90,97 @@ def test_negative_control_removed_capability_is_refused(tmp_path: Path) -> None:
     with pytest.raises(CapabilityPreservationError, match="CAP-SAMPLE-001: previously accepted capability was removed"):
         verify_capability_preservation(root, base_registry=base, candidate_registry=cand)
 
+    # Unapproved swap of accepted evidence to an unrelated test file must be refused
+    (root / "tests" / "test_unrelated.py").write_text(
+        "def test_other_pos() -> None:\n    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+    swapped_raw = copy.deepcopy(raw)
+    swapped_caps = swapped_raw["capabilities"]
+    assert isinstance(swapped_caps, list)
+    swapped_caps[0]["positive_targets"] = ["tests/test_unrelated.py::test_other_pos"]
+    with pytest.raises(CapabilityPreservationError, match="removing or replacing base targets"):
+        verify_capability_preservation(
+            root, base_registry=base, candidate_registry=load_capability_registry(json.dumps(swapped_raw))
+        )
 
-def test_negative_control_missing_noop_or_skipped_test_is_refused(tmp_path: Path) -> None:
+
+def test_negative_control_missing_noop_trivial_or_skipped_test_is_refused(tmp_path: Path) -> None:
     root, raw = _make_fixture(tmp_path)
     reg = load_capability_registry(json.dumps(raw))
 
-    # No-op test
+    # 1. Pure pass no-op
     (root / "tests" / "test_sample.py").write_text(
         "def test_positive_feature() -> None:\n    pass\n\n"
-        "def test_negative_guard() -> None:\n    assert True\n",
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
         encoding="utf-8",
     )
     with pytest.raises(CapabilityPreservationError, match="appears to be a no-op"):
         verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
 
-    # Skipped test via decorator
+    # 2. Trivial constant `assert True` no-op
+    (root / "tests" / "test_sample.py").write_text(
+        "def test_positive_feature() -> None:\n    assert True\n\n"
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CapabilityPreservationError, match="appears to be a no-op"):
+        verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
+
+    # 3. Unreachable assertion after unconditional return
+    (root / "tests" / "test_sample.py").write_text(
+        "def test_positive_feature() -> None:\n    return\n    assert 1 + 1 == 2\n\n"
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CapabilityPreservationError, match="appears to be a no-op"):
+        verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
+
+    # 4. Module-level pytestmark skip
+    (root / "tests" / "test_sample.py").write_text(
+        "import pytest\npytestmark = pytest.mark.skip(reason='disabled')\n\n"
+        "def test_positive_feature() -> None:\n    assert 1 + 1 == 2\n\n"
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CapabilityPreservationError, match="module sets skip/xfail pytestmark"):
+        verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
+
+    # 5. Decorator skip
     (root / "tests" / "test_sample.py").write_text(
         "import pytest\n\n"
         "@pytest.mark.skip(reason='disabled')\n"
-        "def test_positive_feature() -> None:\n    assert True\n\n"
-        "def test_negative_guard() -> None:\n    assert True\n",
+        "def test_positive_feature() -> None:\n    assert 1 + 1 == 2\n\n"
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
         encoding="utf-8",
     )
     with pytest.raises(CapabilityPreservationError, match="decorated with skip/xfail"):
         verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
 
-    # Skipped test via runtime pytest.skip()
+    # 6. Runtime pytest.skip()
     (root / "tests" / "test_sample.py").write_text(
         "import pytest\n\n"
-        "def test_positive_feature() -> None:\n    pytest.skip('later')\n    assert True\n\n"
-        "def test_negative_guard() -> None:\n    assert True\n",
+        "def test_positive_feature() -> None:\n    pytest.skip('later')\n    assert 1 + 1 == 2\n\n"
+        "def test_negative_guard() -> None:\n    assert 1 + 1 == 2\n",
         encoding="utf-8",
     )
     with pytest.raises(CapabilityPreservationError, match="calls skip/xfail"):
         verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
 
-    # Renamed / removed test
+    # 7. Renamed / removed test
     (root / "tests" / "test_sample.py").write_text(
-        "def test_renamed() -> None:\n    assert True\n",
+        "def test_renamed() -> None:\n    assert 1 + 1 == 2\n",
         encoding="utf-8",
     )
     with pytest.raises(CapabilityPreservationError, match="not found"):
         verify_capability_preservation(root, base_registry=reg, candidate_registry=reg)
 
 
-def test_negative_control_self_authorized_retirement_and_weakened_ci_are_refused(tmp_path: Path) -> None:
+def test_negative_control_self_authorized_retirement_echo_ci_and_strict_json(tmp_path: Path) -> None:
     root, raw = _make_fixture(tmp_path)
     base = load_capability_registry(json.dumps(raw))
 
-    # Candidate tries to self-retire CAP-SAMPLE-001 without trusted disposition approval
+    # Self-declared retirement without trusted approval
     retired_raw = copy.deepcopy(raw)
     caps = retired_raw["capabilities"]
     assert isinstance(caps, list)
@@ -147,42 +189,54 @@ def test_negative_control_self_authorized_retirement_and_weakened_ci_are_refused
         "reason": "self-retired",
         "approval": {"approver_id": "agent:self", "decision_ref": "self"},
     }
-    cand_retired = load_capability_registry(json.dumps(retired_raw))
     with pytest.raises(CapabilityPreservationError, match="requires trusted accountable disposition approval"):
-        verify_capability_preservation(root, base_registry=base, candidate_registry=cand_retired)
-
-    # Candidate drops required platform
-    dropped_plat = copy.deepcopy(raw)
-    dropped_caps = dropped_plat["capabilities"]
-    assert isinstance(dropped_caps, list)
-    dropped_caps[0]["platforms"] = ["linux"]
-    with pytest.raises(CapabilityPreservationError, match="dropped required platform"):
         verify_capability_preservation(
-            root, base_registry=base, candidate_registry=load_capability_registry(json.dumps(dropped_plat))
+            root, base_registry=base, candidate_registry=load_capability_registry(json.dumps(retired_raw))
         )
 
-    # Candidate weakens CI workflow
-    (root / ".github" / "workflows" / "ci.yml").write_text("name: CI\njobs:\n  linux:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
-    with pytest.raises(CapabilityPreservationError, match="missing required CI gate marker"):
+    # Echoing the quality gate command instead of executing it must fail closed
+    (root / ".github" / "workflows" / "ci.yml").write_text(
+        "name: CI\njobs:\n"
+        "  attribution:\n    runs-on: ubuntu-latest\n"
+        "  windows:\n    runs-on: windows-latest\n    steps:\n      - run: echo python scripts/quality_gate.py --mode ci\n"
+        "  linux:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo python scripts/quality_gate.py --mode ci\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CapabilityPreservationError, match="does not execute scripts/quality_gate.py --mode ci"):
         verify_capability_preservation(root, base_registry=base, candidate_registry=base)
 
+    # Strict JSON rejects duplicate keys, unknown fields, and NaN
+    with pytest.raises(CapabilityPreservationError, match="duplicate JSON key"):
+        load_capability_registry('{"schema_version": 1, "registry_id": "a", "registry_id": "b", "capabilities": []}')
+    with pytest.raises(CapabilityPreservationError, match="unsupported field"):
+        load_capability_registry(json.dumps({**raw, "extra": 1}))
+    with pytest.raises(CapabilityPreservationError, match="non-standard JSON constant"):
+        load_capability_registry('{"schema_version": 1, "registry_id": "a", "extra": NaN, "capabilities": []}')
 
-def test_positive_additive_refactor_and_approved_equivalent_replacement(tmp_path: Path) -> None:
+
+def test_positive_additive_and_approved_equivalent_replacement(tmp_path: Path) -> None:
     root, raw = _make_fixture(tmp_path)
     base = load_capability_registry(json.dumps(raw))
 
-    # 1. Legitimate additive capability passes with no special approval
+    # 1. Legitimate additive capability and additional target on existing capability pass with no special approval
+    (root / "tests" / "test_refactored.py").write_text(
+        "import pytest\n\n"
+        "def test_positive_v2() -> None:\n    assert 2 + 2 == 4\n\n"
+        "def test_negative_v2() -> None:\n    with pytest.raises(ValueError):\n        raise ValueError('no')\n",
+        encoding="utf-8",
+    )
     added_raw = copy.deepcopy(raw)
     added_caps = added_raw["capabilities"]
     assert isinstance(added_caps, list)
+    added_caps[0]["positive_targets"].append("tests/test_refactored.py::test_positive_v2")
     added_caps.append(
         {
             "id": "CAP-SAMPLE-002",
             "area": "sample",
             "introduced_by": "new1234",
             "observable_behavior": "Additional capability.",
-            "positive_targets": ["tests/test_sample.py::test_positive_feature"],
-            "negative_targets": ["tests/test_sample.py::test_negative_guard"],
+            "positive_targets": ["tests/test_refactored.py::test_positive_v2"],
+            "negative_targets": ["tests/test_refactored.py::test_negative_v2"],
             "platforms": ["linux", "windows"],
             "status": "active",
         }
@@ -192,24 +246,7 @@ def test_positive_additive_refactor_and_approved_equivalent_replacement(tmp_path
     )
     assert res_add["active_capabilities"] == 2
 
-    # 2. Legitimate test-file refactor preserving equivalent-or-stronger positive & negative targets
-    (root / "tests" / "test_refactored.py").write_text(
-        "import pytest\n\n"
-        "def test_positive_v2() -> None:\n    assert 2 + 2 == 4\n\n"
-        "def test_negative_v2() -> None:\n    with pytest.raises(ValueError):\n        raise ValueError('no')\n",
-        encoding="utf-8",
-    )
-    refactored_raw = copy.deepcopy(raw)
-    ref_caps = refactored_raw["capabilities"]
-    assert isinstance(ref_caps, list)
-    ref_caps[0]["positive_targets"] = ["tests/test_refactored.py::test_positive_v2"]
-    ref_caps[0]["negative_targets"] = ["tests/test_refactored.py::test_negative_v2"]
-    res_ref = verify_capability_preservation(
-        root, base_registry=base, candidate_registry=load_capability_registry(json.dumps(refactored_raw))
-    )
-    assert res_ref["active_capabilities"] == 1
-
-    # 3. Legitimate equivalent replacement with explicit disposition and trusted approval digest
+    # 2. Legitimate equivalent replacement with explicit disposition and trusted approval digest
     replaced_raw = copy.deepcopy(raw)
     rep_caps = replaced_raw["capabilities"]
     assert isinstance(rep_caps, list)

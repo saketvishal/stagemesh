@@ -242,6 +242,11 @@ def _dead_code_checks(changes: ChangeSet, confidence: int) -> list[dict[str, obj
 
 
 def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
+    checked_out = _git("rev-parse", "HEAD")
+    if changes.head != checked_out:
+        raise QualityGateFailure(
+            f"capability preservation requires checked-out HEAD ({checked_out}) to match requested head ({changes.head})"
+        )
     candidate_path = ROOT / CAPABILITIES_PATH
     if not candidate_path.is_file():
         raise QualityGateFailure(f"{CAPABILITIES_PATH.as_posix()} is missing")
@@ -249,23 +254,18 @@ def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
         candidate_registry = load_capability_registry(candidate_path.read_text(encoding="utf-8"))
         base_registry: CapabilityRegistry | None = None
         if changes.base is not None:
-            probe = subprocess.run(
-                ["git", "show", f"{changes.base}:{CAPABILITIES_PATH.as_posix()}"],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-            if probe.returncode == 0 and probe.stdout.strip():
-                base_registry = load_capability_registry(probe.stdout)
+            rel_posix = CAPABILITIES_PATH.as_posix()
+            ls_out = _git("ls-tree", changes.base, "--", rel_posix)
+            if ls_out.strip():
+                base_text = _git("show", f"{changes.base}:{rel_posix}")
+                base_registry = load_capability_registry(base_text)
         return verify_capability_preservation(
             ROOT,
             base_registry=base_registry,
             candidate_registry=candidate_registry,
-            approved_disposition_digest=os.environ.get("STAGEMESH_CAPABILITY_DISPOSITION_SHA256"),
+            approved_disposition_digest=None,
         )
-    except (OSError, subprocess.TimeoutExpired, CapabilityPreservationError) as exc:
+    except (OSError, CapabilityPreservationError) as exc:
         raise QualityGateFailure(str(exc)) from exc
 
 

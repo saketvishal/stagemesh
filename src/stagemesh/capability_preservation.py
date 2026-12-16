@@ -3,7 +3,7 @@
 Compares the trusted base capability registry (loaded from Git base revision)
 against the candidate registry and candidate test/workflow tree so previously
 accepted StageMesh capabilities cannot silently disappear, be skipped, turned
-into no-ops, or self-authorized for removal.
+into no-ops, swapped for unrelated tests, or self-authorized for removal.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -20,6 +21,25 @@ VALID_STATUSES = frozenset({"active", "replaced", "retired"})
 VALID_PLATFORMS = frozenset({"linux", "windows"})
 _SKIP_MARKERS = frozenset({"skip", "skipif", "xfail"})
 _ASSERT_CALL_NAMES = frozenset({"raises", "assert_raises", "fail"})
+_TOP_KEYS = frozenset({"schema_version", "registry_id", "capabilities"})
+_CAP_KEYS = frozenset(
+    {
+        "id",
+        "area",
+        "introduced_by",
+        "observable_behavior",
+        "positive_targets",
+        "negative_targets",
+        "platforms",
+        "status",
+        "disposition",
+    }
+)
+_DISP_KEYS = frozenset({"reason", "approval", "replacement_id"})
+_APPROVAL_KEYS = frozenset({"approver_id", "decision_ref"})
+_QUALITY_GATE_RUN_RE = re.compile(
+    r"^\s*(?:-\s+)?(?:run:\s*)?(?:\.[\\/])?(?:\.stagemesh[\\/]tooling[\\/]venv[\\/](?:bin[\\/]python|Scripts[\\/]python\.exe)|python(?:\.exe)?)\s+scripts[\\/]quality_gate\.py\s+--mode\s+ci(?:\s|$)"
+)
 
 
 class CapabilityPreservationError(ValueError):
@@ -58,6 +78,12 @@ class CapabilityRegistry:
         return {cap.capability_id: cap for cap in self.capabilities}
 
 
+def _check_keys(obj: dict[str, object], allowed: frozenset[str], label: str) -> None:
+    unknown = sorted(set(obj) - allowed)
+    if unknown:
+        raise CapabilityPreservationError(f"{label} has unsupported field(s): {', '.join(unknown)}")
+
+
 def _nonempty_str(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise CapabilityPreservationError(f"{label} must be a non-empty string")
@@ -75,6 +101,26 @@ def _nonempty_str_tuple(value: object, label: str, *, allow_empty: bool = False)
     return items
 
 
+def _strict_loads(raw_text: str) -> object:
+    def _no_dupes(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for key, value in pairs:
+            if key in out:
+                raise CapabilityPreservationError(f"duplicate JSON key: {key!r}")
+            out[key] = value
+        return out
+
+    def _no_constant(token: str) -> object:
+        raise CapabilityPreservationError(f"non-standard JSON constant: {token!r}")
+
+    try:
+        return json.loads(raw_text, object_pairs_hook=_no_dupes, parse_constant=_no_constant)
+    except CapabilityPreservationError:
+        raise
+    except ValueError as exc:
+        raise CapabilityPreservationError(f"accepted-capabilities registry is invalid JSON: {exc}") from exc
+
+
 def _parse_disposition(raw: object, status: str, cap_id: str) -> CapabilityDisposition | None:
     if status == "active":
         if raw is not None:
@@ -82,10 +128,12 @@ def _parse_disposition(raw: object, status: str, cap_id: str) -> CapabilityDispo
         return None
     if not isinstance(raw, dict):
         raise CapabilityPreservationError(f"{cap_id}: {status} capability requires disposition object")
+    _check_keys(raw, _DISP_KEYS, f"{cap_id}.disposition")
     reason = _nonempty_str(raw.get("reason"), f"{cap_id}.disposition.reason")
     approval = raw.get("approval")
     if not isinstance(approval, dict):
         raise CapabilityPreservationError(f"{cap_id}: disposition requires approval object")
+    _check_keys(approval, _APPROVAL_KEYS, f"{cap_id}.disposition.approval")
     approver_id = _nonempty_str(approval.get("approver_id"), f"{cap_id}.disposition.approval.approver_id")
     decision_ref = _nonempty_str(approval.get("decision_ref"), f"{cap_id}.disposition.approval.decision_ref")
     rep_raw = raw.get("replacement_id")
@@ -104,6 +152,7 @@ def _parse_capability(raw: object, index: int) -> AcceptedCapability:
     if not isinstance(raw, dict):
         raise CapabilityPreservationError(f"capabilities[{index}] must be an object")
     cap_id = _nonempty_str(raw.get("id"), f"capabilities[{index}].id")
+    _check_keys(raw, _CAP_KEYS, cap_id)
     status = _nonempty_str(raw.get("status"), f"{cap_id}.status")
     if status not in VALID_STATUSES:
         raise CapabilityPreservationError(f"{cap_id}: unsupported status {status!r}")
@@ -116,8 +165,12 @@ def _parse_capability(raw: object, index: int) -> AcceptedCapability:
         area=_nonempty_str(raw.get("area"), f"{cap_id}.area"),
         introduced_by=_nonempty_str(raw.get("introduced_by"), f"{cap_id}.introduced_by"),
         observable_behavior=_nonempty_str(raw.get("observable_behavior"), f"{cap_id}.observable_behavior"),
-        positive_targets=_nonempty_str_tuple(raw.get("positive_targets"), f"{cap_id}.positive_targets", allow_empty=allow_empty),
-        negative_targets=_nonempty_str_tuple(raw.get("negative_targets"), f"{cap_id}.negative_targets", allow_empty=allow_empty),
+        positive_targets=_nonempty_str_tuple(
+            raw.get("positive_targets"), f"{cap_id}.positive_targets", allow_empty=allow_empty
+        ),
+        negative_targets=_nonempty_str_tuple(
+            raw.get("negative_targets"), f"{cap_id}.negative_targets", allow_empty=allow_empty
+        ),
         platforms=platforms,
         status=status,
         disposition=_parse_disposition(raw.get("disposition"), status, cap_id),
@@ -126,12 +179,10 @@ def _parse_capability(raw: object, index: int) -> AcceptedCapability:
 
 def load_capability_registry(raw_text: str) -> CapabilityRegistry:
     """Strictly parse and digest a capability preservation registry JSON document."""
-    try:
-        parsed: object = json.loads(raw_text)
-    except ValueError as exc:
-        raise CapabilityPreservationError(f"accepted-capabilities registry is invalid JSON: {exc}") from exc
+    parsed = _strict_loads(raw_text)
     if not isinstance(parsed, dict):
         raise CapabilityPreservationError("accepted-capabilities registry must be a JSON object")
+    _check_keys(parsed, _TOP_KEYS, "accepted-capabilities")
     version = parsed.get("schema_version")
     if type(version) is not int or version != CAPABILITIES_SCHEMA_VERSION:
         raise CapabilityPreservationError(f"schema_version must be {CAPABILITIES_SCHEMA_VERSION}")
@@ -155,12 +206,24 @@ def load_capability_registry(raw_text: str) -> CapabilityRegistry:
     return CapabilityRegistry(version, registry_id, capabilities, digest)
 
 
-def _decorator_is_skip(node: ast.expr) -> bool:
-    target = node.func if isinstance(node, ast.Call) else node
-    if isinstance(target, ast.Attribute):
-        return target.attr.casefold() in _SKIP_MARKERS
-    if isinstance(target, ast.Name):
-        return target.id.casefold() in _SKIP_MARKERS
+def _expr_has_skip_marker(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and child.attr.casefold() in _SKIP_MARKERS:
+            return True
+        if isinstance(child, ast.Name) and child.id.casefold() in _SKIP_MARKERS:
+            return True
+    return False
+
+
+def _module_has_skip_pytestmark(tree: ast.Module) -> bool:
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            if "pytestmark" in names and _expr_has_skip_marker(stmt.value):
+                return True
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.target.id == "pytestmark" and stmt.value is not None and _expr_has_skip_marker(stmt.value):
+                return True
     return False
 
 
@@ -172,14 +235,31 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
-def _body_has_meaningful_assertion(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    for child in ast.walk(func):
-        if isinstance(child, ast.Assert):
+def _is_nontrivial_assert(node: ast.Assert) -> bool:
+    if isinstance(node.test, ast.Constant) and bool(node.test.value):
+        return False
+    return True
+
+
+def _stmt_has_meaningful_assertion(stmt: ast.stmt) -> bool:
+    for child in ast.walk(stmt):
+        if isinstance(child, ast.Assert) and _is_nontrivial_assert(child):
             return True
         if isinstance(child, ast.Call):
             name = _call_name(child)
             if name in _ASSERT_CALL_NAMES or name.startswith(("_assert", "assert_")):
                 return True
+    return False
+
+
+def _body_has_meaningful_assertion(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for stmt in func.body:
+        if isinstance(stmt, ast.Return):
+            return False
+        if _stmt_has_meaningful_assertion(stmt):
+            return True
+        if isinstance(stmt, ast.Raise):
+            return False
     return False
 
 
@@ -216,13 +296,32 @@ def inspect_pytest_target(repo_root: Path, target: str) -> list[str]:
     if func is None:
         return [f"target {target!r}: test function {func_name} not found in {rel_str}"]
     findings: list[str] = []
-    if any(_decorator_is_skip(dec) for dec in func.decorator_list):
+    if _module_has_skip_pytestmark(tree):
+        findings.append(f"target {target!r}: module sets skip/xfail pytestmark")
+    if any(_expr_has_skip_marker(dec) for dec in func.decorator_list):
         findings.append(f"target {target!r}: decorated with skip/xfail")
     if _body_calls_skip(func):
         findings.append(f"target {target!r}: calls skip/xfail inside test body")
     if not _body_has_meaningful_assertion(func):
-        findings.append(f"target {target!r}: appears to be a no-op with no assertion")
+        findings.append(f"target {target!r}: appears to be a no-op or trivial assertion")
     return findings
+
+
+def _job_block(text: str, job_name: str) -> str | None:
+    marker = f"\n  {job_name}:\n"
+    start = text.find(marker)
+    if start < 0:
+        return None
+    tail = text[start + len(marker) :]
+    match = re.search(r"\n  [A-Za-z0-9_-]+:\n", tail)
+    return tail[: match.start()] if match is not None else tail
+
+
+def _job_executes_quality_gate(job_text: str) -> bool:
+    for line in job_text.splitlines():
+        if _QUALITY_GATE_RUN_RE.match(line):
+            return True
+    return False
 
 
 def _check_ci_workflow_preservation(repo_root: Path) -> list[str]:
@@ -231,14 +330,16 @@ def _check_ci_workflow_preservation(repo_root: Path) -> list[str]:
         return ["missing .github/workflows/ci.yml"]
     text = workflow.read_text(encoding="utf-8")
     findings: list[str] = []
-    for marker in (
-        "\n  attribution:\n",
-        "\n  windows:\n",
-        "\n  linux:\n",
-        "scripts/quality_gate.py --mode ci",
-    ):
-        if marker not in text:
-            findings.append(f".github/workflows/ci.yml missing required CI gate marker: {marker.strip()!r}")
+    if _job_block(text, "attribution") is None:
+        findings.append(".github/workflows/ci.yml missing required job 'attribution'")
+    for job_name in ("windows", "linux"):
+        block = _job_block(text, job_name)
+        if block is None:
+            findings.append(f".github/workflows/ci.yml missing required job {job_name!r}")
+        elif not _job_executes_quality_gate(block):
+            findings.append(
+                f".github/workflows/ci.yml job {job_name!r} does not execute scripts/quality_gate.py --mode ci"
+            )
     return findings
 
 
@@ -258,17 +359,21 @@ def _check_base_capability_preserved(
     cand_cap = cand_map.get(base_cap.capability_id)
     if cand_cap is None:
         return [f"{base_cap.capability_id}: previously accepted capability was removed"]
+    approved = approved_disposition_digest is not None and approved_disposition_digest == candidate_digest
     if cand_cap.status == "active":
         findings: list[str] = []
         missing_platforms = sorted(set(base_cap.platforms) - set(cand_cap.platforms))
         if missing_platforms:
             findings.append(f"{base_cap.capability_id}: dropped required platform(s): {missing_platforms}")
-        if len(cand_cap.positive_targets) < len(base_cap.positive_targets):
-            findings.append(f"{base_cap.capability_id}: reduced positive target count below base")
-        if len(cand_cap.negative_targets) < len(base_cap.negative_targets):
-            findings.append(f"{base_cap.capability_id}: reduced negative target count below base")
+        dropped_pos = sorted(set(base_cap.positive_targets) - set(cand_cap.positive_targets))
+        dropped_neg = sorted(set(base_cap.negative_targets) - set(cand_cap.negative_targets))
+        if (dropped_pos or dropped_neg) and not approved:
+            findings.append(
+                f"{base_cap.capability_id}: removing or replacing base targets "
+                f"{dropped_pos + dropped_neg} requires trusted accountable disposition approval"
+            )
         return findings
-    if approved_disposition_digest != candidate_digest:
+    if not approved:
         return [
             f"{base_cap.capability_id}: changing status from 'active' to {cand_cap.status!r} "
             "requires trusted accountable disposition approval matching the candidate registry digest"
