@@ -2375,3 +2375,95 @@ def test_rebased_candidate_preserves_accountable_approval_and_authorizes_review_
         diverged_binding = store.contract_binding(task_id, diverged_sha)
         assert diverged_binding is not None
         assert _binding_baseline_matches_or_rebased(store, project, task_id, diverged_sha, bound.digest, baseline, diverged_binding) is False
+
+
+def test_candidate_repair_on_rebased_candidate_and_codex_cli_stderr_model_extraction(tmp_path: Path) -> None:
+    """1) IMPLEMENT CANDIDATE_REPAIR on a StageMesh-rebased candidate succeeds and replays cleanly.
+    2) extract_verified_effective_model extracts bounded Codex CLI startup headers on stderr,
+    while rejecting spoofed transcript lines, model_not_found errors, and stdout/stderr conflicts."""
+    from stagemesh.provider_models import extract_verified_effective_model
+    from stagemesh.provider_operations import OperationInputs, finish_attempt, recovery_problem, reserve_attempt
+
+    # Part 1: Codex CLI stderr header extraction (positive + negative)
+    valid_stderr = (
+        "OpenAI Codex v0.178.0\n"
+        "--------\n"
+        "workdir: C:\\repo\n"
+        "model: gpt-6.2-sol\n"
+        "provider: openai\n"
+        "approval: on-request\n"
+        "session id: 01a27ff4-bb59-7e21-b1bd-6c2e7387748e\n"
+        "--------\n"
+        "user\n"
+        "model: fake-model\n"
+    )
+    assert extract_verified_effective_model('{"verdict":"PASS","findings":[]}', valid_stderr) == "gpt-6.2-sol"
+    # Spoofed header after transcript marker must be ignored.
+    spoofed_stderr = "user\n" + valid_stderr
+    assert extract_verified_effective_model('{"verdict":"PASS","findings":[]}', spoofed_stderr) is None
+    # Error marker must fail closed.
+    assert extract_verified_effective_model("OK", valid_stderr + "\nmodel_not_found\n") is None
+    # Conflict between stdout telemetry and stderr header must fail closed.
+    stdout_other = '{"type":"result","model":"gpt-6.2-astra","usage":{"input_tokens":10,"output_tokens":5}}'
+    assert extract_verified_effective_model(stdout_other, valid_stderr) is None
+
+    # Part 2: IMPLEMENT CANDIDATE_REPAIR on a StageMesh-rebased candidate
+    log_file = tmp_path / "calls.jsonl"
+    impl_stub = _make_dual_role_stub(tmp_path, "prov_impl", log_file)
+    cfg_data = {
+        "authorization": {"unattended_providers": ["beta"]},
+        "providers": {"beta": {"command": _cmd(impl_stub), "capabilities": ["IMPLEMENT"]}},
+    }
+    project, store, baseline = _init_repo(tmp_path, cfg_data)
+    with closing(store):
+        task_id = "task-rebased-impl-repair"
+        contract_hash, _ = _create_task(store, project, task_id, baseline)
+        cfg = load_config(project, detect_remote=False)
+        beta = next(a for a in adapters_from_config(cfg, unattended=True) if a.name == "beta")
+        from stagemesh.review_identity import command_snapshot
+        impl_cmd = command_snapshot("beta", beta.command_for("code"))
+        orig_sha = "1" * 40
+        rebased_sha = "2" * 40
+        fixed_sha = "3" * 40
+        claim1 = store.acquire_claim(task_id, "worker-1", 60.0)
+        assert claim1 is not None
+        init_inputs = OperationInputs(
+            task_id=task_id, repository="acme/demo", baseline_sha=baseline,
+            contract_digest=contract_hash, workload_digest=None, role="IMPLEMENT",
+            candidate_sha=None, plan_digest=None, challenge_digest=None, approval_digest=None,
+        )
+        r1 = reserve_attempt(store, init_inputs, claim_id=claim1, command=impl_cmd)
+        finish_attempt(store, r1, ExecutionStatus.SUCCEEDED, candidate_sha=orig_sha)
+        store.add_candidate(task_id, orig_sha, "beta", durable_handoff=True)
+        store.release_claim(claim1)
+
+        # Record audited rebase from orig_sha -> rebased_sha
+        store.add_candidate(task_id, rebased_sha, "beta", durable_handoff=True)
+        store.add_audit_event(
+            "candidate.implementation_identity_derived",
+            {"task_id": task_id, "from_candidate": orig_sha, "candidate_sha": rebased_sha, "kind": "rebase", "command_digest": impl_cmd["command_digest"]},
+        )
+        store.add_audit_event(
+            "integration.rebased",
+            {"task_id": task_id, "from_candidate": orig_sha, "candidate_sha": rebased_sha, "onto": baseline, "ref": "refs/heads/wave/staging"},
+        )
+        # Queue remediation against rebased_sha
+        rem_id = store.add_task_remediation(task_id, "REVIEW", rebased_sha)
+        retry_id = store.add_audit_event(
+            "task.remediation_queued",
+            {"task_id": task_id, "candidate_sha": rebased_sha, "stage": "REVIEW", "budget_epoch": 0, "remediation_id": rem_id, "finding_count": 1},
+        )
+        store.conn.execute("UPDATE task_remediations SET retry_event_id=? WHERE id=?", (retry_id, rem_id))
+        claim2 = store.acquire_claim(task_id, "worker-1", 60.0)
+        assert claim2 is not None
+        store.conn.execute("UPDATE retry_attempts SET state='CLAIMED', claim_id=? WHERE retry_event_id=?", (claim2, retry_id))
+        store.conn.commit()
+
+        repair_inputs = OperationInputs(
+            task_id=task_id, repository="acme/demo", baseline_sha=baseline,
+            contract_digest=contract_hash, workload_digest=None, role="IMPLEMENT",
+            candidate_sha=rebased_sha, plan_digest=None, challenge_digest=None, approval_digest=None,
+        )
+        r2 = reserve_attempt(store, repair_inputs, claim_id=claim2, command=impl_cmd)
+        finish_attempt(store, r2, ExecutionStatus.SUCCEEDED, candidate_sha=fixed_sha)
+        assert recovery_problem(store, task_id=task_id) is None

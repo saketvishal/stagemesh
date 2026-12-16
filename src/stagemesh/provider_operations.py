@@ -607,7 +607,8 @@ def _repair_inputs(
         raise OperationRefusal('operation_input_authorization_required')
     if replace(old, candidate_sha=inputs.candidate_sha, authorization_digest=None) != replace(inputs, authorization_digest=None):
         raise OperationRefusal('operation_input_authorization_required')
-    _repair_predecessor(latest, inputs, history)
+    now = time.time()
+    _repair_predecessor(store, latest, inputs, history, before_time=now)
     allowance = _repair_allowance(store, inputs, claim_id)
     payload: JsonObject = dict(version=1, reason='CANDIDATE_REPAIR', task_id=inputs.task_id,
         claim_id=claim_id, predecessor_operation=latest['operation_digest'], old_inputs_digest=_digest(latest['inputs']),
@@ -619,7 +620,7 @@ def _repair_inputs(
         raise OperationRefusal('operation_authorization_conflict')
     if not existing:
         store.conn.execute('INSERT INTO audit_events VALUES (?,?,?,?)',
-                           (str(uuid.uuid4()), AUTH_EVENT, json.dumps(payload, sort_keys=True), time.time()))
+                           (str(uuid.uuid4()), AUTH_EVENT, json.dumps(payload, sort_keys=True), now))
     return replace(inputs, authorization_digest=str(payload['receipt_digest']))
 
 
@@ -628,10 +629,32 @@ def _repair_authority(inputs: OperationInputs) -> str:
                     if key not in {'candidate_sha', 'plan_digest', 'challenge_digest', 'approval_digest', 'authorization_digest'}})
 
 
-def _repair_predecessor(previous: JsonObject, inputs: OperationInputs, history: list[JsonObject]) -> None:
+def _repair_predecessor(
+    store: Store,
+    previous: JsonObject,
+    inputs: OperationInputs,
+    history: list[JsonObject],
+    *,
+    before_time: float | None = None,
+    max_rowid: int | None = None,
+) -> None:
     terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == previous['digest']]
-    if len(terminal) != 1 or terminal[0]['status'] != ExecutionStatus.SUCCEEDED or terminal[0]['candidate_sha'] != inputs.candidate_sha:
+    if len(terminal) != 1 or terminal[0]['status'] != ExecutionStatus.SUCCEEDED:
         raise OperationRefusal('operation_input_authorization_required')
+    prev_sha = terminal[0]['candidate_sha']
+    if prev_sha == inputs.candidate_sha:
+        return
+    if not _text(prev_sha) or not _text(inputs.candidate_sha):
+        raise OperationRefusal('operation_input_authorization_required')
+    from .provider_review_operations import _audited_rebase_chain
+    _audited_rebase_chain(
+        store,
+        inputs.task_id,
+        str(prev_sha),
+        str(inputs.candidate_sha),
+        before_time=before_time,
+        max_rowid=max_rowid,
+    )
 
 
 def _repair_allowance(store: Store, inputs: OperationInputs, claim_id: str | None) -> JsonObject:
@@ -812,10 +835,21 @@ def _validate_authorized_transition(store: Store, value: JsonObject, records: li
             or receipt['new_inputs_digest'] != _digest(_raw_inputs(current)) or receipt['authority_digest'] != _repair_authority(current)
             or replace(old, candidate_sha=current.candidate_sha, authorization_digest=None) != replace(current, authorization_digest=None)):
         raise OperationRefusal('operation_authorization_invalid')
-    _repair_predecessor(previous[-1], current, records)
+    receipt_rowid, receipt_time = _auth_receipt_position(store, str(receipt['receipt_digest']))
+    _repair_predecessor(
+        store, previous[-1], current, records, before_time=receipt_time, max_rowid=receipt_rowid,
+    )
     first = [r for r in records if r['event'] == 'intent' and r['operation_digest'] == value['operation_digest']]
     if not first and value['claim_id'] != receipt['claim_id']:
         raise OperationRefusal('operation_authorization_invalid')
+
+
+def _auth_receipt_position(store: Store, receipt_digest: str) -> tuple[int, float]:
+    for row in store.conn.execute('SELECT rowid, payload, created_at FROM audit_events WHERE event_type=? ORDER BY rowid', (AUTH_EVENT,)):
+        data = json.loads(row['payload'])
+        if isinstance(data, dict) and data.get('receipt_digest') == receipt_digest:
+            return int(row['rowid']), float(row['created_at'])
+    raise OperationRefusal('operation_authorization_invalid')
 
 
 def _consumed_attempts(intents: list[JsonObject], records: list[JsonObject]) -> int:
