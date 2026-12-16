@@ -1098,33 +1098,39 @@ class Reviewer:
                        and _role_execution_verified(store, task_id, candidate_sha, bound.digest, self.adverse_policy,
                                                    ROLE_NORMAL, _payload_role(p, ROLE_NORMAL))
                        and p["review_roles"][ROLE_NORMAL].get("verdict") == VERDICT_PASS), None)
-        if normal is not None and self._needs_model_bound_normal_refresh(
-            store, task_id, candidate_sha, project, normal,
-        ):
-            return self._review_role(
-                store, task_id, candidate_sha, project,
-                role=ROLE_NORMAL,
-                preferred_providers=preferred_providers,
-                refresh_model_identity=True,
+        if normal is not None:
+            refresh_excluded = self._model_bound_normal_refresh_exclusions(
+                store, task_id, candidate_sha, project, normal,
             )
+            if refresh_excluded is not None:
+                return self._review_role(
+                    store, task_id, candidate_sha, project,
+                    role=ROLE_NORMAL,
+                    preferred_providers=preferred_providers,
+                    refresh_model_identity=True,
+                    refresh_excluded_commands=refresh_excluded,
+                )
         return self._review_role(store, task_id, candidate_sha, project,
                                  role=ROLE_ADVERSE if normal else ROLE_NORMAL,
                                  preferred_providers=preferred_providers,
                                  prior_roles={ROLE_NORMAL: normal} if normal else None)
 
-    def _needs_model_bound_normal_refresh(
+    def _model_bound_normal_refresh_exclusions(
         self, store: Store, task_id: str, candidate_sha: str, project: Path, normal: Mapping[str, object],
-    ) -> bool:
-        """Return True only when an unmodeled historic NORMAL review blocks same-provider model-based ADVERSE
-        and no cross-provider ADVERSE reviewer is eligible, while an eligible provider can satisfy both roles
-        with distinct canonical live-qualified models."""
+    ) -> tuple[str, ...] | None:
+        """Return command digests to exclude during a model-bound NORMAL refresh (possibly empty tuple),
+        or None when no refresh should happen. Only authorizes refresh when an unmodeled historic NORMAL
+        review blocks same-provider model-based ADVERSE, no cross-provider ADVERSE reviewer is eligible,
+        and an eligible provider can satisfy both REVIEW_NORMAL and REVIEW_ADVERSE with distinct canonical
+        live-qualified models. Excludes any NORMAL variant whose canonical model would leave no distinct
+        ADVERSE model available."""
         if self.review_pool is None:
-            return False
+            return None
         if not getattr(self.review_pool, "allow_same_provider_model_independence", False):
-            return False
+            return None
         model_routing_enabled = getattr(self.review_pool, "_model_routing_enabled", None)
         if not callable(model_routing_enabled) or not model_routing_enabled():
-            return False
+            return None
         normal_provider = str(normal.get("provider") or "")
         normal_eff = normal.get("verified_effective_model")
         if (
@@ -1132,10 +1138,10 @@ class Reviewer:
             and normal_eff.strip()
             and _valid_role_model_policy(normal.get("model_policy"), normal_provider) is not None
         ):
-            return False  # existing NORMAL receipt already carries verified model-bound identity
+            return None  # existing NORMAL receipt already carries verified model-bound identity
         frozen_implementer = implementation_identity(store, task_id, candidate_sha)
         if frozen_implementer is None:
-            return False
+            return None
         scope_supervisor = getattr(self.review_pool, "supervisor", None)
         selection_pool = (
             getattr(self.review_pool, "pool", None)
@@ -1143,7 +1149,7 @@ class Reviewer:
             else self.review_pool
         )
         if selection_pool is None or not hasattr(selection_pool, "evaluate") or not hasattr(selection_pool, "eligible_model_adapters"):
-            return False
+            return None
         from .domain import Stage
         from .provider_models import canonical_model_id
         from .provider_pool import _commands, _governed_review_problem
@@ -1186,35 +1192,44 @@ class Reviewer:
             if implementer and _same_provider(ad.name, implementer):
                 continue
             if _usable_variants(ad, "REVIEW_ADVERSE", both_commands):
-                return False
+                return None
 
         # Priority 2: refresh NORMAL only if a provider independent of the implementer can execute both
-        # REVIEW_NORMAL and REVIEW_ADVERSE with proven distinct canonical models.
+        # REVIEW_NORMAL and REVIEW_ADVERSE with proven distinct canonical models. Exclude any NORMAL
+        # variant that would consume the provider's sole ADVERSE model.
+        can_refresh = False
+        excluded_for_refresh: set[str] = set()
         for ad in eligible_adapters:
             if implementer and _same_provider(ad.name, implementer):
                 continue
             aliases = ad.alias_map() if hasattr(ad, "alias_map") else {}
-            normal_models = {
-                canonical_model_id(req, aliases)
-                for var in _usable_variants(ad, "REVIEW_NORMAL", impl_commands)
-                for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
-                if isinstance(req, str) and req.strip()
-            }
+            normal_variants = _usable_variants(ad, "REVIEW", impl_commands)
             adverse_models = {
                 canonical_model_id(req, aliases)
                 for var in _usable_variants(ad, "REVIEW_ADVERSE", impl_commands)
                 for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
                 if isinstance(req, str) and req.strip()
             }
-            if any(m_n != m_a for m_n in normal_models for m_a in adverse_models):
-                return True
-        return False
+            for var in normal_variants:
+                req = var.requested_model_for("review") if hasattr(var, "requested_model_for") else None
+                if not isinstance(req, str) or not req.strip():
+                    for cmd in _commands(var, "review"):
+                        excluded_for_refresh.add(command_digest(cmd))
+                    continue
+                m_n = canonical_model_id(req, aliases)
+                if any(m_a != m_n for m_a in adverse_models):
+                    can_refresh = True
+                else:
+                    for cmd in _commands(var, "review"):
+                        excluded_for_refresh.add(command_digest(cmd))
+        return tuple(sorted(excluded_for_refresh)) if can_refresh else None
 
     def _review_role(
         self, store: Store, task_id: str, candidate_sha: str, project: Path, *,
         role: str | None = None, prior_roles: dict | None = None,
         preferred_providers: tuple[str, ...] = (),
         refresh_model_identity: bool = False,
+        refresh_excluded_commands: tuple[str, ...] = (),
     ) -> EvidenceStatus:
         require_frozen_workload_selection(project, store, task_id)
         execution_id: str | None = None
@@ -1252,6 +1267,8 @@ class Reviewer:
                     excluded_commands = set(frozen_implementer["alias_digests"])
                     if normal:
                         excluded_commands.update(normal["alias_digests"])
+                    if refresh_excluded_commands:
+                        excluded_commands.update(refresh_excluded_commands)
                     select_review = self.review_pool.review_adapter
                     try:
                         parameters = inspect.signature(select_review).parameters.values()
@@ -1274,19 +1291,22 @@ class Reviewer:
                         adapter, verdicts = None, []
                     else:
                         prior_role_kwargs: dict[str, object] = {}
+                        try:
+                            sel_params = list(inspect.signature(selection_pool.review_adapter).parameters.values())
+                        except (AttributeError, TypeError, ValueError):
+                            sel_params = []
+                        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sel_params)
+                        param_names = {p.name for p in sel_params}
                         if normal and isinstance(normal.get("provider"), str) and normal["provider"]:
-                            try:
-                                sel_params = list(inspect.signature(selection_pool.review_adapter).parameters.values())
-                            except (AttributeError, TypeError, ValueError):
-                                sel_params = []
-                            has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sel_params)
-                            param_names = {p.name for p in sel_params}
                             if has_varkw or "prior_role_providers" in param_names:
                                 prior_role_kwargs["prior_role_providers"] = (str(normal["provider"]),)
                             if has_varkw or "prior_role_identities" in param_names:
                                 prior_role_kwargs["prior_role_identities"] = (normal,)
-                            if role == ROLE_ADVERSE and (has_varkw or "review_role" in param_names):
+                        if has_varkw or "review_role" in param_names:
+                            if role == ROLE_ADVERSE:
                                 prior_role_kwargs["review_role"] = "REVIEW_ADVERSE"
+                            elif role == ROLE_NORMAL and refresh_model_identity:
+                                prior_role_kwargs["review_role"] = "REVIEW"
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
                             **_pool_project_context(selection_pool, project),

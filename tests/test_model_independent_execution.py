@@ -2085,7 +2085,9 @@ def test_unmodeled_historic_normal_review_refreshes_once_for_same_provider_model
         assert status_1m == EvidenceStatus.CAPACITY
         assert not [r for r in review_authorizations(store) if r.get("reason") == MODEL_REFRESH_REASON]
 
-        # Phase 2B (Positive): Configure 2 distinct live-qualified models on alpha -> Tick 1 refreshes NORMAL, Tick 2 passes ADVERSE.
+        # Phase 2B (Positive): Configure role_models where REVIEW_NORMAL lists ["model-b", "model-a"]
+        # and REVIEW_ADVERSE has ONLY ["model-b"] -> Tick 1 must exclude sole ADVERSE model "model-b"
+        # and refresh NORMAL with "model-a", so Tick 2 passes ADVERSE with "model-b"!
         cfg_two_models = {
             "authorization": {"unattended_providers": ["beta", "alpha"]},
             "routing": {
@@ -2098,7 +2100,11 @@ def test_unmodeled_historic_normal_review_refreshes_once_for_same_provider_model
                 "alpha": {
                     "command": _cmd(rev_stub),
                     "capabilities": ["REVIEW"],
-                    "models": ["model-a", "model-b"],
+                    "models": ["model-b", "model-a"],
+                    "role_models": {
+                        "REVIEW": ["model-b", "model-a"],
+                        "REVIEW_ADVERSE": ["model-b"],
+                    },
                     "model_flag": "--model",
                 },
             },
@@ -2200,6 +2206,7 @@ def test_review_model_identity_refresh_operation_is_single_use_and_replays_clean
 
         alpha = next(a for a in adapters if a.name == "alpha")
         rev_cmd = alpha.review_command_identity()
+        pinned_cmd = alpha.with_model("model-a", "review").review_command_identity()
         gov_inputs = OperationInputs(
             task_id=task_id,
             repository="acme/demo",
@@ -2215,15 +2222,35 @@ def test_review_model_identity_refresh_operation_is_single_use_and_replays_clean
         r_hist = reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
         finish_attempt(store, r_hist, ExecutionStatus.SUCCEEDED, candidate_sha=candidate_sha)
         with pytest.raises(OperationRefusal, match="operation_completed"):
-            reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
+            reserve_attempt(store, gov_inputs, claim_id=None, command=pinned_cmd)
 
         tok = enter_review(store, project, task_id, candidate_sha, "normal", refresh_model_identity=True)
         try:
-            r_ref = reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
-            finish_attempt(store, r_ref, ExecutionStatus.SUCCEEDED, candidate_sha=candidate_sha)
-            assert len([r for r in review_authorizations(store) if r.get("reason") == MODEL_REFRESH_REASON]) == 1
-            assert recovery_problem(store, task_id=task_id) is None
+            # Refused while allow_same_provider_model_independence is disabled in config.
+            with pytest.raises(OperationRefusal, match="operation_input_authorization_required"):
+                reserve_attempt(store, gov_inputs, claim_id=None, command=pinned_cmd)
+
+            # Enable allow_same_provider_model_independence in project config.
+            cfg_enabled = {
+                **cfg_data,
+                "routing": {**cfg_data["routing"], "allow_same_provider_model_independence": True},
+            }
+            (project / ".stagemesh" / "config.json").write_text(json.dumps(cfg_enabled, indent=2), encoding="utf-8")
+
+            # Still refused when command lacks a requested_model pin.
             with pytest.raises(OperationRefusal, match="operation_input_authorization_required"):
                 reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
+
+            # Authorized once with a model-pinned command and bound to the exact predecessor evidence ID.
+            r_ref = reserve_attempt(store, gov_inputs, claim_id=None, command=pinned_cmd)
+            finish_attempt(store, r_ref, ExecutionStatus.SUCCEEDED, candidate_sha=candidate_sha)
+            refresh_receipts = [r for r in review_authorizations(store) if r.get("reason") == MODEL_REFRESH_REASON]
+            assert len(refresh_receipts) == 1
+            assert refresh_receipts[0]["predecessor_evidence_id"]
+            assert recovery_problem(store, task_id=task_id) is None
+
+            # Chaining a second refresh off the refreshed operation is refused (single-use).
+            with pytest.raises(OperationRefusal, match="operation_input_authorization_required"):
+                reserve_attempt(store, gov_inputs, claim_id=None, command=pinned_cmd)
         finally:
             leave_review(tok)

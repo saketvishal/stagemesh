@@ -307,7 +307,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
     with store.conn.atomic():
         history = _history(store)
         _validate_claim(store, claim_id, inputs.task_id, active=True)
-        inputs = _repair_inputs(store, inputs, claim_id, history)
+        inputs = _repair_inputs(store, inputs, claim_id, history, command=command)
         if inputs.role == 'CHALLENGER' and inputs.challenge_digest is not None:
             from .provider_planning_operations import validate_legacy_dispatch
             validate_legacy_dispatch(store, inputs, command)
@@ -574,7 +574,9 @@ def _raw_inputs(inputs: OperationInputs) -> JsonObject:
     return asdict(replace(inputs, authorization_digest=None))
 
 
-def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, history: list[JsonObject]) -> OperationInputs:
+def _repair_inputs(
+    store: Store, inputs: OperationInputs, claim_id: str | None, history: list[JsonObject], *, command: JsonObject | None = None,
+) -> OperationInputs:
     previous = [r for r in history if r['event'] == 'intent' and _input(r['inputs']).scope == inputs.scope]
     if not previous:
         if inputs.authorization_digest is not None:
@@ -591,7 +593,7 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
             if review_model_refresh_requested():
                 latest_terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']]
                 if len(latest_terminal) == 1 and latest_terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
-                    return authorize_review_model_refresh(store, inputs, latest, history)
+                    return authorize_review_model_refresh(store, inputs, latest, history, command=command)
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')
