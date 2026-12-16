@@ -586,6 +586,12 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
     latest = previous[-1]
     old = _input(latest['inputs'])
     if _raw_inputs(old) == _raw_inputs(inputs):
+        if inputs.role == 'REVIEW_NORMAL':
+            from .provider_review_operations import authorize_review_model_refresh, review_model_refresh_requested
+            if review_model_refresh_requested():
+                latest_terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']]
+                if len(latest_terminal) == 1 and latest_terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
+                    return authorize_review_model_refresh(store, inputs, latest, history)
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')

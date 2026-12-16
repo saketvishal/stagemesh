@@ -1979,3 +1979,251 @@ def test_live_acceptance_qualifies_and_binds_configured_model_variants(tmp_path:
         assert _live_command_error(payload, bad_variant, "alpha", "review") is not None
         with pytest.raises(OperationRefusal, match=PROVIDER_QUALIFICATION_COMMAND_CHANGED):
             require_dispatch_readiness(store, "alpha", "review", adapter=bad_variant)
+
+
+def test_unmodeled_historic_normal_review_refreshes_once_for_same_provider_model_adverse(tmp_path: Path) -> None:
+    """When an existing candidate has only a historic unmodeled NORMAL review and same-provider
+    model independence is later enabled with >=2 distinct live-qualified models (and no cross-provider
+    ADVERSE reviewer is eligible), Reviewer refreshes NORMAL once with a model-bound receipt
+    (preserving the historic receipt and candidate) and then completes ADVERSE with a distinct model.
+    With only 1 model, it must still fail closed without refreshing."""
+    from stagemesh.provider_acceptance import LIVE_PROVIDER_ACCEPTANCE_EVENT, run_live_provider_smoke
+    from stagemesh.provider_operations import recovery_problem
+    from stagemesh.provider_review_operations import MODEL_REFRESH_REASON, review_authorizations
+    from stagemesh.review import AdverseReviewPolicy, adverse_gate
+
+    log_file = tmp_path / "calls.jsonl"
+    impl_stub = _make_dual_role_stub(tmp_path, "prov_impl", log_file)
+    rev_stub = _make_dual_role_stub(tmp_path, "prov_rev", log_file)
+
+    # Phase 1: Legacy config (no model routing, no same-provider model independence) -> produces unmodeled NORMAL receipt.
+    legacy_cfg_data = {
+        "authorization": {"unattended_providers": ["beta", "alpha"]},
+        "routing": {
+            "require_independent_review": True,
+            "pools": {"IMPLEMENT": ["beta"], "REVIEW": ["alpha"]},
+        },
+        "providers": {
+            "beta": {"command": _cmd(impl_stub), "capabilities": ["IMPLEMENT"]},
+            "alpha": {"command": _cmd(rev_stub), "capabilities": ["REVIEW"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, legacy_cfg_data)
+    with closing(store):
+        task_id = "task-refresh-normal"
+        _create_task(store, project, task_id, baseline)
+        cfg1 = load_config(project, detect_remote=False)
+        adapters1 = adapters_from_config(cfg1, unattended=True)
+
+        pool_legacy = ProviderPool(
+            adapters1,
+            configured_stage_pools(cfg1, adapters1),
+            project=project,
+            require_independent=True,
+            log=ProviderLog(echo=False),
+        )
+        impl_res = PooledExecutor(pool_legacy).run(store, task_id, None, project)
+        assert impl_res.status is ExecutionStatus.SUCCEEDED and impl_res.candidate_sha is not None
+        candidate_sha = impl_res.candidate_sha
+
+        # Run historic unmodeled NORMAL review with alpha.
+        runner_legacy = Reviewer(
+            review_pool=pool_legacy,
+            require_independent=True,
+            separate_roles=True,
+            adverse_policy=AdverseReviewPolicy(),
+        )
+        status1 = runner_legacy.review(store, task_id, candidate_sha, project)
+        assert status1 == EvidenceStatus.PASSED
+        bound = contract_for_candidate(store, task_id, candidate_sha, project)
+        historic_reviews = store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        assert len(historic_reviews) == 1
+        assert historic_reviews[0]["review_role"] == "normal"
+        assert "verified_effective_model" not in historic_reviews[0]["review_roles"]["normal"]
+
+        # Phase 2A (Negative / TEST D): Enable policy with ONLY 1 model on alpha -> must NOT refresh; must fail closed.
+        cfg_one_model = {
+            "authorization": {"unattended_providers": ["beta", "alpha"]},
+            "routing": {
+                "require_independent_review": True,
+                "allow_same_provider_model_independence": True,
+                "pools": {"IMPLEMENT": ["beta"], "REVIEW": ["alpha"]},
+            },
+            "providers": {
+                "beta": {"command": _cmd(impl_stub), "capabilities": ["IMPLEMENT"]},
+                "alpha": {
+                    "command": _cmd(rev_stub),
+                    "capabilities": ["REVIEW"],
+                    "models": ["model-a"],
+                    "model_flag": "--model",
+                },
+            },
+        }
+        (project / ".stagemesh" / "config.json").write_text(json.dumps(cfg_one_model, indent=2), encoding="utf-8")
+        cfg_1m = load_config(project, detect_remote=False)
+        adapters_1m = adapters_from_config(cfg_1m, unattended=True)
+        alpha_1m = next(a for a in adapters_1m if a.name == "alpha")
+        res_1m = run_live_provider_smoke(alpha_1m, timeout_seconds=30.0)
+        assert res_1m.status == "PASS"
+        store.add_audit_event(LIVE_PROVIDER_ACCEPTANCE_EVENT, res_1m.to_payload())
+
+        pool_1m = ProviderPool(
+            adapters_1m,
+            configured_stage_pools(cfg_1m, adapters_1m),
+            project=project,
+            require_independent=True,
+            log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        runner_1m = Reviewer(
+            review_pool=pool_1m,
+            require_independent=True,
+            separate_roles=True,
+            adverse_policy=AdverseReviewPolicy(),
+        )
+        status_1m = runner_1m.review(store, task_id, candidate_sha, project)
+        assert status_1m == EvidenceStatus.CAPACITY
+        assert not [r for r in review_authorizations(store) if r.get("reason") == MODEL_REFRESH_REASON]
+
+        # Phase 2B (Positive): Configure 2 distinct live-qualified models on alpha -> Tick 1 refreshes NORMAL, Tick 2 passes ADVERSE.
+        cfg_two_models = {
+            "authorization": {"unattended_providers": ["beta", "alpha"]},
+            "routing": {
+                "require_independent_review": True,
+                "allow_same_provider_model_independence": True,
+                "pools": {"IMPLEMENT": ["beta"], "REVIEW": ["alpha"]},
+            },
+            "providers": {
+                "beta": {"command": _cmd(impl_stub), "capabilities": ["IMPLEMENT"]},
+                "alpha": {
+                    "command": _cmd(rev_stub),
+                    "capabilities": ["REVIEW"],
+                    "models": ["model-a", "model-b"],
+                    "model_flag": "--model",
+                },
+            },
+        }
+        (project / ".stagemesh" / "config.json").write_text(json.dumps(cfg_two_models, indent=2), encoding="utf-8")
+        cfg_2m = load_config(project, detect_remote=False)
+        adapters_2m = adapters_from_config(cfg_2m, unattended=True)
+        alpha_2m = next(a for a in adapters_2m if a.name == "alpha")
+        res_2m = run_live_provider_smoke(alpha_2m, timeout_seconds=30.0)
+        assert res_2m.status == "PASS"
+        store.add_audit_event(LIVE_PROVIDER_ACCEPTANCE_EVENT, res_2m.to_payload())
+
+        pool_2m = ProviderPool(
+            adapters_2m,
+            configured_stage_pools(cfg_2m, adapters_2m),
+            project=project,
+            require_independent=True,
+            log=ProviderLog(echo=False),
+            allow_same_provider_model_independence=True,
+        )
+        runner_2m = Reviewer(
+            review_pool=pool_2m,
+            require_independent=True,
+            separate_roles=True,
+            adverse_policy=AdverseReviewPolicy(),
+        )
+        # Tick 1: fresh model-bound NORMAL review on the preserved candidate.
+        status_refresh = runner_2m.review(store, task_id, candidate_sha, project)
+        assert status_refresh == EvidenceStatus.PASSED
+
+        # Tick 2: separate ADVERSE review with distinct verified model.
+        status_adverse = runner_2m.review(store, task_id, candidate_sha, project)
+        assert status_adverse == EvidenceStatus.PASSED
+
+        # Verify historic unmodeled NORMAL receipt is still preserved, fresh NORMAL + ADVERSE have distinct models,
+        # adverse_gate passes, and full operation ledger replay is clean.
+        all_reviews = store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.REVIEW, bound.digest)
+        normal_receipts = [p for p in all_reviews if p.get("review_role") == "normal"]
+        adverse_receipts = [p for p in all_reviews if p.get("review_role") == "adverse" and p.get("review_verdict") == "PASS"]
+        assert len(normal_receipts) == 2
+        assert "verified_effective_model" not in normal_receipts[0]["review_roles"]["normal"]
+        assert normal_receipts[1]["review_roles"]["normal"]["verified_effective_model"] == "model-a"
+        assert len(adverse_receipts) == 1
+        assert adverse_receipts[0]["adverse_role_independence_basis"] == "same_provider_distinct_verified_model"
+        assert adverse_receipts[0]["review_roles"]["normal"]["verified_effective_model"] == "model-a"
+        assert adverse_receipts[0]["review_roles"]["adverse"]["verified_effective_model"] == "model-b"
+
+        gate = adverse_gate(store, task_id, candidate_sha, bound.digest, runner_2m.adverse_policy)
+        assert gate.allowed is True, gate.reasons
+        assert recovery_problem(store, task_id=task_id) is None
+
+
+def test_review_model_identity_refresh_operation_is_single_use_and_replays_cleanly(tmp_path: Path) -> None:
+    """Governed provider_operations REVIEW_NORMAL allows at most one REVIEW_MODEL_IDENTITY_REFRESH
+    when only unmodeled NORMAL evidence exists, refuses without the explicit flag, refuses chaining
+    off a prior refresh, and replays cleanly via recovery_problem."""
+    from stagemesh.provider_operations import OperationInputs, OperationRefusal, finish_attempt, recovery_problem, reserve_attempt
+    from stagemesh.provider_review_operations import (
+        MODEL_REFRESH_REASON,
+        enter_review,
+        leave_review,
+        review_authorizations,
+    )
+    from stagemesh.review import AdverseReviewPolicy
+
+    log_file = tmp_path / "calls.jsonl"
+    impl_stub = _make_dual_role_stub(tmp_path, "prov_impl", log_file)
+    rev_stub = _make_dual_role_stub(tmp_path, "prov_rev", log_file)
+    cfg_data = {
+        "authorization": {"unattended_providers": ["beta", "alpha"]},
+        "routing": {
+            "require_independent_review": True,
+            "pools": {"IMPLEMENT": ["beta"], "REVIEW": ["alpha"]},
+        },
+        "providers": {
+            "beta": {"command": _cmd(impl_stub), "capabilities": ["IMPLEMENT"]},
+            "alpha": {"command": _cmd(rev_stub), "capabilities": ["REVIEW"]},
+        },
+    }
+    project, store, baseline = _init_repo(tmp_path, cfg_data)
+    with closing(store):
+        task_id = "task-refresh-op"
+        _create_task(store, project, task_id, baseline)
+        cfg = load_config(project, detect_remote=False)
+        adapters = adapters_from_config(cfg, unattended=True)
+        pool = ProviderPool(
+            adapters,
+            configured_stage_pools(cfg, adapters),
+            project=project,
+            require_independent=True,
+            log=ProviderLog(echo=False),
+        )
+        impl_res = PooledExecutor(pool).run(store, task_id, None, project)
+        assert impl_res.status is ExecutionStatus.SUCCEEDED and impl_res.candidate_sha is not None
+        candidate_sha = impl_res.candidate_sha
+        runner = Reviewer(review_pool=pool, require_independent=True, separate_roles=True, adverse_policy=AdverseReviewPolicy())
+        assert runner.review(store, task_id, candidate_sha, project) == EvidenceStatus.PASSED
+        bound = contract_for_candidate(store, task_id, candidate_sha, project)
+
+        alpha = next(a for a in adapters if a.name == "alpha")
+        rev_cmd = alpha.review_command_identity()
+        gov_inputs = OperationInputs(
+            task_id=task_id,
+            repository="acme/demo",
+            baseline_sha=baseline,
+            contract_digest=bound.digest,
+            workload_digest=None,
+            role="REVIEW_NORMAL",
+            candidate_sha=candidate_sha,
+            plan_digest=None,
+            challenge_digest=None,
+            approval_digest=None,
+        )
+        r_hist = reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
+        finish_attempt(store, r_hist, ExecutionStatus.SUCCEEDED, candidate_sha=candidate_sha)
+        with pytest.raises(OperationRefusal, match="operation_completed"):
+            reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
+
+        tok = enter_review(store, project, task_id, candidate_sha, "normal", refresh_model_identity=True)
+        try:
+            r_ref = reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
+            finish_attempt(store, r_ref, ExecutionStatus.SUCCEEDED, candidate_sha=candidate_sha)
+            assert len([r for r in review_authorizations(store) if r.get("reason") == MODEL_REFRESH_REASON]) == 1
+            assert recovery_problem(store, task_id=task_id) is None
+            with pytest.raises(OperationRefusal, match="operation_input_authorization_required"):
+                reserve_attempt(store, gov_inputs, claim_id=None, command=rev_cmd)
+        finally:
+            leave_review(tok)

@@ -33,6 +33,7 @@ class ReviewDispatch:
     pending: DispatchIntent | None = None
     cleanup_confirmed: bool = False
     lifecycle_execution_id: str | None = None
+    refresh_model_identity: bool = False
 
 
 _current: ContextVar[ReviewDispatch | None] = ContextVar('review_dispatch_operation', default=None)
@@ -61,11 +62,31 @@ def review_context(store: Store | None, project: Path, task: str | None, candida
     return scope.store, scope.task
 
 
-def enter_review(store: Store, project: Path, task: str, candidate: str, role: str | None) -> Token[ReviewDispatch | None]:
+def enter_review(
+    store: Store,
+    project: Path,
+    task: str,
+    candidate: str,
+    role: str | None,
+    *,
+    refresh_model_identity: bool = False,
+) -> Token[ReviewDispatch | None]:
     if role not in {None, 'normal', 'adverse'}:
         raise OperationRefusal('operation_role_invalid')
-    scope = ReviewDispatch(store, project.resolve(), task, candidate, 'REVIEW_ADVERSE' if role == 'adverse' else 'REVIEW_NORMAL')
+    scope = ReviewDispatch(
+        store,
+        project.resolve(),
+        task,
+        candidate,
+        'REVIEW_ADVERSE' if role == 'adverse' else 'REVIEW_NORMAL',
+        refresh_model_identity=bool(refresh_model_identity and role != 'adverse'),
+    )
     return _current.set(scope)
+
+
+def review_model_refresh_requested() -> bool:
+    scope = _current.get()
+    return bool(scope is not None and scope.refresh_model_identity)
 
 
 def leave_review(token: Token[ReviewDispatch | None]) -> None:
@@ -136,26 +157,149 @@ def finish_review(*, success: bool, reason: str | None = None, publish: Callable
 
 
 REPAIR_EVENT = 'provider.review_repair_authorized'
+MODEL_REFRESH_REASON = 'REVIEW_MODEL_IDENTITY_REFRESH'
 _REPAIR_FIELDS = {'version', 'reason', 'task_id', 'role', 'predecessor_operation',
     'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'implementation_intent',
     'implementation_terminal', 'implementation_authorization', 'allowance_digest', 'receipt_digest'}
+_MODEL_REFRESH_FIELDS = {'version', 'reason', 'task_id', 'role', 'candidate_sha', 'predecessor_operation',
+    'predecessor_intent', 'predecessor_terminal', 'old_inputs_digest', 'new_inputs_digest',
+    'authority_digest', 'receipt_digest'}
 
 
 def review_authorizations(store: Store) -> list[JsonObject]:
-    """Review reuses the consumed implementation repair; it grants no new repair."""
+    """Review reuses the consumed implementation repair or a single-use model-identity refresh."""
     from . import provider_operations as ledger
     implementation = ledger._authorizations(store)
     records: list[JsonObject] = []
-    consumed: set[tuple[str, str]] = set()
+    consumed: set[tuple[str, ...]] = set()
     for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (REPAIR_EVENT,)):
         value = json.loads(row[0], object_pairs_hook=ledger._unique)
-        _validate_review_receipt(value, implementation)
-        key = (str(value['implementation_intent']), str(value['role']))
+        if isinstance(value, dict) and value.get('reason') == MODEL_REFRESH_REASON:
+            _validate_model_refresh_receipt(value)
+            key: tuple[str, ...] = ('model_refresh', str(value['predecessor_intent']), str(value['role']))
+        else:
+            _validate_review_receipt(value, implementation)
+            key = (str(value['implementation_intent']), str(value['role']))
         if key in consumed:
             raise OperationRefusal('operation_authorization_conflict')
         consumed.add(key)
         records.append(value)
     return records
+
+
+def _validate_model_refresh_receipt(value: object) -> None:
+    from . import provider_operations as ledger
+    if not isinstance(value, dict) or set(value) != _MODEL_REFRESH_FIELDS:
+        raise OperationRefusal('operation_authorization_invalid')
+    if type(value['version']) is not int or value['version'] != 1 or value['reason'] != MODEL_REFRESH_REASON:
+        raise OperationRefusal('operation_authorization_invalid')
+    if value['role'] != 'REVIEW_NORMAL' or not ledger._text(value['task_id']) or not ledger._text(value['candidate_sha']):
+        raise OperationRefusal('operation_authorization_invalid')
+    hex_fields = _MODEL_REFRESH_FIELDS - {'version', 'reason', 'task_id', 'role', 'candidate_sha'}
+    if any(not ledger._hex(value[key]) for key in hex_fields):
+        raise OperationRefusal('operation_authorization_invalid')
+    if value['receipt_digest'] != ledger._digest({key: val for key, val in value.items() if key != 'receipt_digest'}):
+        raise OperationRefusal('operation_authorization_invalid')
+
+
+def _normal_role_has_model_identity(normal_role: object) -> bool:
+    if not isinstance(normal_role, dict):
+        return False
+    from .review import _valid_role_model_policy
+    eff = normal_role.get('verified_effective_model')
+    provider = str(normal_role.get('provider') or '')
+    return (
+        isinstance(eff, str)
+        and bool(eff.strip())
+        and _valid_role_model_policy(normal_role.get('model_policy'), provider) is not None
+    )
+
+
+def _normal_review_evidence_flags(store: Store, task_id: str, candidate_sha: str, contract_digest: str) -> tuple[bool, bool]:
+    """Return (has_unmodeled_passing_normal, has_modeled_passing_normal) from bound REVIEW evidence."""
+    from .domain import EvidenceKind
+    has_unmodeled = False
+    has_modeled = False
+    for payload in store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.REVIEW, contract_digest):
+        if payload.get('review_role') != 'normal':
+            continue
+        roles = payload.get('review_roles')
+        normal = roles.get('normal') if isinstance(roles, dict) else None
+        if not isinstance(normal, dict) or normal.get('verdict') != 'PASS':
+            continue
+        if _normal_role_has_model_identity(normal):
+            has_modeled = True
+        else:
+            has_unmodeled = True
+    return has_unmodeled, has_modeled
+
+
+def _review_model_refresh_receipt(
+    store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject], *, require_no_modeled: bool = False,
+) -> JsonObject:
+    from . import provider_operations as ledger
+    old = ledger._input(previous['inputs'])
+    if (
+        old.role != 'REVIEW_NORMAL'
+        or inputs.role != 'REVIEW_NORMAL'
+        or ledger._raw_inputs(old) != ledger._raw_inputs(inputs)
+    ):
+        raise OperationRefusal('operation_input_authorization_required')
+    _known_review_predecessor(previous, records)
+    outcomes = [r for r in records if r['event'] == 'terminal' and r['intent_digest'] == previous['digest']]
+    if len(outcomes) != 1 or outcomes[0]['status'] != 'SUCCEEDED' or outcomes[0]['candidate_sha'] != inputs.candidate_sha:
+        raise OperationRefusal('operation_input_authorization_required')
+    # Never chain a model-identity refresh off a prior model-identity refresh.
+    prior_refresh_digests = {
+        str(r['receipt_digest']) for r in review_authorizations(store) if r.get('reason') == MODEL_REFRESH_REASON
+    }
+    if old.authorization_digest in prior_refresh_digests:
+        raise OperationRefusal('operation_input_authorization_required')
+    candidates = store.conn.execute(
+        'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
+        (inputs.task_id, inputs.candidate_sha),
+    ).fetchall()
+    if len(candidates) != 1 or candidates[0][0] != 1:
+        raise OperationRefusal('operation_candidate_unproven')
+    has_unmodeled, has_modeled = _normal_review_evidence_flags(
+        store, inputs.task_id, inputs.candidate_sha, inputs.contract_digest
+    )
+    if not has_unmodeled or (require_no_modeled and has_modeled):
+        raise OperationRefusal('operation_input_authorization_required')
+    value: JsonObject = dict(
+        version=1,
+        reason=MODEL_REFRESH_REASON,
+        task_id=inputs.task_id,
+        role=inputs.role,
+        candidate_sha=inputs.candidate_sha,
+        predecessor_operation=previous['operation_digest'],
+        predecessor_intent=previous['digest'],
+        predecessor_terminal=outcomes[0]['digest'],
+        old_inputs_digest=ledger._digest(previous['inputs']),
+        new_inputs_digest=ledger._digest(ledger._raw_inputs(inputs)),
+        authority_digest=ledger._repair_authority(inputs),
+    )
+    value['receipt_digest'] = ledger._digest(value)
+    return value
+
+
+def authorize_review_model_refresh(
+    store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]
+) -> OperationInputs:
+    value = _review_model_refresh_receipt(store, inputs, previous, records, require_no_modeled=True)
+    existing = [
+        r for r in review_authorizations(store)
+        if r.get('reason') == MODEL_REFRESH_REASON
+        and (r['predecessor_intent'], r['role']) == (value['predecessor_intent'], value['role'])
+    ]
+    if existing and existing != [value]:
+        raise OperationRefusal('operation_authorization_conflict')
+    if not existing:
+        store.conn.execute(
+            'INSERT INTO audit_events VALUES (?,?,?,?)',
+            (str(uuid.uuid4()), REPAIR_EVENT, json.dumps(value, sort_keys=True), time.time()),
+        )
+    return replace(inputs, authorization_digest=str(value['receipt_digest']))
 
 
 def _validate_review_receipt(value: object, implementation: list[JsonObject]) -> None:
@@ -251,5 +395,12 @@ def validate_review_transition(store: Store, value: JsonObject, records: list[Js
         if record['event'] == 'intent' and record['operation_digest'] == value['operation_digest']:
             break
         prefix.append(record)
-    if len(receipts) != 1 or not previous or receipts[0] != _review_repair_receipt(store, current, previous[-1], prefix):
+    if len(receipts) != 1 or not previous:
+        raise OperationRefusal('operation_authorization_invalid')
+    expected = (
+        _review_model_refresh_receipt(store, current, previous[-1], prefix)
+        if receipts[0].get('reason') == MODEL_REFRESH_REASON
+        else _review_repair_receipt(store, current, previous[-1], prefix)
+    )
+    if receipts[0] != expected:
         raise OperationRefusal('operation_authorization_invalid')

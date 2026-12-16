@@ -1098,15 +1098,123 @@ class Reviewer:
                        and _role_execution_verified(store, task_id, candidate_sha, bound.digest, self.adverse_policy,
                                                    ROLE_NORMAL, _payload_role(p, ROLE_NORMAL))
                        and p["review_roles"][ROLE_NORMAL].get("verdict") == VERDICT_PASS), None)
+        if normal is not None and self._needs_model_bound_normal_refresh(
+            store, task_id, candidate_sha, project, normal,
+        ):
+            return self._review_role(
+                store, task_id, candidate_sha, project,
+                role=ROLE_NORMAL,
+                preferred_providers=preferred_providers,
+                refresh_model_identity=True,
+            )
         return self._review_role(store, task_id, candidate_sha, project,
                                  role=ROLE_ADVERSE if normal else ROLE_NORMAL,
                                  preferred_providers=preferred_providers,
                                  prior_roles={ROLE_NORMAL: normal} if normal else None)
 
+    def _needs_model_bound_normal_refresh(
+        self, store: Store, task_id: str, candidate_sha: str, project: Path, normal: Mapping[str, object],
+    ) -> bool:
+        """Return True only when an unmodeled historic NORMAL review blocks same-provider model-based ADVERSE
+        and no cross-provider ADVERSE reviewer is eligible, while an eligible provider can satisfy both roles
+        with distinct canonical live-qualified models."""
+        if self.review_pool is None:
+            return False
+        if not getattr(self.review_pool, "allow_same_provider_model_independence", False):
+            return False
+        model_routing_enabled = getattr(self.review_pool, "_model_routing_enabled", None)
+        if not callable(model_routing_enabled) or not model_routing_enabled():
+            return False
+        normal_provider = str(normal.get("provider") or "")
+        normal_eff = normal.get("verified_effective_model")
+        if (
+            isinstance(normal_eff, str)
+            and normal_eff.strip()
+            and _valid_role_model_policy(normal.get("model_policy"), normal_provider) is not None
+        ):
+            return False  # existing NORMAL receipt already carries verified model-bound identity
+        frozen_implementer = implementation_identity(store, task_id, candidate_sha)
+        if frozen_implementer is None:
+            return False
+        scope_supervisor = getattr(self.review_pool, "supervisor", None)
+        selection_pool = (
+            getattr(self.review_pool, "pool", None)
+            if scope_supervisor is not None and hasattr(self.review_pool, "pool")
+            else self.review_pool
+        )
+        if selection_pool is None or not hasattr(selection_pool, "evaluate") or not hasattr(selection_pool, "eligible_model_adapters"):
+            return False
+        from .domain import Stage
+        from .provider_models import canonical_model_id
+        from .provider_pool import _commands, _governed_review_problem
+        from .review_identity import command_digest
+
+        produced = store.conn.execute(
+            "SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (task_id, candidate_sha)
+        ).fetchone()
+        implementer = str(produced["produced_by"]) if produced is not None else None
+        verdicts = selection_pool.evaluate(
+            store, Stage.REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha, role="REVIEW_ADVERSE",
+        )
+        impl_commands = set(frozen_implementer.get("alias_digests") or ())
+        both_commands = impl_commands | set(normal.get("alias_digests") or ())
+        authority_project = project if project is not None else getattr(selection_pool, "project", None)
+
+        def _usable_variants(ad: object, role_name: str, blocked: set[str]) -> list[object]:
+            variants = selection_pool.eligible_model_adapters(store, Stage.REVIEW, ad, role=role_name)
+            if blocked:
+                variants = [
+                    var for var in variants
+                    if not any(command_digest(cmd) in blocked for cmd in _commands(var, "review"))
+                ]
+            return [
+                var for var in variants
+                if _governed_review_problem(
+                    store, task_id, var, authority_project, candidate_sha, variants=[var],
+                ) is None
+            ]
+
+        eligible_adapters = [
+            selection_pool.adapters[v.provider]
+            for v in verdicts
+            if v.eligible and v.provider in getattr(selection_pool, "adapters", {})
+        ]
+        # Priority 1: if any cross-provider ADVERSE reviewer is eligible, reuse historic NORMAL and proceed to ADVERSE.
+        for ad in eligible_adapters:
+            if normal_provider and _same_provider(ad.name, normal_provider):
+                continue
+            if implementer and _same_provider(ad.name, implementer):
+                continue
+            if _usable_variants(ad, "REVIEW_ADVERSE", both_commands):
+                return False
+
+        # Priority 2: refresh NORMAL only if a provider independent of the implementer can execute both
+        # REVIEW_NORMAL and REVIEW_ADVERSE with proven distinct canonical models.
+        for ad in eligible_adapters:
+            if implementer and _same_provider(ad.name, implementer):
+                continue
+            aliases = ad.alias_map() if hasattr(ad, "alias_map") else {}
+            normal_models = {
+                canonical_model_id(req, aliases)
+                for var in _usable_variants(ad, "REVIEW_NORMAL", impl_commands)
+                for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
+                if isinstance(req, str) and req.strip()
+            }
+            adverse_models = {
+                canonical_model_id(req, aliases)
+                for var in _usable_variants(ad, "REVIEW_ADVERSE", impl_commands)
+                for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
+                if isinstance(req, str) and req.strip()
+            }
+            if any(m_n != m_a for m_n in normal_models for m_a in adverse_models):
+                return True
+        return False
+
     def _review_role(
         self, store: Store, task_id: str, candidate_sha: str, project: Path, *,
         role: str | None = None, prior_roles: dict | None = None,
         preferred_providers: tuple[str, ...] = (),
+        refresh_model_identity: bool = False,
     ) -> EvidenceStatus:
         require_frozen_workload_selection(project, store, task_id)
         execution_id: str | None = None
@@ -1126,7 +1234,9 @@ class Reviewer:
                 )
 
         from . import provider_review_operations
-        review_operation_token = provider_review_operations.enter_review(store, project, task_id, candidate_sha, role)
+        review_operation_token = provider_review_operations.enter_review(
+            store, project, task_id, candidate_sha, role, refresh_model_identity=refresh_model_identity,
+        )
         try:
             produced = store.conn.execute(
                 "SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (task_id, candidate_sha)
