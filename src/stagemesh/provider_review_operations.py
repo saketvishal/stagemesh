@@ -474,14 +474,19 @@ def _successful_repair(inputs: OperationInputs, old: OperationInputs, records: l
     return latest, outcomes[0]
 
 
-def _audited_rebase_chain(store: Store, task_id: str, from_candidate: str, to_candidate: str) -> tuple[str, str]:
+def _audited_rebase_chain(
+    store: Store, task_id: str, from_candidate: str, to_candidate: str, *, before_time: float | None = None,
+) -> tuple[str, str]:
     """Return (latest_rebased_event_id, latest_onto) if `to_candidate` is derived from `from_candidate`
-    by an unambiguous audited integration.rebased + candidate.implementation_identity_derived(kind=rebase) chain."""
+    by an unambiguous audited integration.rebased + candidate.implementation_identity_derived(kind=rebase) chain
+    recorded at or before `before_time`."""
     rebased_edges: dict[str, list[tuple[str, str, str]]] = {}
     derived_pairs: set[tuple[str, str]] = set()
     for row in store.conn.execute(
-        "SELECT id, event_type, payload FROM audit_events WHERE event_type IN ('integration.rebased', 'candidate.implementation_identity_derived') ORDER BY rowid ASC"
+        "SELECT id, event_type, payload, created_at FROM audit_events WHERE event_type IN ('integration.rebased', 'candidate.implementation_identity_derived') ORDER BY rowid ASC"
     ):
+        if before_time is not None and float(row['created_at']) > before_time:
+            continue
         try:
             payload = json.loads(row['payload'])
         except (TypeError, ValueError):
@@ -519,7 +524,9 @@ def _audited_rebase_chain(store: Store, task_id: str, from_candidate: str, to_ca
     raise OperationRefusal('operation_input_authorization_required')
 
 
-def _review_rebased_receipt(store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]) -> JsonObject:
+def _review_rebased_receipt(
+    store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject], *, before_time: float | None = None,
+) -> JsonObject:
     from . import provider_operations as ledger
     old = ledger._input(previous['inputs'])
     if (
@@ -531,7 +538,9 @@ def _review_rebased_receipt(store: Store, inputs: OperationInputs, previous: Jso
     ):
         raise OperationRefusal('operation_input_authorization_required')
     _known_review_predecessor(previous, records)
-    rebased_event_id, onto = _audited_rebase_chain(store, inputs.task_id, old.candidate_sha, inputs.candidate_sha)
+    rebased_event_id, onto = _audited_rebase_chain(
+        store, inputs.task_id, old.candidate_sha, inputs.candidate_sha, before_time=before_time,
+    )
     candidates = store.conn.execute(
         'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
         (inputs.task_id, inputs.candidate_sha),
@@ -558,6 +567,7 @@ def _review_rebased_receipt(store: Store, inputs: OperationInputs, previous: Jso
 
 
 def authorize_review_repair(store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject]) -> OperationInputs:
+    now = time.time()
     try:
         value = _review_repair_receipt(store, inputs, previous, records)
         existing = [
@@ -568,7 +578,7 @@ def authorize_review_repair(store: Store, inputs: OperationInputs, previous: Jso
     except OperationRefusal as exc:
         if str(exc) != 'operation_input_authorization_required':
             raise
-        value = _review_rebased_receipt(store, inputs, previous, records)
+        value = _review_rebased_receipt(store, inputs, previous, records, before_time=now)
         existing = [
             r for r in review_authorizations(store)
             if r.get('reason') == REBASED_REVIEW_REASON
@@ -578,7 +588,7 @@ def authorize_review_repair(store: Store, inputs: OperationInputs, previous: Jso
         raise OperationRefusal('operation_authorization_conflict')
     if not existing:
         store.conn.execute('INSERT INTO audit_events VALUES (?,?,?,?)',
-                           (str(uuid.uuid4()), REPAIR_EVENT, json.dumps(value, sort_keys=True), time.time()))
+                           (str(uuid.uuid4()), REPAIR_EVENT, json.dumps(value, sort_keys=True), now))
     return replace(inputs, authorization_digest=str(value['receipt_digest']))
 
 
@@ -607,7 +617,8 @@ def validate_review_transition(store: Store, value: JsonObject, records: list[Js
             expected_evidence_id=str(receipts[0]['predecessor_evidence_id']),
         )
     elif receipts[0].get('reason') == REBASED_REVIEW_REASON:
-        expected = _review_rebased_receipt(store, current, previous[-1], prefix)
+        receipt_time = _repair_receipt_created_at(store, str(receipts[0]['receipt_digest']))
+        expected = _review_rebased_receipt(store, current, previous[-1], prefix, before_time=receipt_time)
     else:
         expected = _review_repair_receipt(store, current, previous[-1], prefix)
     if receipts[0] != expected:

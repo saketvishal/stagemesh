@@ -2186,7 +2186,7 @@ def _binding_baseline_matches_or_rebased(
     candidate_sha: str,
     contract_hash: str,
     approved_baseline: str,
-    binding: Mapping[str, object],
+    binding: Any,
 ) -> bool:
     """Accept an exact baseline match or a StageMesh-audited integration.rebased chain anchored to
     the approved (contract_hash, approved_baseline) whose rebased baseline is a Git descendant."""
