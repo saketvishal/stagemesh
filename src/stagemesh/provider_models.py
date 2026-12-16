@@ -510,7 +510,7 @@ def _strict_json_objects(text: str) -> tuple[list[dict[str, object]], bool]:
         if text[index] in "{[":
             try:
                 parsed, end = decoder.raw_decode(text, index)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 return [], True
             if isinstance(parsed, dict):
                 objects.append(parsed)

@@ -312,6 +312,57 @@ def _projected_artifact(store, task, current, payload, event):
                            "planning_spec_hash": result.inputs.plan_digest}
 
 
+def _role_authorized_models(spec_entry: Any, role: str) -> tuple[str, ...]:
+    if spec_entry is None:
+        return ()
+    role_upper = role.upper()
+    for role_name, entries in getattr(spec_entry, "role_models", ()):
+        if str(role_name).upper() == role_upper and entries:
+            return tuple(entries)
+    return tuple(getattr(spec_entry, "models", ()))
+
+
+def _same_provider_planning_pair_ok(
+    config: StageMeshConfig | None,
+    provider: str,
+    planner_item: dict[str, Any],
+    challenger_item: dict[str, Any],
+) -> bool:
+    if config is None or not config.planning_allow_same_provider_model_independence:
+        return False
+    spec_entry = config.provider_specs.get(provider)
+    if spec_entry is None:
+        return False
+    aliases = dict(spec_entry.model_aliases)
+    planner_allowed = _role_authorized_models(spec_entry, "PLANNER")
+    challenger_allowed = _role_authorized_models(spec_entry, "CHALLENGER")
+    combined_allowed = tuple(dict.fromkeys([*planner_allowed, *challenger_allowed]))
+    if not planner_allowed or not challenger_allowed or not combined_allowed:
+        return False
+    from .provider_models import canonical_model_id, models_are_distinct
+
+    p_req = planner_item.get("requested_model") if isinstance(planner_item.get("requested_model"), str) else None
+    p_eff = planner_item.get("verified_effective_model") if isinstance(planner_item.get("verified_effective_model"), str) else None
+    c_req = challenger_item.get("requested_model") if isinstance(challenger_item.get("requested_model"), str) else None
+    c_eff = challenger_item.get("verified_effective_model") if isinstance(challenger_item.get("verified_effective_model"), str) else None
+    ok, _ = models_are_distinct(
+        p_req, p_eff, c_req, c_eff,
+        aliases=aliases,
+        require_verified_effective=True,
+        authorized_models=combined_allowed,
+    )
+    if not ok:
+        return False
+    p_allowed_norm = {canonical_model_id(m, aliases) for m in planner_allowed}
+    c_allowed_norm = {canonical_model_id(m, aliases) for m in challenger_allowed}
+    return (
+        canonical_model_id(p_eff, aliases) in p_allowed_norm
+        and canonical_model_id(c_eff, aliases) in c_allowed_norm
+        and (p_req is None or canonical_model_id(p_req, aliases) in p_allowed_norm)
+        and (c_req is None or canonical_model_id(c_req, aliases) in c_allowed_norm)
+    )
+
+
 def _projected_planning_state(store, project, task, current, baseline, contract, *, config: StageMeshConfig | None = None):
     spec, _ = load_planning_artifacts(project, task)
     challenge = load_planning_challenge(project, task)
@@ -332,30 +383,10 @@ def _projected_planning_state(store, project, task, current, baseline, contract,
             frozen.challenge.challenger_provider != challenger["provider"] or
             _identities_overlap(planner, challenger)):
             raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
-        if str(planner["provider"]).casefold() == str(challenger["provider"]).casefold():
-            from .provider_models import models_are_distinct
-
-            ok_proj = False
-            if config is not None and config.planning_allow_same_provider_model_independence:
-                spec_entry = config.provider_specs.get(str(planner["provider"]))
-                aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
-                auth_models = (
-                    tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
-                    if spec_entry is not None
-                    else ()
-                )
-                if auth_models:
-                    ok_proj, _ = models_are_distinct(
-                        planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
-                        planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
-                        challenger.get("requested_model") if isinstance(challenger.get("requested_model"), str) else None,
-                        challenger.get("verified_effective_model") if isinstance(challenger.get("verified_effective_model"), str) else None,
-                        aliases=aliases,
-                        require_verified_effective=True,
-                        authorized_models=auth_models,
-                    )
-            if not ok_proj:
-                raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
+        if str(planner["provider"]).casefold() == str(challenger["provider"]).casefold() and not _same_provider_planning_pair_ok(
+            config, str(planner["provider"]), planner, challenger,
+        ):
+            raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
         if (frozen.challenge.verdict != "revise" or frozen.challenge.required_decisions or
             frozen.challenge.decision_requests or
             automatic_planning_revision_count(store, task, plan_hash) >= MAX_AUTOMATIC_PLANNING_REVISIONS):
@@ -366,30 +397,10 @@ def _projected_planning_state(store, project, task, current, baseline, contract,
             return None, False
         if _identities_overlap(challenger, revised.command):
             raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
-        if str(revised.command.get("provider") or "").casefold() == str(challenger["provider"]).casefold():
-            from .provider_models import models_are_distinct
-
-            ok_rev = False
-            if config is not None and config.planning_allow_same_provider_model_independence:
-                spec_entry = config.provider_specs.get(str(challenger["provider"]))
-                aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
-                auth_models = (
-                    tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
-                    if spec_entry is not None
-                    else ()
-                )
-                if auth_models:
-                    ok_rev, _ = models_are_distinct(
-                        challenger.get("requested_model") if isinstance(challenger.get("requested_model"), str) else None,
-                        challenger.get("verified_effective_model") if isinstance(challenger.get("verified_effective_model"), str) else None,
-                        revised.command.get("requested_model") if isinstance(revised.command.get("requested_model"), str) else None,
-                        revised.command.get("verified_effective_model") if isinstance(revised.command.get("verified_effective_model"), str) else None,
-                        aliases=aliases,
-                        require_verified_effective=True,
-                        authorized_models=auth_models,
-                    )
-            if not ok_rev:
-                raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
+        if str(revised.command.get("provider") or "").casefold() == str(challenger["provider"]).casefold() and not _same_provider_planning_pair_ok(
+            config, str(challenger["provider"]), revised.command, challenger,
+        ):
+            raise PlanningExecutionError("planning_roles_not_independent", "Planning lineage is not proven")
         # The durable revision can publish locally; only its subsequent challenge may need a provider.
         spec, challenge, current = revised.payload, None, revised_inputs
     return None, False
@@ -762,27 +773,11 @@ def _migrate_legacy_challenge(
     if pool is None:
         return False
     same_provider_pair = planner["provider"].casefold() == original_receipt["provider"].casefold()
-    same_provider_ok = False
-    if same_provider_pair and config.planning_allow_same_provider_model_independence:
-        from .provider_models import models_are_distinct
-
-        spec_entry = config.provider_specs.get(str(planner["provider"]))
-        aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
-        auth_models = (
-            tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
-            if spec_entry is not None
-            else ()
-        )
-        if auth_models:
-            same_provider_ok, _ = models_are_distinct(
-                planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
-                planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
-                original_receipt.get("requested_model") if isinstance(original_receipt.get("requested_model"), str) else None,
-                original_receipt.get("verified_effective_model") if isinstance(original_receipt.get("verified_effective_model"), str) else None,
-                aliases=aliases,
-                require_verified_effective=True,
-                authorized_models=auth_models,
-            )
+    same_provider_ok = (
+        _same_provider_planning_pair_ok(config, str(planner["provider"]), planner, original_receipt)
+        if same_provider_pair
+        else False
+    )
     if (
         original.challenge.planner_provider != planner["provider"]
         or original.challenge.challenger_provider != original_receipt["provider"]
@@ -828,32 +823,13 @@ def _migrate_legacy_challenge(
     else:
         migrated = freeze_planning_challenge(retained.payload)
         execution = {**retained.command, "execution_id": retained.execution_id}
-        if str(execution.get("provider") or "").casefold() == str(planner.get("provider") or "").casefold():
-            from .provider_models import models_are_distinct
-
-            spec_entry = config.provider_specs.get(str(planner["provider"]))
-            aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
-            auth_models = (
-                tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
-                if spec_entry is not None
-                else ()
+        if str(execution.get("provider") or "").casefold() == str(planner.get("provider") or "").casefold() and not _same_provider_planning_pair_ok(
+            config, str(planner["provider"]), planner, execution,
+        ):
+            raise PlanningExecutionError(
+                "planning_roles_not_independent",
+                "retained same-provider challenge migration lacks verified distinct effective model evidence",
             )
-            ok_retained = False
-            if config.planning_allow_same_provider_model_independence and auth_models:
-                ok_retained, _ = models_are_distinct(
-                    planner.get("requested_model") if isinstance(planner.get("requested_model"), str) else None,
-                    planner.get("verified_effective_model") if isinstance(planner.get("verified_effective_model"), str) else None,
-                    execution.get("requested_model") if isinstance(execution.get("requested_model"), str) else None,
-                    execution.get("verified_effective_model") if isinstance(execution.get("verified_effective_model"), str) else None,
-                    aliases=aliases,
-                    require_verified_effective=True,
-                    authorized_models=auth_models,
-                )
-            if not ok_retained:
-                raise PlanningExecutionError(
-                    "planning_roles_not_independent",
-                    "retained same-provider challenge migration lacks verified distinct effective model evidence",
-                )
     if migrated.version != 2:
         raise PlanningExecutionError("planning_migration_result_invalid", "Migration requires a version-2 artifact")
     _record_receipt(
@@ -968,37 +944,16 @@ def _restore_completed_revision(
         )
     rev_provider = str(result.command.get('provider') or '')
     chal_provider = str(frozen.challenge.challenger_provider or '')
-    if rev_provider and chal_provider and rev_provider.casefold() == chal_provider.casefold():
-        from .provider_models import models_are_distinct
-
-        spec_entry = config.provider_specs.get(rev_provider) if config is not None else None
-        aliases = dict(spec_entry.model_aliases) if spec_entry is not None else {}
-        auth_models = (
-            tuple(dict.fromkeys([*spec_entry.models, *(m for _, ms in spec_entry.role_models for m in ms)]))
-            if spec_entry is not None
-            else ()
+    if (
+        rev_provider
+        and chal_provider
+        and rev_provider.casefold() == chal_provider.casefold()
+        and (chal_receipt is None or not _same_provider_planning_pair_ok(config, rev_provider, result.command, chal_receipt))
+    ):
+        raise PlanningExecutionError(
+            "planning_roles_not_independent",
+            "retained same-provider planner revision lacks verified distinct effective model evidence",
         )
-        ok = False
-        if (
-            config is not None
-            and config.planning_allow_same_provider_model_independence
-            and chal_receipt is not None
-            and auth_models
-        ):
-            ok, _ = models_are_distinct(
-                chal_receipt.get("requested_model") if isinstance(chal_receipt.get("requested_model"), str) else None,
-                chal_receipt.get("verified_effective_model") if isinstance(chal_receipt.get("verified_effective_model"), str) else None,
-                result.command.get("requested_model") if isinstance(result.command.get("requested_model"), str) else None,
-                result.command.get("verified_effective_model") if isinstance(result.command.get("verified_effective_model"), str) else None,
-                aliases=aliases,
-                require_verified_effective=True,
-                authorized_models=auth_models,
-            )
-        if not ok:
-            raise PlanningExecutionError(
-                "planning_roles_not_independent",
-                "retained same-provider planner revision lacks verified distinct effective model evidence",
-            )
     _record_receipt(store, PLANNER_RECEIPT, task, baseline, contract, result.artifact_digest,
                     {**result.command, 'execution_id': result.execution_id})
     try:
