@@ -75,7 +75,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: regression-windows-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          name: regression-windows-shard-${{ matrix.shard }}
           path: |
             .stagemesh/ci/windows-shard-${{ matrix.shard }}-report.json
             .stagemesh/ci/windows-shard-${{ matrix.shard }}-journal.jsonl
@@ -108,7 +108,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: regression-linux-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          name: regression-linux-shard-${{ matrix.shard }}
           path: |
             .stagemesh/ci/linux-shard-${{ matrix.shard }}-report.json
             .stagemesh/ci/linux-shard-${{ matrix.shard }}-journal.jsonl
@@ -117,7 +117,7 @@ jobs:
 
   windows:
     needs: [attribution, windows-shard]
-    if: ${{ always() && needs.attribution.result == 'success' }}
+    if: ${{ !cancelled() && needs.attribution.result == 'success' && (needs.windows-shard.result == 'success' || needs.windows-shard.result == 'failure' || needs.windows-shard.result == 'skipped') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -134,6 +134,12 @@ jobs:
           STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           STAGEMESH_CI_FORCE_FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: python scripts/ci_validation_plan.py --plan-file .stagemesh-ci-plan.json
+      - name: Verify validation plan agrees with attribution
+        env:
+          ATTR_MODE: ${{ needs.attribution.outputs.mode }}
+          LOCAL_MODE: ${{ steps.validation-plan.outputs.mode }}
+        run: |
+          if ($env:ATTR_MODE -ne $env:LOCAL_MODE) { Write-Error "Validation plan mismatch: attribution=$env:ATTR_MODE local=$env:LOCAL_MODE"; exit 1 }
       - run: python scripts/bootstrap_stagemesh.py --editable
       - name: Fail-closed repository quality gate
         env:
@@ -169,7 +175,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: regression-windows-shard-*-${{ github.run_attempt }}
+          pattern: regression-windows-shard-*
           merge-multiple: true
           path: .stagemesh/ci/shards
       - name: Authoritative Windows platform regression
@@ -191,12 +197,13 @@ jobs:
             .stagemesh/ci/windows-regression-report.json
             .stagemesh/ci/windows-regression-journal.jsonl
             .stagemesh-ci-plan.json
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
 
   linux:
     needs: [attribution, linux-shard]
-    if: ${{ always() && needs.attribution.result == 'success' }}
+    if: ${{ !cancelled() && needs.attribution.result == 'success' && (needs.linux-shard.result == 'success' || needs.linux-shard.result == 'failure' || needs.linux-shard.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -213,6 +220,15 @@ jobs:
           STAGEMESH_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           STAGEMESH_CI_FORCE_FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: python scripts/ci_validation_plan.py --plan-file .stagemesh-ci-plan.json
+      - name: Verify validation plan agrees with attribution
+        env:
+          ATTR_MODE: ${{ needs.attribution.outputs.mode }}
+          LOCAL_MODE: ${{ steps.validation-plan.outputs.mode }}
+        run: |
+          if [ "$ATTR_MODE" != "$LOCAL_MODE" ]; then
+            echo "Validation plan mismatch: attribution=$ATTR_MODE local=$LOCAL_MODE" >&2
+            exit 1
+          fi
       - run: python scripts/bootstrap_stagemesh.py --editable
       - name: Fail-closed repository quality gate
         env:
@@ -246,7 +262,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: regression-linux-shard-*-${{ github.run_attempt }}
+          pattern: regression-linux-shard-*
           merge-multiple: true
           path: .stagemesh/ci/shards
       - name: Authoritative complete regression
@@ -270,5 +286,6 @@ jobs:
             .stagemesh/ci/linux-regression-report.json
             .stagemesh/ci/linux-regression-journal.jsonl
             .stagemesh-ci-plan.json
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

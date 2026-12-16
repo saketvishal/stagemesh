@@ -70,7 +70,11 @@ def test_mandatory_steps_never_depend_on_focused_mode() -> None:
     assert "python scripts/check_ci_range.py" in attribution_step
     for os_name, job in jobs.items():
         assert f"needs: [attribution, {os_name}-shard]" in job
-        assert "if: ${{ always() && needs.attribution.result == 'success' }}" in job
+        assert (
+            f"if: ${{{{ !cancelled() && needs.attribution.result == 'success' && "
+            f"(needs.{os_name}-shard.result == 'success' || needs.{os_name}-shard.result == 'failure' || needs.{os_name}-shard.result == 'skipped') }}}}"
+        ) in job
+        assert "Verify validation plan agrees with attribution" in job
         for name in MANDATORY_STEPS:
             if name == "Attribution and static range policy":
                 continue

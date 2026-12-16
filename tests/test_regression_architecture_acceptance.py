@@ -1318,11 +1318,13 @@ def test_sharded_regression_execution_and_fail_closed_verification(tmp_path: Pat
                 estimated_seconds=10.0 * idx,
             )
         )
-    canonical_sha = hashlib.sha256("\n".join(sorted(all_nodeids)).encode("utf-8")).hexdigest()
+    # Deliberately use reverse-sorted collection order so canonical_sha256 != sorted SHA-256
+    unsorted_nodeids = list(reversed(all_nodeids))
+    canonical_sha = hashlib.sha256("\n".join(unsorted_nodeids).encode("utf-8")).hexdigest()
     collection_stub = {
-        "canonical_count": len(all_nodeids),
+        "canonical_count": len(unsorted_nodeids),
         "canonical_sha256": canonical_sha,
-        "canonical_nodeids": list(all_nodeids),
+        "canonical_nodeids": unsorted_nodeids,
         "file_counts": {str(fp): 2 for fp in test_files},
     }
 
@@ -1417,7 +1419,17 @@ def test_sharded_regression_execution_and_fail_closed_verification(tmp_path: Pat
     with pytest.raises(ValueError, match="duplicate nodeid across shards"):
         verify_and_merge_shard_reports([report_paths[0], bad_dup, report_paths[2]], expected_shards=3)
 
-    # Fail-closed 8: resuming shard 1 journal as shard 2 must fail closed
+    # Fail-closed 8: blank expected_ci_head_sha rejected when expected_head_sha is required
+    with pytest.raises(ValueError, match="expected_ci_head_sha"):
+        verify_and_merge_shard_reports(report_paths, expected_shards=3, expected_head_sha="a" * 40)
+
+    # Fail-closed 9: missing shard journal rejected
+    with pytest.raises(ValueError, match="missing or empty shard journal"):
+        verify_and_merge_shard_reports(
+            report_paths, expected_shards=3, journal_paths=[journal_paths[0], tmp_path / "missing.jsonl", journal_paths[2]]
+        )
+
+    # Fail-closed 10: resuming shard 1 journal as shard 2 must fail closed
     orch_mismatch = RegressionOrchestrator(
         lanes=tuple(lanes),
         jobs=1,

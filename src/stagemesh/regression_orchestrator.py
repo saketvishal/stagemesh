@@ -393,15 +393,16 @@ def verify_and_merge_shard_reports(
     *,
     expected_shards: int,
     expected_head_sha: str = "",
+    expected_identity: RunIdentity | None = None,
     journal_paths: Sequence[Path] = (),
     merged_report_path: Path | None = None,
     merged_journal_path: Path | None = None,
 ) -> dict[str, object]:
     """Fail-closed verification and merge of deterministic regression shard reports.
 
-    Verifies every shard 1..expected_shards passed on the exact same commit, catalog,
-    policy, OS, and full execution plan, with strictly disjoint nodeids whose union
-    matches the full canonical collection count and SHA-256.
+    Verifies every shard 1..expected_shards passed on the exact same commit, expected CI head,
+    catalog, policy, OS, dependencies, and full execution plan, with strictly disjoint nodeids
+    whose union matches the full canonical collection count and sorted SHA-256.
     """
     if expected_shards < 1:
         raise ValueError(f"expected_shards must be >= 1, got {expected_shards}")
@@ -409,6 +410,13 @@ def verify_and_merge_shard_reports(
         raise ValueError(
             f"expected {expected_shards} shard report(s), received {len(report_paths)}"
         )
+    if journal_paths and len(journal_paths) != expected_shards:
+        raise ValueError(
+            f"expected {expected_shards} shard journal(s), received {len(journal_paths)}"
+        )
+    for jpath in journal_paths:
+        if not jpath.is_file() or not jpath.read_text(encoding="utf-8").strip():
+            raise ValueError(f"missing or empty shard journal: {jpath}")
 
     reports_by_index: dict[int, dict[str, object]] = {}
     for path in report_paths:
@@ -453,25 +461,41 @@ def verify_and_merge_shard_reports(
         "dependencies_hash",
         "expected_ci_head_sha",
     )
-    if expected_head_sha:
-        if first_identity.get("commit_sha") != expected_head_sha:
-            raise ValueError(
-                f"shard 1 commit_sha {first_identity.get('commit_sha')} does not match expected head {expected_head_sha}"
-            )
-        if first_identity.get("expected_ci_head_sha") not in {"", expected_head_sha}:
-            raise ValueError(
-                f"shard 1 expected_ci_head_sha {first_identity.get('expected_ci_head_sha')} does not match {expected_head_sha}"
-            )
+    required_nonempty_keys = (
+        "commit_sha",
+        "catalog_digest",
+        "policy_fingerprint",
+        "operating_system",
+        "dependencies_hash",
+    )
+    for key in required_nonempty_keys:
+        val = first_identity.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"shard 1 identity missing required non-empty field {key}")
+    if expected_head_sha and first_identity.get("expected_ci_head_sha") != expected_head_sha:
+        raise ValueError(
+            f"shard 1 expected_ci_head_sha {first_identity.get('expected_ci_head_sha')!r} does not match {expected_head_sha!r}"
+        )
+    if expected_identity is not None:
+        exp_dict = expected_identity.to_dict()
+        for key in required_nonempty_keys:
+            if first_identity.get(key) != exp_dict.get(key):
+                raise ValueError(
+                    f"shard 1 identity mismatch against gate on {key}: {first_identity.get(key)!r} != {exp_dict.get(key)!r}"
+                )
 
     expected_full_plan = first_shard.get("full_plan_sha256")
     expected_total_count = first_shard.get("total_canonical_count")
     expected_total_sha = first_shard.get("total_canonical_sha256")
+    expected_total_sorted_sha = first_shard.get("total_canonical_sorted_sha256")
     if (
         not isinstance(expected_full_plan, str)
         or not expected_full_plan
         or type(expected_total_count) is not int
         or not isinstance(expected_total_sha, str)
         or not expected_total_sha
+        or not isinstance(expected_total_sorted_sha, str)
+        or not expected_total_sorted_sha
     ):
         raise ValueError("shard 1 report has malformed full-plan or canonical collection metadata")
 
@@ -507,6 +531,7 @@ def verify_and_merge_shard_reports(
         if (
             shard_meta.get("total_canonical_count") != expected_total_count
             or shard_meta.get("total_canonical_sha256") != expected_total_sha
+            or shard_meta.get("total_canonical_sorted_sha256") != expected_total_sorted_sha
         ):
             raise ValueError(f"shard {idx} canonical collection metadata does not match shard 1")
         if report.get("verdict") != "PASSED" or int(report.get("failed_lanes", 1)) != 0 or int(counts.get("failed", 1)) != 0:
@@ -525,15 +550,27 @@ def verify_and_merge_shard_reports(
                 raise ValueError(f"duplicate nodeid across shards: {nodeid}")
             seen_nodeids.add(nodeid)
             all_nodeids.append(nodeid)
-        for lane_entry in report.get("lanes", []):
-            if not isinstance(lane_entry, dict):
-                raise ValueError(f"shard {idx} contains malformed lane record")
+        report_lanes = report.get("lanes")
+        report_plan = report.get("execution_plan")
+        expected_lane_count = int(report.get("total_lanes", -1))
+        if not isinstance(report_lanes, list) or not isinstance(report_plan, list) or len(report_lanes) != expected_lane_count:
+            raise ValueError(f"shard {idx} lanes do not match total_lanes ({expected_lane_count})")
+        if shard_nodeids and not report_lanes:
+            raise ValueError(f"shard {idx} has nodeids but no lane execution records")
+        plan_lane_ids = [str(item.get("lane_id", "")) for item in report_plan if isinstance(item, dict)]
+        executed_lane_ids: list[str] = []
+        for lane_entry in report_lanes:
+            if not isinstance(lane_entry, dict) or lane_entry.get("passed") is not True:
+                raise ValueError(f"shard {idx} contains non-passing or malformed lane record")
             lid = str(lane_entry.get("lane_id", ""))
             if not lid or lid in seen_lane_ids:
                 raise ValueError(f"duplicate or empty lane_id across shards: {lid!r}")
             seen_lane_ids.add(lid)
+            executed_lane_ids.append(lid)
             merged_lanes.append(lane_entry)
-        for plan_entry in report.get("execution_plan", []):
+        if sorted(executed_lane_ids) != sorted(plan_lane_ids):
+            raise ValueError(f"shard {idx} executed lanes do not match execution_plan")
+        for plan_entry in report_plan:
             if isinstance(plan_entry, dict):
                 merged_plan.append(plan_entry)
         agg_passed += int(counts["passed"])
@@ -548,7 +585,7 @@ def verify_and_merge_shard_reports(
                 "index": idx,
                 "verdict": report["verdict"],
                 "wall_time_seconds": round(wall, 3),
-                "lanes": int(report.get("total_lanes", 0)),
+                "lanes": len(report_lanes),
                 "nodeids": len(shard_nodeids),
                 "passed": int(counts["passed"]),
                 "failed": int(counts["failed"]),
@@ -560,8 +597,8 @@ def verify_and_merge_shard_reports(
         raise ValueError(
             f"merged shard nodeid count {len(all_nodeids)} != expected canonical count {expected_total_count}"
         )
-    if _canonical_nodeids_sha256(all_nodeids) != expected_total_sha:
-        raise ValueError("merged shard nodeids SHA-256 does not match full canonical collection SHA-256")
+    if _canonical_nodeids_sha256(all_nodeids) != expected_total_sorted_sha:
+        raise ValueError("merged shard nodeids SHA-256 does not match full canonical sorted collection SHA-256")
     accounted = agg_passed + agg_failed + agg_skipped
     if accounted != expected_total_count:
         raise ValueError(
@@ -1518,6 +1555,9 @@ class RegressionOrchestrator:
                             "shard_nodeids_sha256": _canonical_nodeids_sha256(shard_nodeids),
                             "total_canonical_count": int(collection["canonical_count"]),
                             "total_canonical_sha256": str(collection["canonical_sha256"]),
+                            "total_canonical_sorted_sha256": _canonical_nodeids_sha256(
+                                tuple(nodeid for lane in full_execution_lanes for nodeid in lane.files)
+                            ),
                             "full_plan_sha256": full_plan_sha256,
                         }
                     }
@@ -1566,6 +1606,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.verify_shards,
                 expected_shards=expected,
                 expected_head_sha=os.environ.get("STAGEMESH_CI_HEAD_SHA", ""),
+                expected_identity=RunIdentity.current(),
                 journal_paths=args.shard_journals,
                 merged_report_path=args.merged_report,
                 merged_journal_path=args.merged_journal,
