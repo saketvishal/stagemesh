@@ -475,16 +475,25 @@ def _successful_repair(inputs: OperationInputs, old: OperationInputs, records: l
 
 
 def _audited_rebase_chain(
-    store: Store, task_id: str, from_candidate: str, to_candidate: str, *, before_time: float | None = None,
+    store: Store,
+    task_id: str,
+    from_candidate: str,
+    to_candidate: str,
+    *,
+    before_time: float | None = None,
+    max_rowid: int | None = None,
 ) -> tuple[str, str]:
     """Return (latest_rebased_event_id, latest_onto) if `to_candidate` is derived from `from_candidate`
     by an unambiguous audited integration.rebased + candidate.implementation_identity_derived(kind=rebase) chain
-    recorded at or before `before_time`."""
+    recorded at or before `before_time` (and strictly before `max_rowid` during replay)."""
     rebased_edges: dict[str, list[tuple[str, str, str]]] = {}
     derived_pairs: set[tuple[str, str]] = set()
     for row in store.conn.execute(
-        "SELECT id, event_type, payload, created_at FROM audit_events WHERE event_type IN ('integration.rebased', 'candidate.implementation_identity_derived') ORDER BY rowid ASC"
+        "SELECT rowid, id, event_type, payload, created_at FROM audit_events "
+        "WHERE event_type IN ('integration.rebased', 'candidate.implementation_identity_derived') ORDER BY rowid ASC"
     ):
+        if max_rowid is not None and int(row['rowid']) >= max_rowid:
+            continue
         if before_time is not None and float(row['created_at']) > before_time:
             continue
         try:
@@ -525,7 +534,13 @@ def _audited_rebase_chain(
 
 
 def _review_rebased_receipt(
-    store: Store, inputs: OperationInputs, previous: JsonObject, records: list[JsonObject], *, before_time: float | None = None,
+    store: Store,
+    inputs: OperationInputs,
+    previous: JsonObject,
+    records: list[JsonObject],
+    *,
+    before_time: float | None = None,
+    max_rowid: int | None = None,
 ) -> JsonObject:
     from . import provider_operations as ledger
     old = ledger._input(previous['inputs'])
@@ -539,7 +554,7 @@ def _review_rebased_receipt(
         raise OperationRefusal('operation_input_authorization_required')
     _known_review_predecessor(previous, records)
     rebased_event_id, onto = _audited_rebase_chain(
-        store, inputs.task_id, old.candidate_sha, inputs.candidate_sha, before_time=before_time,
+        store, inputs.task_id, old.candidate_sha, inputs.candidate_sha, before_time=before_time, max_rowid=max_rowid,
     )
     candidates = store.conn.execute(
         'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
@@ -617,17 +632,23 @@ def validate_review_transition(store: Store, value: JsonObject, records: list[Js
             expected_evidence_id=str(receipts[0]['predecessor_evidence_id']),
         )
     elif receipts[0].get('reason') == REBASED_REVIEW_REASON:
-        receipt_time = _repair_receipt_created_at(store, str(receipts[0]['receipt_digest']))
-        expected = _review_rebased_receipt(store, current, previous[-1], prefix, before_time=receipt_time)
+        receipt_rowid, receipt_time = _repair_receipt_position(store, str(receipts[0]['receipt_digest']))
+        expected = _review_rebased_receipt(
+            store, current, previous[-1], prefix, before_time=receipt_time, max_rowid=receipt_rowid,
+        )
     else:
         expected = _review_repair_receipt(store, current, previous[-1], prefix)
     if receipts[0] != expected:
         raise OperationRefusal('operation_authorization_invalid')
 
 
-def _repair_receipt_created_at(store: Store, receipt_digest: str) -> float:
-    for row in store.conn.execute('SELECT payload, created_at FROM audit_events WHERE event_type=? ORDER BY rowid', (REPAIR_EVENT,)):
+def _repair_receipt_position(store: Store, receipt_digest: str) -> tuple[int, float]:
+    for row in store.conn.execute('SELECT rowid, payload, created_at FROM audit_events WHERE event_type=? ORDER BY rowid', (REPAIR_EVENT,)):
         data = json.loads(row['payload'])
         if isinstance(data, dict) and data.get('receipt_digest') == receipt_digest:
-            return float(row['created_at'])
+            return int(row['rowid']), float(row['created_at'])
     raise OperationRefusal('operation_authorization_invalid')
+
+
+def _repair_receipt_created_at(store: Store, receipt_digest: str) -> float:
+    return _repair_receipt_position(store, receipt_digest)[1]

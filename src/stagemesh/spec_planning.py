@@ -2193,7 +2193,6 @@ def _binding_baseline_matches_or_rebased(
     current_baseline = binding["baseline_sha"]
     if current_baseline is None or str(current_baseline) == approved_baseline:
         return True
-    target_baseline = str(current_baseline)
 
     rebased_edges: dict[str, list[tuple[str, str]]] = {}
     derived_rebase_pairs: set[tuple[str, str]] = set()
@@ -2221,6 +2220,7 @@ def _binding_baseline_matches_or_rebased(
 
     cur = candidate_sha
     seen: set[str] = {cur}
+    hop_baselines: list[tuple[str, str]] = []
     for _ in range(_MAX_LINEAGE):
         edges = rebased_edges.get(cur)
         if not edges or len(edges) != 1:
@@ -2237,17 +2237,23 @@ def _binding_baseline_matches_or_rebased(
             return False
         seen.add(from_sha)
         prev_binding = store.contract_binding(task_id, from_sha)
-        if prev_binding is None or str(prev_binding["digest"]) != contract_hash:
+        if prev_binding is None or str(prev_binding["digest"]) != contract_hash or prev_binding["baseline_sha"] is None:
             return False
-        if prev_binding["baseline_sha"] is None or str(prev_binding["baseline_sha"]) == approved_baseline:
-            # Verify in Git that the approved baseline is an ancestor of the rebased baseline.
+        prev_baseline = str(prev_binding["baseline_sha"])
+        hop_baselines.append((prev_baseline, onto))
+        if prev_baseline == approved_baseline:
+            if from_sha in rebased_edges:
+                return False  # reject cycles or further rebase edges closing through the anchor
             import subprocess
-            proc = subprocess.run(
-                ["git", "-C", str(project), "merge-base", "--is-ancestor", approved_baseline, target_baseline],
-                capture_output=True,
-                check=False,
-            )
-            return proc.returncode == 0
+            for anc_sha, desc_sha in hop_baselines:
+                proc = subprocess.run(
+                    ["git", "-C", str(project), "merge-base", "--is-ancestor", anc_sha, desc_sha],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return False
+            return True
         cur = from_sha
     return False
 

@@ -2356,14 +2356,21 @@ def test_rebased_candidate_preserves_accountable_approval_and_authorizes_review_
         assert len(rebased_receipts) == 1
         assert recovery_problem(store, task_id=task_id) is None
 
-        # Negative 3: A diverged (non-ancestor) baseline still fails closed even with an integration.rebased event.
+        # Negative 3: A real diverged (non-ancestor) Git commit still fails closed even with an integration.rebased event.
+        tree_sha = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        diverged_base = subprocess.run(
+            ["git", "-C", str(project), "commit-tree", tree_sha, "-m", "orphan diverged baseline"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
         diverged_sha = "b" * 40
         store.add_candidate(task_id, diverged_sha, "beta", durable_handoff=True)
-        store.bind_contract(task_id, diverged_sha, "f" * 40, bound.version, bound.digest, bound.canonical_json)
+        store.bind_contract(task_id, diverged_sha, diverged_base, bound.version, bound.digest, bound.canonical_json)
         record_implementation_derivation(store, task_id, rebased_sha, diverged_sha, "rebase")
         store.add_audit_event(
             "integration.rebased",
-            {"task_id": task_id, "from_candidate": rebased_sha, "candidate_sha": diverged_sha, "onto": "f" * 40, "ref": "refs/heads/wave/staging"},
+            {"task_id": task_id, "from_candidate": rebased_sha, "candidate_sha": diverged_sha, "onto": diverged_base, "ref": "refs/heads/wave/staging"},
         )
         diverged_binding = store.contract_binding(task_id, diverged_sha)
         assert diverged_binding is not None
