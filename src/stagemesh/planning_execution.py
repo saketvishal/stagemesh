@@ -903,6 +903,11 @@ def _restore_completed_planning(
     ):
         if path.exists() or (purpose == 'challenger' and not spec_path.exists()):
             continue
+        if purpose == 'challenger':
+            existing_spec, _ = load_planning_artifacts(project, task)
+            frozen_existing = validate_planning_spec(existing_spec)[0] if existing_spec is not None else None
+            if frozen_existing is None or (frozen_existing.baseline_sha, frozen_existing.contract_hash) != (baseline, contract):
+                continue
         try:
             current = provider_planning_operations.current_planning_inputs(store, project, task, purpose)
             result = provider_planning_operations.completed_planning_result(store, current) if current is not None else None
@@ -925,6 +930,9 @@ def _restore_completed_revision(
     spec, approval = load_planning_artifacts(project, task)
     challenge = load_planning_challenge(project, task)
     if spec is None or challenge is None or approval is not None:
+        return
+    frozen_spec = validate_planning_spec(spec)[0]
+    if frozen_spec is None or (frozen_spec.baseline_sha, frozen_spec.contract_hash) != (baseline, contract):
         return
     frozen = freeze_planning_challenge(challenge)
     if (frozen.challenge.verdict != 'revise' and not frozen.challenge.decision_requests) or frozen.challenge.required_decisions:

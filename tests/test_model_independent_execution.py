@@ -1312,3 +1312,56 @@ def test_planner_revision_refuses_unverified_or_colliding_same_provider_effectiv
             assert exc_info.value.code == "effective_model_unverified"
         finally:
             _last_planning_model_evidence.reset(token)
+
+
+def test_restore_completed_planning_skips_stale_spec_before_retirement(tmp_path: Path) -> None:
+    """When a task's baseline advances while an unchallenged planning spec exists for the old baseline,
+    ensure_executed_planning must retire the stale spec instead of failing with planning_operation_artifact_changed
+    inside _restore_completed_planning."""
+    from stagemesh.spec_planning import planning_artifact_paths, planning_challenge_path
+
+    log_file = tmp_path / "calls.jsonl"
+    stub_a = _make_dual_role_stub(tmp_path, "prov_a", log_file)
+    stub_b = _make_dual_role_stub(tmp_path, "prov_b", log_file)
+    config_data = {
+        "authorization": {"unattended_providers": ["alpha", "beta"]},
+        "governance_profile": "governed-sdd",
+        "github": {"owner": "acme", "repo": "demo"},
+        "planning_gate": {
+            "require_approved_spec": True,
+            "require_plan_challenge": True,
+            "planner_provider": "alpha",
+            "challenger_provider": "beta",
+            "approval_authority": {
+                "version": 1,
+                "authority_id": "project-owner:acme/demo",
+                "approver_id": "github:tester",
+            },
+        },
+        "providers": {
+            "alpha": {"command": _cmd(stub_a)},
+            "beta": {"command": _cmd(stub_b)},
+        },
+    }
+    project, store, old_baseline = _init_repo(tmp_path, config_data)
+    with closing(store):
+        contract_hash, contract_json = _create_task(store, project, "task-stale-restore", old_baseline)
+        cfg = load_config(project, detect_remote=False)
+        ensure_executed_planning(store, project, "task-stale-restore", contract_hash, contract_json, old_baseline, config=cfg)
+        # Simulate an unchallenged spec on the old baseline (challenge removed before baseline moved)
+        planning_challenge_path(project, "task-stale-restore").unlink()
+
+        # Advance repo baseline to a new commit so stored spec is now stale
+        (project / "app.txt").write_text("VALUE=new_base\n", encoding="utf-8")
+        _git(project, "add", "app.txt")
+        _git(project, "commit", "-m", "advance baseline")
+        new_baseline = _git(project, "rev-parse", "HEAD")
+        store.conn.execute("UPDATE task_baselines SET baseline_sha=? WHERE task_id=?", (new_baseline, "task-stale-restore"))
+        store.conn.execute("UPDATE task_contracts SET baseline_sha=? WHERE task_id=?", (new_baseline, "task-stale-restore"))
+        store.conn.commit()
+
+        # Must retire the stale spec and produce a fresh plan+challenge on new_baseline
+        ensure_executed_planning(store, project, "task-stale-restore", contract_hash, contract_json, new_baseline, config=cfg)
+        spec_path, _ = planning_artifact_paths(project, "task-stale-restore")
+        fresh_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        assert fresh_spec["baseline_sha"] == new_baseline
