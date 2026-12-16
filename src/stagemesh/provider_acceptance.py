@@ -450,9 +450,16 @@ def run_live_provider_smoke(
               if after.get(capability) == fingerprint}
     model_stable: dict[str, dict[str, str]] = {}
     with_model = getattr(adapter, "with_model", None)
-    if result.status == "PASS" and callable(with_model):
+    if result.failure_reason != "provider_smoke_cancelled" and callable(with_model):
         for capability in ("code", "review"):
             if capability not in getattr(adapter, "capabilities", ()):
+                continue
+            base_stage_ok = (
+                result.implementation_ready and result.file_ok
+                if capability == "code"
+                else result.review_ready and result.review_json_ok
+            )
+            if not base_stage_ok:
                 continue
             for model in _configured_smoke_models(adapter, capability):
                 variant = with_model(model, capability)
