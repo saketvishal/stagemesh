@@ -450,7 +450,7 @@ def run_live_provider_smoke(
               if after.get(capability) == fingerprint}
     model_stable: dict[str, dict[str, str]] = {}
     with_model = getattr(adapter, "with_model", None)
-    if result.failure_reason != "provider_smoke_cancelled" and callable(with_model):
+    if result.failure_reason not in {"provider_smoke_cancelled", "provider_smoke_paused"} and callable(with_model):
         for capability in ("code", "review"):
             if capability not in getattr(adapter, "capabilities", ()):
                 continue
@@ -484,7 +484,7 @@ def run_live_provider_smoke(
                             variant, timeout_seconds=timeout_seconds, keep_temp=keep_temp,
                             should_stop=should_stop, is_paused=is_paused,
                         )
-                if m_result.failure_reason == "provider_smoke_cancelled":
+                if m_result.failure_reason in {"provider_smoke_cancelled", "provider_smoke_paused"}:
                     return replace(m_result, command_fingerprints={}, model_command_fingerprints={})
                 m_after = provider_command_fingerprint(variant, capability)
                 stage_ok = (
