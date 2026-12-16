@@ -1286,6 +1286,24 @@ def test_deterministic_disjoint_sharding_preserves_exact_union() -> None:
     with pytest.raises(ValueError, match="shard_count must be >= 1"):
         partition_lanes_into_shards(lanes, 0)
 
+    # Weight is the collected nodeid count, not the time estimate: the 5-nodeid lane is isolated,
+    # and a zero-nodeid lane carries no weight, so it never displaces a real lane.
+    def make(lane_id: str, count: int, estimate: float) -> Lane:
+        return Lane(
+            lane_id=lane_id,
+            tier=TestTier.NATIVE_PLATFORM,
+            parallel_safe=False,
+            files=tuple(f"tests/t_{lane_id}.py::t{n}" for n in range(count)),
+            timeout_seconds=600.0,
+            estimated_seconds=estimate,
+        )
+
+    weighted = (make("big", 5, 1.0), make("s1", 2, 900.0), make("s2", 2, 900.0), make("s3", 1, 900.0), make("empty", 0, 900.0))
+    shards = partition_lanes_into_shards(weighted, 2)
+    assert [sum(len(lane.files) for lane in shard) for shard in shards] == [5, 5]
+    assert {"big"} == {lane.lane_id for lane in shards[0]} - {"empty"} or {"big"} == {lane.lane_id for lane in shards[1]} - {"empty"}
+    assert partition_lanes_into_shards(weighted, 2) == shards
+
 
 def test_sharded_regression_execution_and_fail_closed_verification(tmp_path: Path) -> None:
     """End-to-end 3-shard RegressionOrchestrator run verifies exact merged coverage and fails closed

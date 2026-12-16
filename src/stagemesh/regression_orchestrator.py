@@ -371,7 +371,7 @@ def partition_lanes_into_shards(
     bins: list[list[Lane]] = [[] for _ in range(shard_count)]
     weights = [0.0] * shard_count
     def _lane_weight(item: Lane) -> float:
-        return float(len(item.files)) if item.files else float(max(1.0, item.estimated_seconds))
+        return float(len(item.files))
     for lane in sorted(lanes, key=lambda item: (-_lane_weight(item), -item.estimated_seconds, item.lane_id)):
         target = min(range(shard_count), key=lambda idx: (weights[idx], idx))
         bins[target].append(lane)
