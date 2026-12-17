@@ -490,3 +490,205 @@ def test_operation_approval_cannot_reserve_without_store_bound_project(operation
         assert detached.conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0] == 0
     finally:
         detached.close()
+
+
+@pytest.fixture
+def exhausted_infrastructure_operation(operation_approved_project, monkeypatch):
+    import time
+    from test_recovery_ledger import _synthetic_infrastructure_receipts
+    from stagemesh.domain import ExecutionStatus, Stage
+    from stagemesh.provider_infrastructure_recovery import WINDOWS_EPOCH_SECONDS
+    from stagemesh import provider_infrastructure_recovery as recovery
+    from stagemesh.provider_operations import bind_process, current_implementation_inputs, finish_attempt, reserve_attempt
+    from stagemesh.review_identity import command_snapshot
+    from stagemesh.workspaces import prepare_task_workspace
+
+    fixture, _, _ = operation_approved_project
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    store.advance_task(task, Stage.IMPLEMENT)
+    worktree = prepare_task_workspace(project, task)
+    operation = current_implementation_inputs(store, project, task)
+    monkeypatch.setattr(recovery, "_verified_runtime", lambda: "f" * 40)
+    builder = command_snapshot("fixture-builder", ["synthetic", "builder"])
+    first = reserve_attempt(store, operation, claim_id=None, command=builder)
+    bind_process(store, first, pid=1234, boot_id="synthetic", executable="synthetic",
+                 process_create_time=(time.time() - 6 + WINDOWS_EPOCH_SECONDS) * 10_000_000)
+    finish_attempt(store, first, ExecutionStatus.FAILED, result="implementation_failure")
+    store.add_audit_event("task.implementation_unsuccessful", {
+        "task_id": task, "execution_id": first.execution_id, "candidate_sha": None,
+        "reason": "implementation_failure", "provider_output": (
+            "Warning: no stdin data received in 3s. "
+            "Error: Input must be provided either through stdin or as a prompt argument."
+        ),
+    })
+    second = reserve_attempt(store, operation, claim_id=None,
+                             command=command_snapshot("fixture-fallback", ["synthetic", "fallback"]))
+    finish_attempt(store, second, ExecutionStatus.FAILED, result="provider_timeout")
+    evidence = _synthetic_infrastructure_receipts(project.parent / "correction-evidence", monkeypatch)
+    return fixture, operation, builder, worktree, evidence
+
+
+@pytest.mark.parametrize("outcome", ["failure", "unknown", "unstarted"])
+def test_infrastructure_recovery_preserves_two_attempts_and_reserves_once(exhausted_infrastructure_operation, outcome):
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.persistence import Store
+    from stagemesh.provider_infrastructure_recovery import APPROVAL_EVENT, authorize
+    from stagemesh.provider_operations import (
+        EVENT, OperationRefusal, cancel_unstarted, finish_attempt, reserve_attempt,
+    )
+
+    fixture, operation, builder, _, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    original = store.conn.execute("SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid", (EVENT,)).fetchall()
+    with pytest.raises(OperationRefusal, match="operation_exhausted"):
+        reserve_attempt(store, operation, claim_id=None, command=builder)
+
+    preview = authorize(store, project, task, evidence, None)
+    assert not preview["recorded"]
+    assert list(store.task_audit_events(APPROVAL_EVENT, task)) == []
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_approval_changed"):
+        authorize(store, project, task, evidence, "1" * 64)
+    assert authorize(store, project, task, evidence, preview["approval_digest"])["recorded"]
+    assert authorize(store, project, task, evidence, preview["approval_digest"])["recorded"]
+    assert len(list(store.task_audit_events(APPROVAL_EVENT, task))) == 1
+
+    claim = store.acquire_claim(task, 'fixture-work')
+    assert claim is not None
+    reopened = Store(store.db_path)
+    try:
+        successor = reserve_attempt(reopened, operation, claim_id=claim, command=builder)
+        assert successor.attempt == 1
+        assert successor.operation_digest != operation.operation_digest
+        assert reopened.conn.execute(
+            "SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid", (EVENT,),
+        ).fetchall()[:len(original)] == original
+        if outcome == "failure":
+            finish_attempt(reopened, successor, ExecutionStatus.FAILED, result="fixture failure")
+        elif outcome == "unstarted":
+            cancel_unstarted(reopened, successor, result="provider_unavailable")
+    finally:
+        reopened.close()
+    with pytest.raises(OperationRefusal, match="operation_unknown" if outcome == "unknown" else "operation_exhausted"):
+        reserve_attempt(store, operation, claim_id=claim, command=builder)
+    assert len(list(store.task_audit_events(APPROVAL_EVENT, task))) == 1
+    assert store.conn.execute("SELECT COUNT(*) FROM executions WHERE kind='IMPLEMENTATION'").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize(("condition", "refusal"), [
+    ("evidence", "infrastructure_recovery_evidence_unproven"),
+    ("owner", "infrastructure_recovery_owner_active"),
+    ("candidate", "operation_candidate_recorded"),
+    ("checkout", "infrastructure_recovery_worktree_unverified"),
+    ("provider", "operator_decision"),
+    ("source", "infrastructure_recovery_source_unverified"),
+])
+def test_infrastructure_recovery_refuses_unproven_eligibility(exhausted_infrastructure_operation, monkeypatch, condition, refusal):
+    from stagemesh import provider_infrastructure_recovery as recovery
+    from stagemesh.provider_operations import OperationRefusal
+
+    fixture, _, _, worktree, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    if condition == "evidence":
+        store.conn.execute("DELETE FROM audit_events WHERE event_type='task.implementation_unsuccessful'")
+        store.conn.commit()
+    elif condition == "owner":
+        assert store.acquire_claim(task, "fixture-work")
+    elif condition == "candidate":
+        store.add_candidate(task, "d" * 40, "fixture-builder", True)
+    elif condition == "checkout":
+        (worktree / "uncommitted.txt").write_text("unrecorded candidate")
+    elif condition == "provider":
+        monkeypatch.setenv(recovery.PROVIDER_PROCESS_ENV, "1")
+    else:
+        def unverified():
+            raise OperationRefusal(refusal)
+        monkeypatch.setattr(recovery, "_verified_runtime", unverified)
+    with pytest.raises(OperationRefusal, match=refusal):
+        recovery.authorize(store, project, task, evidence, None)
+    assert list(store.task_audit_events(recovery.APPROVAL_EVENT, task)) == []
+
+
+def test_infrastructure_recovery_approval_refuses_runtime_drift(exhausted_infrastructure_operation, monkeypatch):
+    from stagemesh import provider_infrastructure_recovery as recovery
+    from stagemesh.provider_operations import AUTH_EVENT, OperationRefusal, reserve_attempt
+
+    fixture, operation, builder, _, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    preview = recovery.authorize(store, project, task, evidence, None)
+    recovery.authorize(store, project, task, evidence, preview["approval_digest"])
+    monkeypatch.setattr(recovery, "_verified_runtime", lambda: "e" * 40)
+
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_approval_changed"):
+        reserve_attempt(store, operation, claim_id=None, command=builder)
+    assert list(store.task_audit_events(AUTH_EVENT, task)) == []
+
+
+def test_infrastructure_recovery_authorization_is_atomic_under_competing_reservations(exhausted_infrastructure_operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from stagemesh import provider_infrastructure_recovery as recovery
+    from stagemesh.persistence import Store
+    from stagemesh.provider_operations import AUTH_EVENT, OperationRefusal, reserve_attempt
+
+    fixture, operation, builder, _, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    preview = recovery.authorize(store, project, task, evidence, None)
+    recovery.authorize(store, project, task, evidence, preview["approval_digest"])
+    rendezvous = Barrier(2, timeout=8)
+
+    def race():
+        worker = Store(store.db_path)
+        try:
+            rendezvous.wait()
+            return reserve_attempt(worker, operation, claim_id=None, command=builder).attempt
+        except OperationRefusal as exc:
+            return exc.code
+        finally:
+            worker.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(race) for _ in range(2)]
+        assert {future.result(timeout=15) for future in futures} == {1, "operation_unknown"}
+    assert len(list(store.task_audit_events(AUTH_EVENT, task))) == 1
+
+
+def test_infrastructure_recovery_requires_exact_archived_receipts(exhausted_infrastructure_operation):
+    from stagemesh import provider_infrastructure_recovery as recovery
+    from stagemesh.provider_operations import AUTH_EVENT, OperationRefusal, reserve_attempt
+
+    fixture, operation, builder, _, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    receipt = evidence / "review-audit-index.out.log"
+    content = receipt.read_bytes()
+    receipt.unlink()
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_evidence_unverified"):
+        recovery.authorize(store, project, task, evidence, None)
+    receipt.write_bytes(content)
+    preview = recovery.authorize(store, project, task, evidence, None)
+    recovery.authorize(store, project, task, evidence, preview["approval_digest"])
+    receipt.write_bytes(content + b" altered")
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_evidence_unverified"):
+        reserve_attempt(store, operation, claim_id=None, command=builder)
+    assert list(store.task_audit_events(AUTH_EVENT, task)) == []
+
+
+def test_infrastructure_recovery_rolls_back_consumption_if_intent_publication_fails(exhausted_infrastructure_operation, monkeypatch):
+    from stagemesh import provider_infrastructure_recovery as recovery, provider_operations as operations
+
+    fixture, operation, builder, _, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    preview = recovery.authorize(store, project, task, evidence, None)
+    recovery.authorize(store, project, task, evidence, preview["approval_digest"])
+
+    def interrupt(*args, **fields):
+        assert list(store.task_audit_events(operations.AUTH_EVENT, task))
+        raise RuntimeError("interrupted before durable intent")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(operations, "_append", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted before durable intent"):
+            operations.reserve_attempt(store, operation, claim_id=None, command=builder)
+    assert list(store.task_audit_events(operations.AUTH_EVENT, task)) == []
+    assert store.conn.execute("SELECT COUNT(*) FROM executions WHERE kind='IMPLEMENTATION'").fetchone()[0] == 2
+    assert operations.reserve_attempt(store, operation, claim_id=None, command=builder).attempt == 1

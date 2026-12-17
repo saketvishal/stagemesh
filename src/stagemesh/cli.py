@@ -1606,11 +1606,12 @@ def command_diagnose(args: argparse.Namespace) -> int:
     return 0
 
 
-def _repair_command(args: argparse.Namespace, action) -> int:  # type: ignore[no-untyped-def]
+def _repair_command(args: argparse.Namespace, action, *, read_only: bool = False) -> int:  # type: ignore[no-untyped-def]
     """Shared shell for the repair commands: open the store, run `action(store, project)`, report a refusal as exit 2."""
     project = Path(args.project).resolve()
-    store = Store(db_path(project))
-    store.migrate()
+    store = Store(db_path(project), read_only=read_only)
+    if not read_only:
+        store.migrate()
     try:
         report = action(store, project)
     except RecoveryRefusal as exc:
@@ -1946,6 +1947,23 @@ def command_refresh_planning_challenge(args: argparse.Namespace) -> int:
         return report
 
     return _repair_command(args, run)
+
+
+def command_recover_infrastructure_operation(args: argparse.Namespace) -> int:
+    from .provider_infrastructure_recovery import authorize
+    from .provider_operations import OperationRefusal
+
+    def run(store, project):  # type: ignore[no-untyped-def]
+        try:
+            report = authorize(store, project, args.task, Path(args.evidence_dir), args.approve_digest)
+        except OperationRefusal as exc:
+            raise RecoveryRefusal(exc.code, str(exc)) from exc
+        if not args.json:
+            action = 'recorded' if report['recorded'] else 'preview'
+            print(f"{action}: {report['approval_digest']}")
+        return report
+
+    return _repair_command(args, run, read_only=args.approve_digest is None)
 
 
 def command_advance_baseline(args: argparse.Namespace) -> int:
@@ -6388,6 +6406,7 @@ _COMMAND_GROUPS = (
             "profile",
             "recover-stale",
             "recover-implementation-identity",
+            "recover-infrastructure-operation",
             "adopt-candidate",
             "health",
             "validation-plan",
@@ -7145,6 +7164,15 @@ def build_parser() -> argparse.ArgumentParser:
     recover.add_argument("--reason", help="What you inspected that shows the execution is dead (recorded in the audit log)")
     recover.add_argument("--json", action="store_true")
     recover.set_defaults(func=command_recover_stale)
+    infrastructure_cmd = sub.add_parser(
+        "recover-infrastructure-operation",
+        help="Preview or record an exact operator decision for one corrected infrastructure failure",
+    )
+    infrastructure_cmd.add_argument("--task", required=True)
+    infrastructure_cmd.add_argument("--evidence-dir", required=True, help="Directory holding the verified correction receipts")
+    infrastructure_cmd.add_argument("--approve-digest", help="Exact decision digest from a current preview")
+    infrastructure_cmd.add_argument("--json", action="store_true")
+    infrastructure_cmd.set_defaults(func=command_recover_infrastructure_operation)
     identity_cmd = sub.add_parser(
         "recover-implementation-identity",
         help="Audited recovery of a legacy candidate's implementer identity from a proven successful implementation execution",

@@ -166,14 +166,14 @@ def _validate_replacement(
     store: Store, value: JsonObject, previous: list[JsonObject], records: list[JsonObject], *, rowid: int,
 ) -> None:
     if previous:
-        if _consumed_attempts(previous, records) >= 2:
+        if (len(previous) >= 1 if _infrastructure_recovery(store, _input(value['inputs'])) else _consumed_attempts(previous, records) >= 2):
             raise ValueError('operation budget exceeded')
         terminal = [r for r in records if r['event'] == 'terminal' and r['intent_digest'] == previous[-1]['digest']]
         if len(terminal) != 1 or terminal[0]['status'] not in (ExecutionStatus.FAILED, 'NOT_STARTED') or value['candidate_ids'] != previous[-1]['candidate_ids'] or terminal[0]['candidate_sha'] != _input(previous[-1]['inputs']).candidate_sha:
             raise ValueError('unproven replacement')
     current = _input(value['inputs'])
     if current.authorization_digest is not None:
-        _validate_authorized_transition(store, value, records)
+        _validate_authorized_transition(store, value, records, rowid=rowid)
     else:
         latest = next((r for r in reversed(records) if r['event'] == 'intent' and _input(r['inputs']).scope == current.scope), None)
         if latest is not None and latest['operation_digest'] != value['operation_digest']:
@@ -320,6 +320,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         intents = [r for r in history if r['event'] == 'intent']
         same_scope = [r for r in intents if r['operation_digest'] == inputs.operation_digest]
         candidates = sorted(row[0] for row in store.conn.execute('SELECT id FROM candidates WHERE task_id=?', (inputs.task_id,)))
+        infrastructure_recovery = _infrastructure_recovery(store, inputs)
         if same_scope:
             previous = same_scope[-1]
             if candidates != previous['candidate_ids']:
@@ -331,7 +332,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
                 raise OperationRefusal('operation_candidate_recorded')
             if terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
                 raise OperationRefusal('operation_completed')
-            if _consumed_attempts(same_scope, history) >= 2:
+            if infrastructure_recovery or _consumed_attempts(same_scope, history) >= 2:
                 raise OperationRefusal('operation_exhausted')
         _require_selected_actor_approval(store, inputs, command)
         execution_id = store.start_execution(task_id=inputs.task_id, claim_id=claim_id,
@@ -340,6 +341,9 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         value = _append(store, 'intent', inputs.task_id, inputs.operation_digest, history,
                         inputs=asdict(inputs), attempt=len(same_scope) + 1, execution_id=execution_id,
                         claim_id=claim_id, command=command, candidate_ids=candidates)
+        if infrastructure_recovery:
+            rowid = int(store.conn.execute('SELECT last_insert_rowid()').fetchone()[0])
+            _validate_replacement(store, value, same_scope, history, rowid=rowid)
         _validate_intent(store, value, same_scope, {str(r['execution_id']) for r in intents})
         return DispatchIntent(inputs.operation_digest, str(value['digest']), execution_id, len(same_scope) + 1)
 
@@ -692,6 +696,9 @@ def _repair_inputs(
                 latest_terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']]
                 if len(latest_terminal) == 1 and latest_terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
                     return authorize_review_model_refresh(store, inputs, latest, history, command=command)
+        if inputs.role == 'IMPLEMENT' and inputs.candidate_sha is None and old.authorization_digest is None:
+            from .provider_infrastructure_recovery import consume
+            return consume(store, replace(inputs, authorization_digest=None), claim_id, history)
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')
@@ -873,6 +880,8 @@ def _recovery_repair_event(store: Store, allowance: JsonObject, *, require_id: b
 
 
 def _authorizations(store: Store) -> list[JsonObject]:
+    from .provider_infrastructure_recovery import REASON, validate_receipt
+
     records: list[JsonObject] = []
     consumed: set[str] = set()
     fields = {'version', 'reason', 'task_id', 'predecessor_operation', 'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'allowance', 'receipt_digest', 'claim_id'}
@@ -880,7 +889,7 @@ def _authorizations(store: Store) -> list[JsonObject]:
     recovery_fields = {'id', 'task_id', 'stage', 'candidate_sha', 'recovery_round', 'recovery_action', 'retry_event_id', 'queue_digest'}
     for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (AUTH_EVENT,)):
         value = json.loads(row[0], object_pairs_hook=_unique)
-        if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1 or value['reason'] != 'CANDIDATE_REPAIR':
+        if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1 or value['reason'] not in {'CANDIDATE_REPAIR', REASON}:
             raise OperationRefusal('operation_authorization_invalid')
         if value['receipt_digest'] != _digest({key: val for key, val in value.items() if key != 'receipt_digest'}):
             raise OperationRefusal('operation_authorization_invalid')
@@ -889,6 +898,13 @@ def _authorizations(store: Store) -> list[JsonObject]:
         allowance = value['allowance']
         if not isinstance(allowance, dict):
             raise OperationRefusal('operation_allowance_invalid')
+        if value['reason'] == REASON:
+            if set(allowance) != {'id', 'task_id', 'candidate_sha', 'approval_digest'} or allowance['id'] in consumed:
+                raise OperationRefusal('operation_allowance_invalid')
+            validate_receipt(store, value, allowance)
+            consumed.add(str(allowance['id']))
+            records.append(value)
+            continue
         if set(allowance) == ordinary_fields:
             original = store.conn.execute('SELECT * FROM task_remediations WHERE id=?', (allowance['id'],)).fetchone()
             if original is None or any(original[key] != val for key, val in allowance.items() if key != 'queue_digest'):
@@ -911,7 +927,16 @@ def _authorizations(store: Store) -> list[JsonObject]:
     return records
 
 
-def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject]) -> None:
+def _infrastructure_recovery(store: Store, inputs: OperationInputs) -> bool:
+    if inputs.role != 'IMPLEMENT' or inputs.authorization_digest is None or inputs.candidate_sha is not None:
+        return False
+    from .provider_infrastructure_recovery import REASON
+
+    return any(row['receipt_digest'] == inputs.authorization_digest and row['reason'] == REASON
+               for row in _authorizations(store))
+
+
+def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject], *, rowid: int) -> None:
     current = _input(value['inputs'])
     if current.role in {'PLANNER', 'CHALLENGER'}:
         from .provider_planning_operations import validate_planning_transition
@@ -925,6 +950,10 @@ def _validate_authorized_transition(store: Store, value: JsonObject, records: li
     if len(matching) != 1:
         raise OperationRefusal('operation_input_authorization_required')
     receipt = matching[0]
+    from .provider_infrastructure_recovery import REASON, validate_transition
+    if receipt['reason'] == REASON:
+        validate_transition(store, receipt, value, records, rowid)
+        return
     allowance = receipt['allowance']
     if not isinstance(allowance, dict) or receipt['task_id'] != current.task_id or allowance['task_id'] != current.task_id or allowance['candidate_sha'] != current.candidate_sha:
         raise OperationRefusal('operation_authorization_invalid')

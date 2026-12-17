@@ -404,8 +404,15 @@ class _ImplementationLineage:
         return terminal[0]
 
     def _operation(self, producer: dict) -> None:
+        from .provider_infrastructure_recovery import REASON
+
+        digests = {producer["operation_digest"]}
+        authorization = producer["inputs"]["authorization_digest"]
+        if authorization is not None:
+            digests.update(row["predecessor_operation"] for row in self.operations._authorizations(self.store)
+                           if row["receipt_digest"] == authorization and row["reason"] == REASON)
         attempts = [row for row in self.history if row["event"] == "intent"
-                    and row["operation_digest"] == producer["operation_digest"]]
+                    and row["operation_digest"] in digests]
         for intent in attempts:
             terminal = self._terminal(intent)
             if terminal["status"] == "NOT_STARTED":
