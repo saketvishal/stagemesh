@@ -265,6 +265,16 @@ def _head_matches_checkout(changes: ChangeSet) -> bool:
     )
 
 
+def _evidence_base(changes: ChangeSet, registry: str) -> str:
+    base = changes.base
+    if not base or base == changes.head:
+        base = _git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+    if _git("ls-tree", base, "--", registry):
+        return base
+    _git("merge-base", "--is-ancestor", CAPABILITIES_BOOTSTRAP_SHA, changes.head)
+    return CAPABILITIES_BOOTSTRAP_SHA
+
+
 def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
     if not _head_matches_checkout(changes):
         raise QualityGateFailure(
@@ -275,13 +285,13 @@ def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
         raise QualityGateFailure(f"{CAPABILITIES_PATH.as_posix()} is missing")
     try:
         candidate_registry = load_capability_registry(candidate_path.read_text(encoding="utf-8"))
-        evidence_base = changes.base
         registry = CAPABILITIES_PATH.as_posix()
-        if not evidence_base or not _git("ls-tree", evidence_base, "--", registry):
-            evidence_base = CAPABILITIES_BOOTSTRAP_SHA
-            _git("merge-base", "--is-ancestor", evidence_base, changes.head)
+        evidence_base = _evidence_base(changes, registry)
         base_registry = load_capability_registry(_git("show", f"{evidence_base}:{registry}"))
-        base_files = set(_git("ls-tree", "-r", "--name-only", evidence_base, "--", "tests", "conftest.py").splitlines())
+        base_files = set(_git(
+            "ls-tree", "-r", "--name-only", evidence_base, "--", "tests", "conftest.py", "pyproject.toml",
+        ).splitlines())
+
 
         def read_base_test(path: str) -> str | None:
             if path in base_files:
@@ -300,7 +310,10 @@ def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
             if cap.status == "active" and platform.system().lower() in cap.platforms
             for target in (*cap.positive_targets, *cap.negative_targets)
         })
-        return {**result, "evidence_base_sha": evidence_base, "platform_targets": targets}
+        return {
+            **result, "evidence_base_sha": evidence_base,
+            "evidence_base_is_candidate": evidence_base == changes.head, "platform_targets": targets,
+        }
     except (OSError, CapabilityPreservationError) as exc:
         raise QualityGateFailure(str(exc)) from exc
 
@@ -330,11 +343,19 @@ def _execute_capability_evidence(preservation: dict[str, object]) -> dict[str, o
     environment = {
         key: value for key, value in os.environ.items() if key not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
     }
+    environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    # Load the installed pytest before adding the exact checkout source to its import path.
+    pytest_from_checkout = (
+        "import sys; import pytest; sys.path.insert(0, sys.argv.pop(1)); "
+        "raise SystemExit(pytest.main(sys.argv[1:]))"
+    )
     with tempfile.TemporaryDirectory(prefix="stagemesh-capability-") as directory:
         receipt = Path(directory) / "pytest.xml"
         record = _run(
             [
-                sys.executable, "-m", "pytest", "-q", "-o", "junit_family=xunit1",
+                sys.executable, "-I", "-c", pytest_from_checkout, str(ROOT / "src"),
+                "-c", str(ROOT / "pyproject.toml"), "--rootdir", str(ROOT),
+                "-q", "-o", "junit_family=xunit1",
                 "--junitxml", str(receipt), *targets,
             ],
             "capability-test-evidence",

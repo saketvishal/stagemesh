@@ -12,6 +12,7 @@ import ast
 import hashlib
 import json
 import re
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -434,14 +435,64 @@ def _test_import_paths(tree: ast.Module) -> set[str]:
     return paths
 
 
+def _inert_test_definition(node: ast.stmt, retained: set[str]) -> bool:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    if not node.name.startswith("test_") or node.name in retained or node.decorator_list:
+        return False
+    if node.args.defaults or any(default is not None for default in node.args.kw_defaults):
+        return False
+    return (
+        node.returns is None
+        and not getattr(node, "type_params", ())
+        and not any(isinstance(arg, ast.arg) and arg.annotation is not None for arg in ast.walk(node.args))
+    )
+
+
 def _evidence_module(source: str, path: str, targets: set[str]) -> ast.Module:
     tree = ast.parse(source, filename=path)
-    tree.body = [
-        node for node in tree.body
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        or not node.name.startswith("test_") or node.name in targets
-    ]
+    retained = targets | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    retained |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    retained |= {
+        node.value for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("test_")
+    }
+    tree.body = [node for node in tree.body if not _inert_test_definition(node, retained)]
     return tree
+
+
+def _pytest_settings(text: str | None) -> object:
+    if text is None:
+        return None
+    config = tomllib.loads(text)
+    return config.get("tool", {}).get("pytest", {})
+
+
+def _check_pytest_settings(root: Path, read_base: Callable[[str], str | None]) -> list[str]:
+    path = root / "pyproject.toml"
+    try:
+        old = _pytest_settings(read_base("pyproject.toml"))
+        new = _pytest_settings(path.read_text(encoding="utf-8") if path.is_file() else None)
+    except (AttributeError, OSError, ValueError) as exc:
+        return [f"pyproject.toml: pytest configuration unavailable: {exc}"]
+    if new != old:
+        return ["pyproject.toml: trusted-base pytest configuration changed"]
+    return []
+
+
+def _matching_evidence(root: Path, path: str, old: str | None, targets: set[str]) -> ast.Module | None:
+    candidate = root / path
+    if not candidate.resolve().is_relative_to(root):
+        raise ValueError("evidence escapes repository")
+    new = candidate.read_text(encoding="utf-8") if candidate.is_file() else None
+    if old is None and new is None and not targets:
+        return None
+    if old is None or new is None:
+        raise ValueError("evidence added, missing, or removed")
+    old_ast = _evidence_module(old, path, targets)
+    if ast.dump(old_ast) != ast.dump(_evidence_module(new, path, targets)):
+        raise ValueError("executable test evidence changed")
+    return old_ast
 
 
 def _check_base_evidence(
@@ -458,29 +509,19 @@ def _check_base_evidence(
     for path in targets:
         for parent in PurePosixPath(path).parents:
             pending.add((parent / "conftest.py").as_posix())
+    root = root.resolve()
     visited: set[str] = set()
-    findings: list[str] = []
+    findings = _check_pytest_settings(root, read_base)
     while pending:
         path = min(pending)
         pending.remove(path)
         if path in visited:
             continue
         visited.add(path)
-        old = read_base(path)
-        target_path = root / path
         try:
-            if not target_path.resolve().is_relative_to(root.resolve()):
-                raise ValueError("evidence escapes repository")
-            new = target_path.read_text(encoding="utf-8") if target_path.is_file() else None
-            if old is None and new is None and path not in targets:
-                continue
-            if old is None or new is None:
-                raise ValueError("evidence added, missing, or removed")
-            old_ast = _evidence_module(old, path, targets.get(path, set()))
-            new_ast = _evidence_module(new, path, targets.get(path, set()))
-            if ast.dump(old_ast) != ast.dump(new_ast):
-                raise ValueError("executable test evidence changed")
-            pending.update(_test_import_paths(old_ast) - visited)
+            tree = _matching_evidence(root, path, read_base(path), targets.get(path, set()))
+            if tree is not None:
+                pending.update(_test_import_paths(tree) - visited)
         except (OSError, SyntaxError, ValueError) as exc:
             findings.append(f"{path}: trusted-base evidence mismatch: {exc}")
     return findings

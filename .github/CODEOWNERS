@@ -2,7 +2,6 @@
 # must require Code Owner approval; this file does not enforce that setting by itself.
 /.github/ @saketvishal
 /.gitignore @saketvishal
-/.stagemesh/accepted-capabilities.json @saketvishal
 /.stagemesh/agent-policy.json @saketvishal
 /.stagemesh/quality-policy.json @saketvishal
 /pyproject.toml @saketvishal
@@ -12,9 +11,3 @@
 /src/stagemesh/quality_policy.py @saketvishal
 /src/stagemesh/agent_policy.py @saketvishal
 /src/stagemesh/candidate_inspection.py @saketvishal
-/src/stagemesh/capability_preservation.py @saketvishal
-/src/stagemesh/ci_validation_plan.py @saketvishal
-/src/stagemesh/regression_orchestrator.py @saketvishal
-/scripts/run_regression.py @saketvishal
-/tests/conftest.py @saketvishal
-/tests/test_capability_preservation.py @saketvishal

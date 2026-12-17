@@ -183,7 +183,8 @@
       "introduced_by": "4283b1f62e18f3d2475de7e0472878ea1424e4a0 (reviewed capability preservation and trusted-evidence extension)",
       "observable_behavior": "The quality gate preserves previously approved behavior and refuses removal, substitution, or weakening of executable test evidence against the trusted Git baseline.",
       "positive_targets": [
-        "tests/test_capability_preservation.py::test_repository_accepted_capabilities_registry_passes_live_repo"
+        "tests/test_capability_preservation.py::test_repository_accepted_capabilities_registry_passes_live_repo",
+        "tests/test_capability_preservation.py::test_quality_gate_uses_protected_main_for_same_head_runs"
       ],
       "negative_targets": [
         "tests/test_capability_preservation.py::test_trusted_base_binds_test_evidence_and_behavior"

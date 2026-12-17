@@ -302,7 +302,9 @@ def test_positive_additive_and_approved_equivalent_replacement(tmp_path: Path) -
     assert res_rep["active_capabilities"] == 1
 
 
-@pytest.mark.parametrize("change", ["unchanged", "appended-test", "body", "helper", "contract"])
+@pytest.mark.parametrize(
+    "change", ["unchanged", "appended-test", "body", "helper", "contract", "decorator", "default", "config"],
+)
 def test_trusted_base_binds_test_evidence_and_behavior(tmp_path: Path, change: str) -> None:
     root, raw = _make_fixture(tmp_path)
     test_path = "tests/test_sample.py"
@@ -314,7 +316,9 @@ def test_trusted_base_binds_test_evidence_and_behavior(tmp_path: Path, change: s
     helper = '''def validate(scope):
     return scope == "approved"
 '''
-    baseline = {test_path: source, helper_path: helper}
+    config_path = "pyproject.toml"
+    config = '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+    baseline = {test_path: source, helper_path: helper, config_path: config}
     base = load_capability_registry(json.dumps(raw))
 
     if change == "contract":
@@ -331,6 +335,13 @@ def test_trusted_base_binds_test_evidence_and_behavior(tmp_path: Path, change: s
 def test_new_coverage():
     assert 3 + 3 == 6
 """
+    if change == "decorator":
+        source += '\n@pytest.fixture(autouse=True)\ndef test_added_fixture():\n    return "fixture"\n'
+    if change == "default":
+        source += '\ndef test_added_default(value=len(())):\n    assert value == 0\n'
+    if change == "config":
+        config += 'addopts = "--import-mode=importlib"\n'
+    (root / config_path).write_text(config, encoding="utf-8")
     (root / test_path).write_text(source, encoding="utf-8")
     (root / helper_path).write_text(helper, encoding="utf-8")
     candidate = load_capability_registry(json.dumps(raw))
@@ -347,6 +358,57 @@ def test_new_coverage():
             "body": "test_sample.py: trusted-base evidence mismatch",
             "helper": "test_support.py: trusted-base evidence mismatch",
             "contract": "changing accepted behavior",
+            "decorator": "test_sample.py: trusted-base evidence mismatch",
+            "default": "test_sample.py: trusted-base evidence mismatch",
+            "config": "trusted-base pytest configuration changed",
         }[change]
         with pytest.raises(CapabilityPreservationError, match=message):
             verify()
+
+
+def test_quality_gate_uses_protected_main_for_same_head_runs(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import quality_gate as gate
+
+    checked_out = "a" * 40
+    protected_main = "b" * 40
+    required_path = gate.CAPABILITIES_PATH.as_posix()
+    main_has_registry = True
+
+    def git(*args):
+        if args == ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"):
+            return protected_main
+        if args == ("ls-tree", protected_main, "--", required_path):
+            return "tracked" if main_has_registry else ""
+        if args == ("merge-base", "--is-ancestor", gate.CAPABILITIES_BOOTSTRAP_SHA, checked_out):
+            return ""
+        pytest.fail(f"Unexpected Git call: {args}")
+
+    monkeypatch.setattr(gate, "_git", git)
+    changes = gate.ChangeSet(checked_out, checked_out, (), ())
+    assert gate._evidence_base(changes, required_path) == protected_main
+    main_has_registry = False
+    assert gate._evidence_base(changes, required_path) == gate.CAPABILITIES_BOOTSTRAP_SHA
+
+
+@pytest.mark.parametrize("outcome", ["pass", "missing", "extra", "skipped", "error", "failure"])
+def test_quality_gate_requires_executed_passing_capability_cases(tmp_path, monkeypatch, outcome):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import quality_gate as gate
+
+    target = "tests/test_sample.py::test_guard"
+    case = '<testcase file="tests/test_sample.py" name="test_guard[fixture]" />'
+    if outcome in {"skipped", "error", "failure"}:
+        case = f'<testcase file="tests/test_sample.py" name="test_guard"><{outcome} /></testcase>'
+    if outcome == "missing":
+        case = ""
+    if outcome == "extra":
+        case += '<testcase file="tests/test_other.py" name="test_unregistered" />'
+    report = tmp_path / "receipt.xml"
+    report.write_text(f"<testsuites><testsuite>{case}</testsuite></testsuites>", encoding="utf-8")
+
+    if outcome == "pass":
+        assert gate._validate_evidence_execution(report, {target}) == 1
+    else:
+        with pytest.raises(gate.QualityGateFailure, match="did not pass|were not executed"):
+            gate._validate_evidence_execution(report, {target})
