@@ -916,13 +916,14 @@ def _authorizations(store: Store) -> list[JsonObject]:
             raise OperationRefusal('operation_allowance_invalid')
         if value['reason'] == CHECKPOINT_REASON:
             if (set(allowance) != checkpoint_fields or not _text(allowance['id']) or allowance['id'] in consumed
-                    or not _hex(allowance['original_operation']) or allowance['original_operation'] in checkpoint_lineages
+                    or not _hex(allowance['original_operation'])
+                    or checkpoint_lineages & {allowance['original_operation'], value['predecessor_operation']}
                     or not _text(value['claim_id'])):
                 raise OperationRefusal('operation_allowance_invalid')
             _validate_claim(store, value['claim_id'], str(value['task_id']), active=False)
             checkpoint_grant(store, value, allowance)
             consumed.add(allowance['id'])
-            checkpoint_lineages.add(allowance['original_operation'])
+            checkpoint_lineages.update((allowance['original_operation'], value['predecessor_operation']))
             records.append(value)
             continue
         if value['reason'] == REASON:

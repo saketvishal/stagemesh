@@ -317,10 +317,10 @@ def retain_provider_cleanup(store: Store, task_ids: set[str], identity: ProcessI
 
 @dataclass(frozen=True)
 class ImplementationDeadline:
-    absolute_at: float
+    monotonic_at: float
     inactivity_seconds: float
     progress: ImplementationProgress
-    monotonic_at: float | None = None
+    wall_at: float | None = None
 
 
 def communicate_bounded(
@@ -453,11 +453,6 @@ def _communicate_bounded(
     worker = threading.Thread(target=communicate, name=f"provider-io-{proc.pid}", daemon=True)
     started = time.monotonic()
     deadline = started + timeout
-    absolute = None
-    if implementation_deadline is not None:
-        absolute = started + (implementation_deadline.absolute_at - time.time())
-        if implementation_deadline.monotonic_at is not None:
-            absolute = min(absolute, implementation_deadline.monotonic_at)
     worker.start()
     cleanup_deadline = None
     timed_out, termination_attempted, termination_confirmed = False, False, False
@@ -470,10 +465,13 @@ def _communicate_bounded(
             except Exception as exc:  # noqa: BLE001 -- stop observability failing must not accept provider output
                 monitor_failure = exc
         finished = done.is_set()
-        if implementation_deadline is not None and absolute is not None and not timed_out:
+        if implementation_deadline is not None and not timed_out:
             observed_at = finished_at[0] if finished else time.monotonic()
-            timed_out = implementation_deadline.progress.expired(
-                observed_at, started=started, legacy_at=deadline, absolute_at=absolute,
+            absolute_at = implementation_deadline.monotonic_at
+            if implementation_deadline.wall_at is not None and time.time() >= implementation_deadline.wall_at:
+                absolute_at = min(absolute_at, observed_at)  # Wall-clock movement can only shorten the frozen bound.
+            timed_out = implementation_deadline.progress.check_timeout(
+                observed_at, started=started, legacy_at=deadline, absolute_at=absolute_at,
                 inactivity=implementation_deadline.inactivity_seconds,
             )
         if finished:

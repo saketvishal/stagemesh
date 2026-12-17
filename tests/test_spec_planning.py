@@ -771,6 +771,13 @@ def test_checkpoint_continuation_preserves_consumed_successor_and_one_start(exha
     original_authorizations = operations._authorizations(store)
     with pytest.raises(operations.OperationRefusal, match="checkpoint_source_invalid"):
         recovery.authorize_checkpoint(store, project, task, inputs.baseline_sha, 120, 20, "Finish scoped file.", None)
+    (worktree / "outside.txt").write_text("must not be seeded\n", encoding="utf-8")
+    outside = execute_preserved_cleanup(store, project, task, worktree, inputs.baseline_sha,
+        "discard a failed provider's partial edits only after preserving them")
+    assert outside.completed and outside.preserved_ref
+    outside_sha = GitWorkspace(project).run("rev-parse", outside.preserved_ref).stdout.strip()
+    with pytest.raises(operations.OperationRefusal, match="checkpoint_source_invalid"):
+        recovery.authorize_checkpoint(store, project, task, outside_sha, 120, 20, "Finish scoped file.", None)
 
     args = (store, project, task, checkpoint, 120, 20, "Finish scoped file.")
     decision = recovery.authorize_checkpoint(*args, None)
@@ -780,12 +787,21 @@ def test_checkpoint_continuation_preserves_consumed_successor_and_one_start(exha
     with pytest.raises(operations.OperationRefusal, match="checkpoint_approval_digest_mismatch"):
         recovery.authorize_checkpoint(*args, "1" * 64)
     recovery.authorize_checkpoint(*args, decision["approval_digest"])
+    store.add_audit_event("autonomy.decision", {"task_id": task, "condition": "DESTRUCTIVE_GIT_OPERATION_REQUESTED"})
     claim = store.acquire_claim(task, "continuation")
     with pytest.raises(operations.OperationRefusal, match="checkpoint_window_required"):
         operations.reserve_attempt(store, inputs, claim_id=claim, command=builder)
     assert operations._authorizations(store) == original_authorizations
 
     window_at = time.time() + 90
+    with monkeypatch.context() as fail_before_reservation:
+        def refuse_intent(*args, **kwargs):
+            raise RuntimeError("interrupted before durable intent")
+
+        fail_before_reservation.setattr(operations, "_append", refuse_intent)
+        with pytest.raises(RuntimeError, match="interrupted before durable intent"):
+            operations.reserve_attempt(store, inputs, claim_id=claim, command=builder, checkpoint_window_at=window_at)
+    assert operations._authorizations(store) == original_authorizations
     with owned_workspace(store, project, task, ExecutionKind.IMPLEMENTATION, claim_id=claim) as lease:
         continuation = operations.reserve_attempt(store, inputs, claim_id=claim, command=builder,
                                                   checkpoint_window_at=window_at)

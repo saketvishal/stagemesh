@@ -580,11 +580,11 @@ class RuntimeCommandAdapter:
                     launch_command = [proof["launch_executable"], *command[1:]]
                     if operation.checkpoint is not None:
                         monotonic_stop = monotonic_anchor + (operation.checkpoint["absolute_at"] - wall_anchor)
-                        if time.monotonic() >= monotonic_stop or time.time() >= operation.checkpoint["absolute_at"]:
+                        if time.monotonic() >= monotonic_stop:
                             raise provider_operations.OperationRefusal("checkpoint_window_expired")
                         lease.seed_checkpoint(str(operation.checkpoint["checkpoint"]), operation.checkpoint["checkpoint_paths"])
                         lease.check("before_agent")
-                        if time.monotonic() >= monotonic_stop or time.time() >= operation.checkpoint["absolute_at"]:
+                        if time.monotonic() >= monotonic_stop:
                             raise provider_operations.OperationRefusal("checkpoint_window_expired")
             except WorkspaceMutation:
                 if operation is not None:
@@ -658,14 +658,15 @@ class RuntimeCommandAdapter:
                 attempt_call = CallRecorder(store, task_id, purpose, self.name)
                 legacy_timeout = provider_timeout_seconds(self.timeout_seconds)
                 if operation is not None and operation.checkpoint is not None and progress is not None:
-                    limits = ImplementationDeadline(operation.checkpoint["absolute_at"], operation.checkpoint["inactivity"],
-                                                    progress, monotonic_at=monotonic_stop)
+                    assert monotonic_stop is not None
+                    limits = ImplementationDeadline(monotonic_stop, operation.checkpoint["inactivity"], progress,
+                                                    wall_at=operation.checkpoint["absolute_at"])
                     out, err, attempt_timed_out = communicate_bounded(
                         attempt_proc, provider_input, legacy_timeout, implementation_deadline=limits,
                     )
                     store.add_audit_event("provider.implementation_progress", {
                         "task_id": task_id, "execution_id": operation.execution_id, "intent_digest": operation.intent_digest,
-                        "budget_source": operation.checkpoint["approval_digest"], "absolute_at": limits.absolute_at,
+                        "budget_source": operation.checkpoint["approval_digest"], "absolute_at": operation.checkpoint["absolute_at"],
                         "inactivity_seconds": limits.inactivity_seconds, "terminal_reason": "timeout" if attempt_timed_out else "process_ended",
                         **progress.receipt(),
                     })
@@ -982,9 +983,12 @@ class RuntimeCommandAdapter:
                 from .autonomy.gitfacts import GitFacts
 
                 facts = GitFacts(run_path)
-                if (facts.git.run("rev-parse", sha + "^{tree}").stdout
-                        == facts.git.run("rev-parse", str(checkpoint["checkpoint"]) + "^{tree}").stdout):
-                    reason = "checkpoint_unmodified"
+                edited = facts.git.run("diff", "--no-renames", "--name-only", "-z", str(checkpoint["checkpoint"]), sha).stdout
+                candidate_paths = facts.git.run("diff", "--no-renames", "--name-only", "-z", baseline_sha, sha).stdout
+                manifest = set(checkpoint["manifest"])
+                out_of_scope = not (set(filter(None, edited.split("\0"))) | set(filter(None, candidate_paths.split("\0")))) <= manifest
+                if not edited or out_of_scope:
+                    reason = "checkpoint_scope_violation" if out_of_scope else "checkpoint_unmodified"
                     call.finish("failed", reason)
                     provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
                     return ExecutionResult(ExecutionStatus.FAILED, failure_reason=reason)

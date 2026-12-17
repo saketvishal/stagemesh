@@ -1165,10 +1165,15 @@ if mode != 'progressing':
     if mode == "legacy":
         _, _, expired = communicate_bounded(child, "", .42)
     else:
-        limits = ImplementationDeadline(time.time() + (.55 if mode == "absolute" else 3), .38, progress)
+        limits = ImplementationDeadline(time.monotonic() + (.55 if mode == "absolute" else 3), .38, progress)
         _, _, expired = communicate_bounded(child, "", .42, implementation_deadline=limits)
     assert expired is timed_out
     if mode == "progressing":
         assert progress.receipt()["events"] == 7
     if mode in {"silent", "embedded"}:
         assert progress.receipt()["events"] == 0
+        assert progress.receipt()["timeout_reason"] == "no_progress"
+    if mode == "absolute":
+        assert progress.receipt()["timeout_reason"] == "absolute_deadline"
+    if mode == "repeated":
+        assert progress.receipt()["timeout_reason"] == "inactivity"

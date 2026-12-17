@@ -430,6 +430,8 @@ def _checkpoint_cleanup(
         if not accepted:
             raise OperationRefusal('checkpoint_cleanup_unverified')
         cleanup.append({'id': row['id'], 'operation': observed.get('operation'), 'digest': _digest(item)})
+        if len(cleanup) == 2:
+            break
     if [item['operation'] for item in cleanup] != ['RESET_HARD', 'CLEAN']:
         raise OperationRefusal('checkpoint_cleanup_unverified')
     return cleanup
@@ -444,7 +446,10 @@ def _checkpoint_source(store: Store, project: Path, inputs: OperationInputs, sha
     row = store.task_contract(inputs.task_id)
     if row is None:
         raise OperationRefusal('operation_contract_missing')
-    contract = bound_contract_from_record(dict(row)).contract
+    bound = bound_contract_from_record(dict(row))
+    if store.task_baseline(inputs.task_id) != inputs.baseline_sha or bound.baseline_sha != inputs.baseline_sha or bound.digest != inputs.contract_digest:
+        raise OperationRefusal('checkpoint_baseline_changed')
+    contract = bound.contract
     manifest = sorted(contract.allowed_files)
     if (not manifest or len(set(manifest)) != len(manifest) or contract.allowed_generated_files
             or contract.approved_scope_expansions or any(any(ch in path for ch in '*?[') for path in manifest)):
@@ -468,6 +473,7 @@ def _checkpoint_source(store: Store, project: Path, inputs: OperationInputs, sha
 def _checkpoint_body(
     store: Store, project: Path, inputs: OperationInputs, history: list[JsonObject],
     successor: JsonObject, sha: str, seconds: int, inactivity: int, remaining_work: str,
+    *, approved_at: int | None = None,
 ) -> JsonObject:
     try:
         valid_budget = type(seconds) is int and type(inactivity) is int and 0 < inactivity < seconds and math.isfinite(seconds)
@@ -490,7 +496,7 @@ def _checkpoint_body(
         'recovery_grant': receipt['allowance']['approval_digest'], 'inputs_digest': _digest(_raw_inputs(inputs)),
         'authority_digest': authority.digest, 'runtime_sha': _checkpoint_runtime(), 'policy_sha': CHECKPOINT_POLICY,
         'checkpoint': sha, 'preserved_ref': ref, 'manifest': files, 'checkpoint_paths': paths,
-        'cleanup_receipts': _checkpoint_cleanup(store, inputs.task_id, terminal, sha, inputs.baseline_sha, ref),
+        'cleanup_receipts': _checkpoint_cleanup(store, inputs.task_id, terminal, sha, inputs.baseline_sha, ref, approved_at=approved_at),
         'seconds': seconds, 'inactivity': inactivity, 'remaining_work': remaining_work.strip(),
     }
 
@@ -508,6 +514,16 @@ def _checkpoint_approvals(store: Store, task: str) -> list[JsonObject]:
             raise OperationRefusal('checkpoint_approval_invalid')
         matches.append(value)
     return matches
+
+
+def _checkpoint_approval_position(store: Store, digest: str) -> int:
+    rows = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? AND json_extract(payload,'$.approval_digest')=?",
+        (CHECKPOINT_EVENT, digest),
+    ).fetchall()
+    if len(rows) != 1:
+        raise OperationRefusal('checkpoint_approval_invalid')
+    return int(rows[0][0])
 
 
 def authorize_checkpoint(
@@ -547,17 +563,25 @@ def consume_checkpoint(
     approved = _checkpoint_approvals(store, inputs.task_id)
     if not approved:
         return None
-    if len(approved) != 1 or not store.conn.in_transaction or not claim_id:
+    if len(approved) != 1 or not store.conn.in_transaction:
         raise OperationRefusal('checkpoint_approval_invalid')
     grant = approved[0]
-    if any(row['reason'] == CHECKPOINT_REASON and row['allowance']['original_operation'] == inputs.operation_digest
-           for row in _authorizations(store)):
-        raise OperationRefusal('operation_exhausted')
+    lineage = {inputs.operation_digest, successor['operation_digest'], grant['original_operation'], grant['predecessor_operation']}
+    for receipt in _authorizations(store):
+        if receipt['reason'] != CHECKPOINT_REASON:
+            continue
+        if _input(successor['inputs']).authorization_digest == receipt['receipt_digest']:
+            return None  # Existing reservation and terminal checks govern replay.
+        if lineage & {receipt['allowance']['original_operation'], receipt['predecessor_operation']}:
+            raise OperationRefusal('operation_exhausted')
+    if not claim_id:
+        raise OperationRefusal('checkpoint_approval_invalid')
     project = project_root(store)
     if project is None or _live_inputs(store, project, inputs.task_id, claim_id) != inputs:
         raise OperationRefusal('checkpoint_approval_changed')
     body = _checkpoint_body(store, project, inputs, history, successor, str(grant['checkpoint']),
-                            grant['seconds'], grant['inactivity'], str(grant['remaining_work']))
+                            grant['seconds'], grant['inactivity'], str(grant['remaining_work']),
+                            approved_at=_checkpoint_approval_position(store, grant['approval_digest']))
     if grant != dict(body, approval_digest=_digest(body)):
         raise OperationRefusal('checkpoint_approval_changed')
     now = time.time()
@@ -610,15 +634,12 @@ def validate_checkpoint_transition(
     from .provider_operations import _auth_receipt_position
 
     grant = checkpoint_grant(store, receipt, receipt['allowance'])
-    rows = store.conn.execute(
-        "SELECT rowid FROM audit_events WHERE event_type=? AND json_extract(payload,'$.approval_digest')=?",
-        (CHECKPOINT_EVENT, grant['approval_digest']),
-    ).fetchall()
+    approved_at = _checkpoint_approval_position(store, grant['approval_digest'])
     sequence, at = _auth_receipt_position(store, str(receipt['receipt_digest']))
     inputs = replace(_input(value['inputs']), authorization_digest=None)
     previous = next((item for item in reversed(history)
                      if item['event'] == 'intent' and _input(item['inputs']).scope == inputs.scope), None)
-    if previous is None or previous['digest'] != grant['predecessor_intent'] or len(rows) != 1 or not rows[0][0] < sequence < rowid:
+    if previous is None or previous['digest'] != grant['predecessor_intent'] or not approved_at < sequence < rowid:
         raise OperationRefusal('checkpoint_transition_invalid')
     v6, terminal = _checkpoint_predecessor(store, inputs, history, previous)
     if (value['attempt'] != 1 or value['claim_id'] != receipt['claim_id'] or at != receipt['allowance']['reserved_at']
@@ -626,7 +647,7 @@ def validate_checkpoint_transition(
             or v6['receipt_digest'] != grant['recovery_receipt'] or terminal['digest'] != grant['terminal_digest']):
         raise OperationRefusal('checkpoint_transition_invalid')
     cleanup = _checkpoint_cleanup(store, inputs.task_id, terminal, str(grant['checkpoint']), inputs.baseline_sha,
-                                  str(grant['preserved_ref']), approved_at=int(rows[0][0]))
+                                  str(grant['preserved_ref']), approved_at=approved_at)
     if cleanup != grant['cleanup_receipts']:
         raise OperationRefusal('checkpoint_transition_invalid')
 

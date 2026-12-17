@@ -105,6 +105,7 @@ class ImplementationProgress:
         self._pending: dict[str, str] = {}
         self._completed: set[str] = set()
         self._latest: dict[str, object] | None = None
+        self._timeout_reason: str | None = None
 
     def command(self, command: list[str]) -> list[str]:
         if self.provider not in {"claude", "codex"}:
@@ -195,21 +196,25 @@ class ImplementationProgress:
                 self._track(key, "file_change", changes)
                 self._complete(key, observed, "file_change", success=True)
 
-    def expired(self, now: float, *, started: float, legacy_at: float, absolute_at: float, inactivity: float) -> bool:
+    def check_timeout(self, now: float, *, started: float, legacy_at: float, absolute_at: float, inactivity: float) -> bool:
         with self._lock:
             if now >= absolute_at:
-                return True
-            if self._started_at is None:
-                return now >= legacy_at
-            if self._started_at >= legacy_at:
-                return True
-            if self._last_progress is None or self._first_progress is None:
-                return now >= min(legacy_at, max(started, self._started_at) + inactivity)
-            return self._first_progress >= legacy_at or self._maximum_gap >= inactivity or now >= self._last_progress + inactivity
+                self._timeout_reason = "absolute_deadline"
+            elif self._started_at is None or self._started_at >= legacy_at:
+                if now >= legacy_at:
+                    self._timeout_reason = "startup_deadline"
+            elif self._first_progress is None or self._last_progress is None:
+                if now >= min(legacy_at, max(started, self._started_at) + inactivity):
+                    self._timeout_reason = "no_progress"
+            elif self._first_progress >= legacy_at:
+                self._timeout_reason = "no_progress"
+            elif self._maximum_gap >= inactivity or now >= self._last_progress + inactivity:
+                self._timeout_reason = "inactivity"
+            return self._timeout_reason is not None
 
     def receipt(self) -> dict[str, object]:
         with self._lock:
-            return {"events": len(self._completed), "last": self._latest}
+            return {"events": len(self._completed), "last": self._latest, "timeout_reason": self._timeout_reason}
 
 
 def provider_event_response(stdout: str) -> str | None:
