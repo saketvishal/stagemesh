@@ -374,9 +374,13 @@ def test_quality_gate_uses_protected_main_for_same_head_runs(monkeypatch):
     protected_main = "b" * 40
     required_path = gate.CAPABILITIES_PATH.as_posix()
     main_has_registry = True
+    main_tip = protected_main
 
     def git(*args):
         if args == ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"):
+            return main_tip
+        if args == ("rev-parse", "--verify", f"{checked_out}^1"):
+            assert main_tip == checked_out
             return protected_main
         if args == ("ls-tree", protected_main, "--", required_path):
             return "tracked" if main_has_registry else ""
@@ -386,6 +390,8 @@ def test_quality_gate_uses_protected_main_for_same_head_runs(monkeypatch):
 
     monkeypatch.setattr(gate, "_git", git)
     changes = gate.ChangeSet(checked_out, checked_out, (), ())
+    assert gate._evidence_base(changes, required_path) == protected_main
+    main_tip = checked_out
     assert gate._evidence_base(changes, required_path) == protected_main
     main_has_registry = False
     assert gate._evidence_base(changes, required_path) == gate.CAPABILITIES_BOOTSTRAP_SHA

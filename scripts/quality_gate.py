@@ -269,6 +269,9 @@ def _evidence_base(changes: ChangeSet, registry: str) -> str:
     base = changes.base
     if not base or base == changes.head:
         base = _git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+    if base == changes.head:
+        # Protected main accepts merge commits, whose first parent is the previous main.
+        base = _git("rev-parse", "--verify", f"{changes.head}^1")
     if _git("ls-tree", base, "--", registry):
         return base
     _git("merge-base", "--is-ancestor", CAPABILITIES_BOOTSTRAP_SHA, changes.head)
