@@ -379,7 +379,7 @@ def test_operation_planning_uses_strict_accountable_approval(tmp_path, mutation)
 
 
 @pytest.fixture
-def operation_approved_project(tmp_path):
+def operation_approved_project(tmp_path, request):
     from test_accountable_planning_approval import Lifecycle
     from test_planning_execution import _governed_config, _script
     from test_run_ready import _project
@@ -388,6 +388,11 @@ def operation_approved_project(tmp_path):
     from stagemesh.git import GitWorkspace
     from stagemesh.persistence import Store
     project = _project(tmp_path, ["T-1"], config=_governed_config(_script(tmp_path)))
+    if getattr(request, "param", False):
+        manifest = project / ".stagemesh/contracts/T-1.json"
+        value = json.loads(manifest.read_text(encoding="utf-8"))
+        value["allowed_files"] = ["stagemesh-task-x.txt"]
+        manifest.write_text(json.dumps(value), encoding="utf-8")
     store = Store(project / ".stagemesh" / "stagemesh.sqlite3")
     store.migrate()
     task = store.upsert_task("bounded task", source="github", source_id="T-1")
@@ -734,3 +739,89 @@ def test_infrastructure_recovery_supersedes_only_the_exact_unused_grant(exhauste
     with pytest.raises(OperationRefusal, match="infrastructure_recovery_scope_invalid"):
         recovery.authorize(store, project, task, evidence, None, supersede=prior)
     assert len(recovery.approvals(store, task)) == 2
+
+
+@pytest.mark.parametrize("operation_approved_project", [True], indirect=True)
+def test_checkpoint_continuation_preserves_consumed_successor_and_one_start(exhausted_infrastructure_operation, monkeypatch):
+    import time
+
+    from stagemesh import provider_infrastructure_recovery as recovery, provider_operations as operations
+    from stagemesh.autonomy.destructive_git import execute_preserved_cleanup
+    from stagemesh.domain import ExecutionKind, ExecutionStatus
+    from stagemesh.git import GitWorkspace
+    from stagemesh.persistence import Store
+    from stagemesh.workspace_guard import owned_workspace
+
+    fixture, inputs, builder, worktree, correction = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    preview = recovery.authorize(store, project, task, correction, None)
+    recovery.authorize(store, project, task, correction, preview["approval_digest"])
+    claim = store.acquire_claim(task, "previous")
+    previous = operations.reserve_attempt(store, inputs, claim_id=claim, command=builder)
+    operations.bind_process(store, previous, pid=9876, boot_id="synthetic", executable="synthetic", process_create_time=time.time())
+    operations.finish_attempt(store, previous, ExecutionStatus.FAILED, result="provider_timeout")
+    (worktree / "stagemesh-task-x.txt").write_text("partial\n", encoding="utf-8")
+    archived = execute_preserved_cleanup(store, project, task, worktree, inputs.baseline_sha,
+        "discard a failed provider's partial edits only after preserving them")
+    assert archived.completed and archived.preserved_ref
+    checkpoint = GitWorkspace(project).run("rev-parse", archived.preserved_ref).stdout.strip()
+    store.release_claim(claim)
+    monkeypatch.setattr(recovery, "_checkpoint_runtime", lambda: "e" * 40)
+    original_history = operations._history(store)
+    original_authorizations = operations._authorizations(store)
+    with pytest.raises(operations.OperationRefusal, match="checkpoint_source_invalid"):
+        recovery.authorize_checkpoint(store, project, task, inputs.baseline_sha, 120, 20, "Finish scoped file.", None)
+
+    args = (store, project, task, checkpoint, 120, 20, "Finish scoped file.")
+    decision = recovery.authorize_checkpoint(*args, None)
+    assert decision["recovery_grant"] == preview["approval_digest"]
+    assert decision["terminal_digest"] == original_history[-1]["digest"]
+    assert decision["manifest"] == ["stagemesh-task-x.txt"]
+    with pytest.raises(operations.OperationRefusal, match="checkpoint_approval_digest_mismatch"):
+        recovery.authorize_checkpoint(*args, "1" * 64)
+    recovery.authorize_checkpoint(*args, decision["approval_digest"])
+    claim = store.acquire_claim(task, "continuation")
+    with pytest.raises(operations.OperationRefusal, match="checkpoint_window_required"):
+        operations.reserve_attempt(store, inputs, claim_id=claim, command=builder)
+    assert operations._authorizations(store) == original_authorizations
+
+    window_at = time.time() + 90
+    with owned_workspace(store, project, task, ExecutionKind.IMPLEMENTATION, claim_id=claim) as lease:
+        continuation = operations.reserve_attempt(store, inputs, claim_id=claim, command=builder,
+                                                  checkpoint_window_at=window_at)
+        lease.bind_before_launch(continuation.execution_id)
+        grant = continuation.checkpoint
+        assert grant is not None and grant["absolute_at"] == window_at - 5
+        lease.seed_checkpoint(grant["checkpoint"], grant["checkpoint_paths"])
+        assert (lease.path / "stagemesh-task-x.txt").read_text(encoding="utf-8") == "partial\n"
+        assert GitWorkspace(lease.path).head() == inputs.baseline_sha
+        lease.check("before_agent")
+        reopened = Store(store.db_path)
+        try:
+            assert operations._history(reopened)[:-1] == original_history
+            assert operations._authorizations(reopened)[:-1] == original_authorizations
+            assert recovery.checkpoint_requires_draft(reopened, task)
+            with pytest.raises(operations.OperationRefusal, match="operation_(unknown|exhausted)"):
+                operations.reserve_attempt(reopened, inputs, claim_id=claim, command=builder,
+                                           checkpoint_window_at=window_at + 600)
+        finally:
+            reopened.close()
+
+        operations.bind_process(store, continuation, pid=9877, boot_id="synthetic", executable="synthetic", process_create_time=time.time())
+        (lease.path / "stagemesh-task-x.txt").write_text("completed\n", encoding="utf-8")
+        lease.after_agent()
+        candidate = GitWorkspace(lease.path).commit_all("Complete the checkpoint in the fixture.")
+        store.add_candidate(task, candidate, "fixture-builder", durable_handoff=True)
+        from stagemesh.review_identity import command_snapshot, record_implementation_identity, require_independent_implementation_lineage
+
+        record_implementation_identity(store, task, candidate, continuation.execution_id, builder)
+        operations.finish_attempt(store, continuation, ExecutionStatus.SUCCEEDED, candidate_sha=candidate)
+        independent = command_snapshot("fixture-reviewer", ["independent-fixture"])
+        lineage = require_independent_implementation_lineage(store, task, candidate, independent)
+        assert len(lineage["lineage_origins"]) == 4
+        assert {previous.execution_id, continuation.execution_id} <= {item["execution_id"] for item in lineage["lineage_origins"]}
+        with pytest.raises(operations.OperationRefusal, match="operation_review_not_independent"):
+            require_independent_implementation_lineage(store, task, candidate, builder)
+        lease.seal(candidate)
+    assert GitWorkspace(project).run("rev-parse", archived.preserved_ref).stdout.strip() == checkpoint
+    assert len([item for item in operations._history(store) if item['event'] == 'intent']) == 4

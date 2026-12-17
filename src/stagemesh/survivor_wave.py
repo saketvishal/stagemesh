@@ -502,6 +502,7 @@ def run_wave(
     admission_problem: Callable[[], str | None] | None = None,
     ci_mode: str = "immediate",
     batch_ci: bool = False,
+    draft_only: bool = False,
 ) -> WaveReport:
     """Dispatch bounded task runs; windows may reserve separate verification capacity.
 
@@ -653,7 +654,7 @@ def run_wave(
 
     from .validation_slot import set_window_deadline
 
-    set_window_deadline(deadline, clock=clock)
+    set_window_deadline(deadline, clock=clock, draft_only=draft_only)
     worker_limit = max(1, concurrency) + (verification_concurrency or 0)
     pool_cm = ThreadPoolExecutor(max_workers=worker_limit)
     pool = pool_cm.__enter__()
@@ -1129,7 +1130,7 @@ def subprocess_task_runner(
         if providers:
             argv += ["--providers", ",".join(providers)]
         from .provider_authorization import UNATTENDED_ENV
-        from .validation_slot import window_deadline_for_subprocess
+        from .validation_slot import draft_only_window_deadline, window_deadline_for_subprocess
 
         env = os.environ.copy()
         if unattended:
@@ -1137,6 +1138,10 @@ def subprocess_task_runner(
         window_deadline = window_deadline_for_subprocess()
         if window_deadline is not None:
             env["STAGEMESH_WINDOW_DEADLINE"] = repr(float(window_deadline))
+            if draft_only_window_deadline() is not None:
+                env["STAGEMESH_WINDOW_DRAFT_ONLY"] = "1"
+            else:
+                env.pop("STAGEMESH_WINDOW_DRAFT_ONLY", None)
         proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
         try:
             data = json.loads(proc.stdout)
@@ -1270,6 +1275,10 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, draft: bool = False,
                 raise RuntimeError("pr_creation_authority_changed")
             if current_repository is None:
                 raise RuntimeError("pr_creation_repository_missing")
+            from .provider_infrastructure_recovery import checkpoint_requires_draft
+
+            if not draft and checkpoint_requires_draft(delivery_store, record.task_id):
+                raise RuntimeError("checkpoint_delivery_requires_draft")
             policy = exact_delivery.prepare_publication(
                 delivery_store, record.task_id, str(record.integrated_candidate), base, project,
             )

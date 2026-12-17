@@ -1950,13 +1950,21 @@ def command_refresh_planning_challenge(args: argparse.Namespace) -> int:
 
 
 def command_recover_infrastructure_operation(args: argparse.Namespace) -> int:
-    from .provider_infrastructure_recovery import authorize
+    from .provider_infrastructure_recovery import authorize, authorize_checkpoint
     from .provider_operations import OperationRefusal
 
     def run(store, project):  # type: ignore[no-untyped-def]
         try:
-            report = authorize(store, project, args.task, Path(args.evidence_dir), args.approve_digest,
-                               supersede=args.supersede_grant)
+            if args.checkpoint is not None:
+                if args.evidence_dir or args.supersede_grant or args.workload_seconds is None or args.inactivity_seconds is None or not args.remaining_work:
+                    raise OperationRefusal("checkpoint_options_invalid")
+                report = authorize_checkpoint(store, project, args.task, args.checkpoint, args.workload_seconds,
+                                              args.inactivity_seconds, args.remaining_work, args.approve_digest)
+            else:
+                if not args.evidence_dir or any(value is not None for value in (args.workload_seconds, args.inactivity_seconds, args.remaining_work)):
+                    raise OperationRefusal("infrastructure_recovery_options_invalid")
+                report = authorize(store, project, args.task, Path(args.evidence_dir), args.approve_digest,
+                                   supersede=args.supersede_grant)
         except OperationRefusal as exc:
             raise RecoveryRefusal(exc.code, str(exc)) from exc
         if not args.json:
@@ -7176,7 +7184,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preview or record an exact operator decision for one corrected infrastructure failure",
     )
     infrastructure_cmd.add_argument("--task", required=True)
-    infrastructure_cmd.add_argument("--evidence-dir", required=True, help="Directory holding the verified correction receipts")
+    infrastructure_cmd.add_argument("--evidence-dir", help="Directory holding the verified correction receipts")
+    infrastructure_cmd.add_argument("--checkpoint", help="Exact native preserved checkpoint commit")
+    infrastructure_cmd.add_argument("--workload-seconds", type=int, help="Approved maximum implementation duration for this checkpoint")
+    infrastructure_cmd.add_argument("--inactivity-seconds", type=int, help="Approved inactivity allowance after provider startup")
+    infrastructure_cmd.add_argument("--remaining-work", help="Bounded implementation work left in the approved manifest")
     infrastructure_cmd.add_argument("--approve-digest", help="Exact decision digest from a current preview")
     infrastructure_cmd.add_argument("--supersede-grant", help="Exact unused grant to replace on its descendant runtime")
     infrastructure_cmd.add_argument("--json", action="store_true")

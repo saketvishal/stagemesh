@@ -93,6 +93,7 @@ class DispatchIntent:
     intent_digest: str
     execution_id: str
     attempt: int
+    checkpoint: JsonObject | None = None
 
 
 def _unique(pairs: list[tuple[str, object]]) -> JsonObject:
@@ -304,14 +305,18 @@ def _append(store: Store, event: str, task: str, operation: str, history: list[J
     return value
 
 
-def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | None, command: JsonObject) -> DispatchIntent:
+def reserve_attempt(
+    store: Store, inputs: OperationInputs, *, claim_id: str | None, command: JsonObject,
+    checkpoint_window_at: float | None = None, provider_hard_seconds: float | None = None,
+) -> DispatchIntent:
     inputs.validate()
     if not _valid_command(command):
         raise OperationRefusal('operation_command_invalid')
     with store.conn.atomic():
         history = _history(store)
         _validate_claim(store, claim_id, inputs.task_id, active=True)
-        inputs = _repair_inputs(store, inputs, claim_id, history, command=command)
+        inputs = _repair_inputs(store, inputs, claim_id, history, command=command,
+                                checkpoint_window_at=checkpoint_window_at, provider_hard_seconds=provider_hard_seconds)
         if inputs.role == 'CHALLENGER' and inputs.challenge_digest is not None:
             from .provider_planning_operations import validate_legacy_dispatch
             validate_legacy_dispatch(store, inputs, command)
@@ -321,6 +326,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         same_scope = [r for r in intents if r['operation_digest'] == inputs.operation_digest]
         candidates = sorted(row[0] for row in store.conn.execute('SELECT id FROM candidates WHERE task_id=?', (inputs.task_id,)))
         infrastructure_recovery = _infrastructure_recovery(store, inputs)
+        checkpoint = _checkpoint_dispatch(store, inputs)
         if same_scope:
             previous = same_scope[-1]
             if candidates != previous['candidate_ids']:
@@ -332,7 +338,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
                 raise OperationRefusal('operation_candidate_recorded')
             if terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
                 raise OperationRefusal('operation_completed')
-            if infrastructure_recovery or _consumed_attempts(same_scope, history) >= 2:
+            if infrastructure_recovery or checkpoint is not None or _consumed_attempts(same_scope, history) >= 2:
                 raise OperationRefusal('operation_exhausted')
         _require_selected_actor_approval(store, inputs, command)
         execution_id = store.start_execution(task_id=inputs.task_id, claim_id=claim_id,
@@ -341,11 +347,11 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         value = _append(store, 'intent', inputs.task_id, inputs.operation_digest, history,
                         inputs=asdict(inputs), attempt=len(same_scope) + 1, execution_id=execution_id,
                         claim_id=claim_id, command=command, candidate_ids=candidates)
-        if infrastructure_recovery:
+        if infrastructure_recovery or checkpoint is not None:
             rowid = int(store.conn.execute('SELECT last_insert_rowid()').fetchone()[0])
             _validate_replacement(store, value, same_scope, history, rowid=rowid)
         _validate_intent(store, value, same_scope, {str(r['execution_id']) for r in intents})
-        return DispatchIntent(inputs.operation_digest, str(value['digest']), execution_id, len(same_scope) + 1)
+        return DispatchIntent(inputs.operation_digest, str(value['digest']), execution_id, len(same_scope) + 1, checkpoint)
 
 
 def _intent(history: list[JsonObject], receipt: DispatchIntent) -> JsonObject:
@@ -678,6 +684,7 @@ def _require_baseline_restart(
 
 def _repair_inputs(
     store: Store, inputs: OperationInputs, claim_id: str | None, history: list[JsonObject], *, command: JsonObject | None = None,
+    checkpoint_window_at: float | None = None, provider_hard_seconds: float | None = None,
 ) -> OperationInputs:
     previous = [r for r in history if r['event'] == 'intent' and _input(r['inputs']).scope == inputs.scope]
     if not previous:
@@ -696,9 +703,16 @@ def _repair_inputs(
                 latest_terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']]
                 if len(latest_terminal) == 1 and latest_terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
                     return authorize_review_model_refresh(store, inputs, latest, history, command=command)
-        if inputs.role == 'IMPLEMENT' and inputs.candidate_sha is None and old.authorization_digest is None:
-            from .provider_infrastructure_recovery import consume
-            return consume(store, replace(inputs, authorization_digest=None), claim_id, history)
+        if inputs.role == 'IMPLEMENT' and inputs.candidate_sha is None:
+            from .provider_infrastructure_recovery import consume, consume_checkpoint
+
+            unreserved = replace(inputs, authorization_digest=None)
+            if old.authorization_digest is None:
+                return consume(store, unreserved, claim_id, history)
+            checkpoint = consume_checkpoint(store, unreserved, claim_id, history, latest,
+                                            window_at=checkpoint_window_at, hard_seconds=provider_hard_seconds)
+            if checkpoint is not None:
+                return checkpoint
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')
@@ -880,16 +894,18 @@ def _recovery_repair_event(store: Store, allowance: JsonObject, *, require_id: b
 
 
 def _authorizations(store: Store) -> list[JsonObject]:
-    from .provider_infrastructure_recovery import REASON, validate_receipt
+    from .provider_infrastructure_recovery import CHECKPOINT_REASON, REASON, checkpoint_grant, validate_receipt
 
     records: list[JsonObject] = []
     consumed: set[str] = set()
     fields = {'version', 'reason', 'task_id', 'predecessor_operation', 'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'allowance', 'receipt_digest', 'claim_id'}
     ordinary_fields = {'id', 'task_id', 'stage', 'candidate_sha', 'budget_epoch', 'retry_event_id', 'queue_digest'}
     recovery_fields = {'id', 'task_id', 'stage', 'candidate_sha', 'recovery_round', 'recovery_action', 'retry_event_id', 'queue_digest'}
+    checkpoint_fields = {'id', 'task_id', 'candidate_sha', 'approval_digest', 'original_operation', 'reserved_at', 'absolute_at'}
+    checkpoint_lineages: set[str] = set()
     for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (AUTH_EVENT,)):
         value = json.loads(row[0], object_pairs_hook=_unique)
-        if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1 or value['reason'] not in {'CANDIDATE_REPAIR', REASON}:
+        if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1 or value['reason'] not in {'CANDIDATE_REPAIR', REASON, CHECKPOINT_REASON}:
             raise OperationRefusal('operation_authorization_invalid')
         if value['receipt_digest'] != _digest({key: val for key, val in value.items() if key != 'receipt_digest'}):
             raise OperationRefusal('operation_authorization_invalid')
@@ -898,6 +914,17 @@ def _authorizations(store: Store) -> list[JsonObject]:
         allowance = value['allowance']
         if not isinstance(allowance, dict):
             raise OperationRefusal('operation_allowance_invalid')
+        if value['reason'] == CHECKPOINT_REASON:
+            if (set(allowance) != checkpoint_fields or not _text(allowance['id']) or allowance['id'] in consumed
+                    or not _hex(allowance['original_operation']) or allowance['original_operation'] in checkpoint_lineages
+                    or not _text(value['claim_id'])):
+                raise OperationRefusal('operation_allowance_invalid')
+            _validate_claim(store, value['claim_id'], str(value['task_id']), active=False)
+            checkpoint_grant(store, value, allowance)
+            consumed.add(allowance['id'])
+            checkpoint_lineages.add(allowance['original_operation'])
+            records.append(value)
+            continue
         if value['reason'] == REASON:
             if set(allowance) != {'id', 'task_id', 'candidate_sha', 'approval_digest'} or allowance['id'] in consumed:
                 raise OperationRefusal('operation_allowance_invalid')
@@ -936,6 +963,17 @@ def _infrastructure_recovery(store: Store, inputs: OperationInputs) -> bool:
                for row in _authorizations(store))
 
 
+def _checkpoint_dispatch(store: Store, inputs: OperationInputs) -> JsonObject | None:
+    from .provider_infrastructure_recovery import CHECKPOINT_REASON, checkpoint_grant
+
+    if inputs.role != 'IMPLEMENT' or inputs.authorization_digest is None or inputs.candidate_sha is not None:
+        return None
+    for receipt in _authorizations(store):
+        if receipt['receipt_digest'] == inputs.authorization_digest and receipt['reason'] == CHECKPOINT_REASON:
+            return {**checkpoint_grant(store, receipt, receipt['allowance']), 'absolute_at': receipt['allowance']['absolute_at']}
+    return None
+
+
 def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject], *, rowid: int) -> None:
     current = _input(value['inputs'])
     if current.role in {'PLANNER', 'CHALLENGER'}:
@@ -950,7 +988,10 @@ def _validate_authorized_transition(store: Store, value: JsonObject, records: li
     if len(matching) != 1:
         raise OperationRefusal('operation_input_authorization_required')
     receipt = matching[0]
-    from .provider_infrastructure_recovery import REASON, validate_transition
+    from .provider_infrastructure_recovery import CHECKPOINT_REASON, REASON, validate_checkpoint_transition, validate_transition
+    if receipt['reason'] == CHECKPOINT_REASON:
+        validate_checkpoint_transition(store, receipt, value, records, rowid)
+        return
     if receipt['reason'] == REASON:
         validate_transition(store, receipt, value, records, rowid)
         return

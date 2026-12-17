@@ -422,6 +422,22 @@ class WorkspaceLease:
         if stage == "before_agent":
             self._window_open = True
 
+    def seed_checkpoint(self, checkpoint: str, manifest: Sequence[str]) -> None:
+        self.check("before_checkpoint")
+        try:
+            _run(self.path, "--literal-pathspecs", "restore", "--source=" + checkpoint, "--staged", "--worktree", "--", *manifest)
+            tree = _run(self.path, "write-tree").stdout.strip()
+            if (tree != _run(self.path, "rev-parse", checkpoint + "^{tree}").stdout.strip()
+                    or _run(self.path, "diff", "--quiet", "--", check=False).returncode != 0):
+                raise self._fail("seed_checkpoint", "checkpoint_tree_mismatch", observed=None)
+        except (GitError, OSError) as exc:
+            raise self._fail("seed_checkpoint", "checkpoint_seed_failed", observed=None) from exc
+        seen = self._observe("seed_checkpoint")
+        self._check_ownership("seed_checkpoint", seen["head"])
+        if seen["head"] != self._ledger["head"] or seen["dirty_count"] != len(seen["tracked_dirty"]):
+            raise self._fail("seed_checkpoint", "checkpoint_workspace_mismatch", observed=seen["head"])
+        self._write_ledger(seen, self._ledger.get("candidate"))
+
     def after_agent(self) -> None:
         """The agent has exited: its output is authorized if HEAD is the sealed HEAD or a linear descendant of it and the lease held."""
         self._agent_ran = True

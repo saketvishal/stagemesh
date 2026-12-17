@@ -404,13 +404,18 @@ class _ImplementationLineage:
         return terminal[0]
 
     def _operation(self, producer: dict) -> None:
-        from .provider_infrastructure_recovery import REASON
+        from .provider_infrastructure_recovery import CHECKPOINT_REASON, REASON
 
         digests = {producer["operation_digest"]}
         authorization = producer["inputs"]["authorization_digest"]
         if authorization is not None:
-            digests.update(row["predecessor_operation"] for row in self.operations._authorizations(self.store)
-                           if row["receipt_digest"] == authorization and row["reason"] == REASON)
+            for row in self.operations._authorizations(self.store):
+                if row["receipt_digest"] != authorization:
+                    continue
+                if row["reason"] in {REASON, CHECKPOINT_REASON}:
+                    digests.add(row["predecessor_operation"])
+                if row["reason"] == CHECKPOINT_REASON:
+                    digests.add(row["allowance"]["original_operation"])
         attempts = [row for row in self.history if row["event"] == "intent"
                     and row["operation_digest"] in digests]
         for intent in attempts:

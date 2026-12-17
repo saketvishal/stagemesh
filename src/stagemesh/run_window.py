@@ -1875,6 +1875,7 @@ def run_window(
                 admission_problem=admission_problem,
                 ci_mode=options.ci_mode,
                 batch_ci=options.batch_ci,
+                draft_only=options.draft_prs,
             )
             attempted.update(fresh)
             report.selected.extend(task_id for task_id in batch if task_id not in report.selected)
