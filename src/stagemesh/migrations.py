@@ -105,6 +105,11 @@ MIGRATIONS = [
         WHERE source='provider-acceptance' AND (stage!='DONE' OR status!='DONE');
         """,
     ),
+    Migration(
+        10,
+        "audit event type lookup",
+        "CREATE INDEX IF NOT EXISTS audit_events_by_type ON audit_events(event_type);",
+    ),
 ]
 
 

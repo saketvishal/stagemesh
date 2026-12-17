@@ -34,6 +34,30 @@ def reserve(store, current=None, provider='first', claim=None):
                            command=command_snapshot(provider, [provider, '--synthetic']))
 
 
+def test_existing_ledger_indexes_provider_audit_without_changing_history(ledger):
+    first = reserve(ledger)
+    finish_attempt(ledger, first, ExecutionStatus.FAILED, result='synthetic failure')
+    ledger.conn.executescript(
+        "DROP INDEX IF EXISTS audit_events_by_type;"
+        "DELETE FROM schema_migrations WHERE version >= 10;"
+        "DELETE FROM migration_audit WHERE version >= 10;"
+    )
+    ledger.conn.executemany(
+        "INSERT INTO audit_events VALUES (?, ?, ?, ?)",
+        ((f"noise-{i}", "queue.synthetic", "{}", i) for i in range(200)),
+    )
+    ledger.conn.commit()
+    query = "SELECT rowid, payload FROM audit_events WHERE event_type=? ORDER BY rowid"
+    before = ledger.conn.execute(query, ("provider.operation",)).fetchall()
+
+    ledger.migrate()
+    ledger.migrate()
+
+    plan = ledger.conn.execute("EXPLAIN QUERY PLAN " + query, ("provider.operation",)).fetchall()
+    assert any("audit_events_by_type" in row["detail"] for row in plan)
+    assert ledger.conn.execute(query, ("provider.operation",)).fetchall() == before
+    assert reserve(ledger).attempt == 2
+
 def test_unknown_intent_blocks_after_reopen_and_provider_change(ledger):
     first = reserve(ledger)
     assert first.attempt == 1
