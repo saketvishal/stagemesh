@@ -12,11 +12,14 @@ import ast
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 CAPABILITIES_PATH = Path(".stagemesh/accepted-capabilities.json")
 CAPABILITIES_SCHEMA_VERSION = 1
+# Reviewed composition of #986, #987 and #988 for the initial registry rollout.
+CAPABILITIES_BOOTSTRAP_SHA = "0fb82d4cb0ebb3fd86c114fa0537203420add11a"
 VALID_STATUSES = frozenset({"active", "replaced", "retired"})
 VALID_PLATFORMS = frozenset({"linux", "windows"})
 _SKIP_MARKERS = frozenset({"skip", "skipif", "xfail"})
@@ -412,6 +415,77 @@ def _check_active_targets(repo_root: Path, cap: AcceptedCapability) -> list[str]
     return findings
 
 
+def _test_import_paths(tree: ast.Module) -> set[str]:
+    """Find statically imported Python test support modules, including lazy imports."""
+    paths: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+            if node.module in {None, "tests"}:
+                names.extend(f"tests.{alias.name}" for alias in node.names)
+        else:
+            continue
+        for name in names:
+            if name and name != "tests":
+                path = name.removeprefix("tests.").replace(".", "/")
+                paths.update({f"tests/{path}.py", f"tests/{path}/__init__.py"})
+    return paths
+
+
+def _evidence_module(source: str, path: str, targets: set[str]) -> ast.Module:
+    tree = ast.parse(source, filename=path)
+    tree.body = [
+        node for node in tree.body
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        or not node.name.startswith("test_") or node.name in targets
+    ]
+    return tree
+
+
+def _check_base_evidence(
+    root: Path, base: CapabilityRegistry, read_base: Callable[[str], str | None]
+) -> list[str]:
+    """Compare protected test code and its test-side support, leaving product code free to evolve."""
+    targets: dict[str, set[str]] = {}
+    for cap in base.capabilities:
+        if cap.status == "active":
+            for target in (*cap.positive_targets, *cap.negative_targets):
+                path, function = target.split("::", 1)
+                targets.setdefault(path, set()).add(function)
+    pending = set(targets) | {"conftest.py", "tests/conftest.py", "tests/__init__.py"}
+    for path in targets:
+        for parent in PurePosixPath(path).parents:
+            pending.add((parent / "conftest.py").as_posix())
+    visited: set[str] = set()
+    findings: list[str] = []
+    while pending:
+        path = min(pending)
+        pending.remove(path)
+        if path in visited:
+            continue
+        visited.add(path)
+        old = read_base(path)
+        target_path = root / path
+        try:
+            if not target_path.resolve().is_relative_to(root.resolve()):
+                raise ValueError("evidence escapes repository")
+            new = target_path.read_text(encoding="utf-8") if target_path.is_file() else None
+            if old is None and new is None and path not in targets:
+                continue
+            if old is None or new is None:
+                raise ValueError("evidence added, missing, or removed")
+            old_ast = _evidence_module(old, path, targets.get(path, set()))
+            new_ast = _evidence_module(new, path, targets.get(path, set()))
+            if ast.dump(old_ast) != ast.dump(new_ast):
+                raise ValueError("executable test evidence changed")
+            pending.update(_test_import_paths(old_ast) - visited)
+        except (OSError, SyntaxError, ValueError) as exc:
+            findings.append(f"{path}: trusted-base evidence mismatch: {exc}")
+    return findings
+
+
 def _check_base_capability_preserved(
     base_cap: AcceptedCapability,
     cand_map: dict[str, AcceptedCapability],
@@ -424,6 +498,9 @@ def _check_base_capability_preserved(
     approved = approved_disposition_digest is not None and approved_disposition_digest == candidate_digest
     if cand_cap.status == "active":
         findings: list[str] = []
+        if any(getattr(base_cap, field) != getattr(cand_cap, field)
+               for field in ("area", "introduced_by", "observable_behavior")) and not approved:
+            findings.append(f"{base_cap.capability_id}: changing accepted behavior or provenance requires trusted approval")
         missing_platforms = sorted(set(base_cap.platforms) - set(cand_cap.platforms))
         if missing_platforms:
             findings.append(f"{base_cap.capability_id}: dropped required platform(s): {missing_platforms}")
@@ -456,6 +533,7 @@ def verify_capability_preservation(
     base_registry: CapabilityRegistry | None,
     candidate_registry: CapabilityRegistry,
     approved_disposition_digest: str | None = None,
+    read_base_test: Callable[[str], str | None] | None = None,
 ) -> dict[str, object]:
     """Verify candidate preserves all trusted-base accepted capabilities and executable evidence."""
     findings: list[str] = []
@@ -471,6 +549,8 @@ def verify_capability_preservation(
                         base_cap, cand_map, candidate_registry.digest, approved_disposition_digest
                     )
                 )
+    if base_registry is not None and read_base_test is not None:
+        findings.extend(_check_base_evidence(repo_root, base_registry, read_base_test))
     findings.extend(_check_ci_workflow_preservation(repo_root))
     if findings:
         raise CapabilityPreservationError(
@@ -480,6 +560,7 @@ def verify_capability_preservation(
         "registry_id": candidate_registry.registry_id,
         "candidate_digest": candidate_registry.digest,
         "base_digest": None if base_registry is None else base_registry.digest,
+        "base_test_evidence_verified": base_registry is not None and read_base_test is not None,
         "active_capabilities": len(active_caps),
         "verified_targets": sum(len(c.positive_targets) + len(c.negative_targets) for c in active_caps),
     }

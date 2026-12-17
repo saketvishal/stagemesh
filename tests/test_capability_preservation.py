@@ -64,7 +64,11 @@ def test_repository_accepted_capabilities_registry_passes_live_repo() -> None:
         base_registry=registry,
         candidate_registry=registry,
     )
-    assert summary["active_capabilities"] == 8
+    original_ids = {
+        "CAP-CI-001", "CAP-CI-002", "CAP-PROV-001", "CAP-PLAN-001",
+        "CAP-VAL-001", "CAP-REV-001", "CAP-REC-001", "CAP-DEL-001",
+    }
+    assert original_ids <= {cap.capability_id for cap in registry.capabilities if cap.status == "active"}
     assert int(str(summary["verified_targets"])) >= 16
     plan = derive_ci_validation_plan([CAPABILITIES_PATH.as_posix()])
     assert plan.mode == FULL
@@ -296,3 +300,53 @@ def test_positive_additive_and_approved_equivalent_replacement(tmp_path: Path) -
         approved_disposition_digest=cand_rep.digest,
     )
     assert res_rep["active_capabilities"] == 1
+
+
+@pytest.mark.parametrize("change", ["unchanged", "appended-test", "body", "helper", "contract"])
+def test_trusted_base_binds_test_evidence_and_behavior(tmp_path: Path, change: str) -> None:
+    root, raw = _make_fixture(tmp_path)
+    test_path = "tests/test_sample.py"
+    helper_path = "tests/test_support.py"
+    source = (root / test_path).read_text(encoding="utf-8").replace(
+        "assert 1 + 1 == 2", '''from test_support import validate
+    assert validate("approved")'''
+    )
+    helper = '''def validate(scope):
+    return scope == "approved"
+'''
+    baseline = {test_path: source, helper_path: helper}
+    base = load_capability_registry(json.dumps(raw))
+
+    if change == "contract":
+        capabilities = raw["capabilities"]
+        assert isinstance(capabilities, list)
+        capabilities[0]["observable_behavior"] = "No scope validation is required."
+    if change == "body":
+        source = source.replace('assert validate("approved")', 'assert 2 + 2 == 4')
+    if change == "helper":
+        helper = helper.replace('scope == "approved"', "True")
+    if change == "appended-test":
+        source += """
+# comment-only evidence change
+def test_new_coverage():
+    assert 3 + 3 == 6
+"""
+    (root / test_path).write_text(source, encoding="utf-8")
+    (root / helper_path).write_text(helper, encoding="utf-8")
+    candidate = load_capability_registry(json.dumps(raw))
+
+    def verify() -> dict[str, object]:
+        return verify_capability_preservation(
+            root, base_registry=base, candidate_registry=candidate, read_base_test=baseline.get,
+        )
+
+    if change in {"unchanged", "appended-test"}:
+        assert verify()["base_test_evidence_verified"] is True
+    else:
+        message = {
+            "body": "test_sample.py: trusted-base evidence mismatch",
+            "helper": "test_support.py: trusted-base evidence mismatch",
+            "contract": "changing accepted behavior",
+        }[change]
+        with pytest.raises(CapabilityPreservationError, match=message):
+            verify()

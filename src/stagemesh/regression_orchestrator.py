@@ -46,11 +46,13 @@ TARGET_BATCH_SECONDS = 600.0
 # Hosted Windows process and filesystem timings vary substantially between
 # runners. Plan native batches with headroom under their hard timeout.
 NATIVE_TARGET_BATCH_SECONDS = 300.0
-# Hosted run 46920502226, Windows attempt 2. These two cases are the only
-# native tests from this file, so a whole-file average would underweight them.
+# Hosted run 46920502226, Windows attempt 2, measured the two setup cases.
+# The two immutable-workload scenarios use their post-optimization Windows phase timings.
 NATIVE_NODE_RUNTIME_SECONDS = {
     "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[False]": 179.0,
     "tests/test_workload_preflight.py::test_tool_setup_refuses_workload_changed_by_initial_attempt[True]": 177.0,
+    "tests/test_exact_delivery.py::test_real_frozen_workload_and_contract_bind_external_delivery": 110.60,
+    "tests/test_objective_attachment.py::test_real_frozen_workload_is_bound_and_removal_never_becomes_legacy": 33.95,
 }
 BATCHES_PER_WORKER_AND_TIER = 4
 INTEGRATION_BATCHES_PER_WORKER = 8
@@ -359,8 +361,10 @@ def _pytest_environment(environment: dict[str, str]) -> dict[str, str]:
 def partition_lanes_into_shards(
     lanes: Sequence[Lane],
     shard_count: int,
+    *,
+    balance_by_duration: bool = False,
 ) -> tuple[tuple[Lane, ...], ...]:
-    """Deterministically partition execution lanes into ``shard_count`` disjoint weight-balanced shards."""
+    """Partition the exact execution lane union by node count or measured cost."""
     if shard_count < 1:
         raise ValueError(f"shard_count must be >= 1, got {shard_count}")
     if shard_count == 1:
@@ -371,6 +375,8 @@ def partition_lanes_into_shards(
     bins: list[list[Lane]] = [[] for _ in range(shard_count)]
     weights = [0.0] * shard_count
     def _lane_weight(item: Lane) -> float:
+        if balance_by_duration and item.files and item.estimated_seconds > 0:
+            return item.estimated_seconds
         return float(len(item.files))
     for lane in sorted(lanes, key=lambda item: (-_lane_weight(item), -item.estimated_seconds, item.lane_id)):
         target = min(range(shard_count), key=lambda idx: (weights[idx], idx))
@@ -913,13 +919,16 @@ class RegressionOrchestrator:
                         raise ValueError(
                             f"manifest file {file_path} has no canonically collected nodeids for {tier.value}"
                         )
-                    if tier is TestTier.NATIVE_PLATFORM and all(
-                        nodeid in NATIVE_NODE_RUNTIME_SECONDS for nodeid in targets
-                    ):
-                        planning_units.extend(
-                            (file_path, index, (nodeid,), NATIVE_NODE_RUNTIME_SECONDS[nodeid])
-                            for index, nodeid in enumerate(targets, start=1)
-                        )
+                    measured_targets = (
+                        tuple(nodeid for nodeid in targets if nodeid in NATIVE_NODE_RUNTIME_SECONDS)
+                        if tier is TestTier.NATIVE_PLATFORM else ()
+                    )
+                    planning_units.extend(
+                        (file_path, index, (nodeid,), NATIVE_NODE_RUNTIME_SECONDS[nodeid])
+                        for index, nodeid in enumerate(measured_targets, start=1)
+                    )
+                    targets = tuple(nodeid for nodeid in targets if nodeid not in measured_targets)
+                    if not targets:
                         continue
                     measured_seconds = FILE_RUNTIME_SECONDS.get(file_path)
                     shard_count = (
@@ -930,7 +939,7 @@ class RegressionOrchestrator:
                     shard_size = math.ceil(len(targets) / shard_count)
                     for shard_index, offset in enumerate(
                         range(0, len(targets), shard_size),
-                        start=1,
+                        start=len(measured_targets) + 1,
                     ):
                         shard = targets[offset : offset + shard_size]
                         weight = (
@@ -1254,7 +1263,10 @@ class RegressionOrchestrator:
             full_execution_lanes = self._build_execution_lanes()
             full_plan_sha256 = self._execution_plan_digest(full_execution_lanes)
             if self.shard_count > 1:
-                shards = partition_lanes_into_shards(full_execution_lanes, self.shard_count)
+                shards = partition_lanes_into_shards(
+                    full_execution_lanes, self.shard_count,
+                    balance_by_duration=self.selected_tiers == WINDOWS_ESSENTIAL_TIERS,
+                )
                 execution_lanes = shards[self.shard_index - 1]
             else:
                 execution_lanes = full_execution_lanes

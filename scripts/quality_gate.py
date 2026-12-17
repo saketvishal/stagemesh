@@ -13,9 +13,12 @@ import ast
 import io
 import json
 import os
+import platform
 import subprocess
 import sys
+import tempfile
 import tokenize
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,9 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from stagemesh.capability_preservation import (  # noqa: E402
+    CAPABILITIES_BOOTSTRAP_SHA,
     CAPABILITIES_PATH,
     CapabilityPreservationError,
-    CapabilityRegistry,
     load_capability_registry,
     verify_capability_preservation,
 )
@@ -49,7 +52,7 @@ def _git(*args: str, check: bool = True) -> str:
         ["git", *args],
         cwd=ROOT,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=False,
         timeout=60,
     )
@@ -131,7 +134,9 @@ def _type_escape_findings(paths: tuple[str, ...]) -> list[str]:
     return findings
 
 
-def _run(command: list[str], label: str, timeout: int = 300) -> dict[str, object]:
+def _run(
+    command: list[str], label: str, timeout: int = 300, *, env: dict[str, str] | None = None
+) -> dict[str, object]:
     try:
         result = subprocess.run(
             command,
@@ -140,6 +145,7 @@ def _run(command: list[str], label: str, timeout: int = 300) -> dict[str, object
             text=True,
             check=False,
             timeout=timeout,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise QualityGateFailure(f"{label} could not complete: {exc}") from exc
@@ -269,21 +275,73 @@ def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
         raise QualityGateFailure(f"{CAPABILITIES_PATH.as_posix()} is missing")
     try:
         candidate_registry = load_capability_registry(candidate_path.read_text(encoding="utf-8"))
-        base_registry: CapabilityRegistry | None = None
-        if changes.base is not None:
-            rel_posix = CAPABILITIES_PATH.as_posix()
-            ls_out = _git("ls-tree", changes.base, "--", rel_posix)
-            if ls_out.strip():
-                base_text = _git("show", f"{changes.base}:{rel_posix}")
-                base_registry = load_capability_registry(base_text)
-        return verify_capability_preservation(
+        evidence_base = changes.base
+        registry = CAPABILITIES_PATH.as_posix()
+        if not evidence_base or not _git("ls-tree", evidence_base, "--", registry):
+            evidence_base = CAPABILITIES_BOOTSTRAP_SHA
+            _git("merge-base", "--is-ancestor", evidence_base, changes.head)
+        base_registry = load_capability_registry(_git("show", f"{evidence_base}:{registry}"))
+        base_files = set(_git("ls-tree", "-r", "--name-only", evidence_base, "--", "tests", "conftest.py").splitlines())
+
+        def read_base_test(path: str) -> str | None:
+            if path in base_files:
+                return _git("show", f"{evidence_base}:{path}")
+            return None
+
+        result = verify_capability_preservation(
             ROOT,
             base_registry=base_registry,
             candidate_registry=candidate_registry,
             approved_disposition_digest=None,
+            read_base_test=read_base_test,
         )
+        targets = sorted({
+            target for cap in candidate_registry.capabilities
+            if cap.status == "active" and platform.system().lower() in cap.platforms
+            for target in (*cap.positive_targets, *cap.negative_targets)
+        })
+        return {**result, "evidence_base_sha": evidence_base, "platform_targets": targets}
     except (OSError, CapabilityPreservationError) as exc:
         raise QualityGateFailure(str(exc)) from exc
+
+
+def _validate_evidence_execution(report_path: Path, targets: set[str]) -> int:
+    try:
+        report = ET.parse(report_path)
+    except (OSError, ET.ParseError) as exc:
+        raise QualityGateFailure("capability pytest evidence is unavailable") from exc
+    passed: set[str] = set()
+    cases = list(report.iter("testcase"))
+    for case in cases:
+        location = case.get("file", "").replace(chr(92), "/")
+        target = f"{location}::{case.get('name', '').split('[', 1)[0]}"
+        if target not in targets or any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+            raise QualityGateFailure(f"capability target did not pass: {target}")
+        passed.add(target)
+    if passed != targets:
+        raise QualityGateFailure(f"capability targets were not executed: {sorted(targets - passed)}")
+    return len(cases)
+
+
+def _execute_capability_evidence(preservation: dict[str, object]) -> dict[str, object]:
+    targets = preservation["platform_targets"]
+    if not isinstance(targets, list) or not targets or not all(isinstance(target, str) for target in targets):
+        raise QualityGateFailure("capability test selection is empty or invalid for this platform")
+    environment = {
+        key: value for key, value in os.environ.items() if key not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
+    }
+    with tempfile.TemporaryDirectory(prefix="stagemesh-capability-") as directory:
+        receipt = Path(directory) / "pytest.xml"
+        record = _run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-o", "junit_family=xunit1",
+                "--junitxml", str(receipt), *targets,
+            ],
+            "capability-test-evidence",
+            env=environment,
+        )
+        record["passed_cases"] = _validate_evidence_execution(receipt, set(targets))
+        return record
 
 
 def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
@@ -307,6 +365,8 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         records.extend(_dead_code_checks(changes, policy.dead_code_min_confidence))
     if selected in {"ci", "commit"}:
         preservation = _capability_preservation_check(changes)
+    if mode == "ci" and preservation is not None:
+        records.append(_execute_capability_evidence(preservation))
     return {
         "schema": "stagemesh.quality-gate/1",
         "status": "PASS",

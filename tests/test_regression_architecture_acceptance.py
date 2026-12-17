@@ -845,8 +845,9 @@ def test_native_batch_planner_leaves_headroom_without_changing_coverage(monkeypa
 def test_windows_workload_preflight_cases_are_packed_separately():
     from stagemesh.regression_orchestrator import NATIVE_NODE_RUNTIME_SECONDS
 
-    nodeids = tuple(NATIVE_NODE_RUNTIME_SECONDS)
-    lane = Lane("native", TestTier.NATIVE_PLATFORM, False, ("tests/test_workload_preflight.py",), 600.0)
+    path = "tests/test_workload_preflight.py"
+    nodeids = tuple(target for target in NATIVE_NODE_RUNTIME_SECONDS if target.startswith(path + "::"))
+    lane = Lane("native", TestTier.NATIVE_PLATFORM, False, (path,), 600.0)
     orchestrator = RegressionOrchestrator(lanes=(lane,), jobs=1)
     orchestrator._canonical_nodeids = nodeids
     try:
@@ -855,7 +856,7 @@ def test_windows_workload_preflight_cases_are_packed_separately():
         orchestrator._pool_isolation.cleanup()
 
     assert [batch.files for batch in execution] == [(nodeid,) for nodeid in nodeids]
-    assert [batch.estimated_seconds for batch in execution] == list(NATIVE_NODE_RUNTIME_SECONDS.values())
+    assert [batch.estimated_seconds for batch in execution] == [NATIVE_NODE_RUNTIME_SECONDS[target] for target in nodeids]
 
 
 def test_collection_audit_rejects_duplicate_tier_union(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1476,3 +1477,16 @@ def test_sharded_regression_execution_and_fail_closed_verification(tmp_path: Pat
     orch_mismatch._audit_collection = lambda c=collection_stub: c  # type: ignore[method-assign]
     orch_mismatch._build_execution_lanes = lambda ls=tuple(lanes): ls  # type: ignore[method-assign]
     assert orch_mismatch.run() == 2
+
+
+def test_windows_shards_balance_measured_lanes_before_node_count():
+    from stagemesh.regression_orchestrator import partition_lanes_into_shards
+
+    lanes = tuple(
+        Lane(name, TestTier.NATIVE_PLATFORM, False, tuple(f"{name}:{i}" for i in range(count)), 600, seconds)
+        for name, count, seconds in (("slow-a", 1, 290), ("slow-b", 1, 270), ("large", 120, 30), ("small", 2, 15))
+    )
+    shards = partition_lanes_into_shards(lanes, 2, balance_by_duration=True)
+    assert [sum(lane.estimated_seconds for lane in shard) for shard in shards] == [305, 300]
+    assert Counter(lane.lane_id for shard in shards for lane in shard) == Counter(lane.lane_id for lane in lanes)
+    assert all(not lane.parallel_safe and lane.timeout_seconds == 600 for shard in shards for lane in shard)

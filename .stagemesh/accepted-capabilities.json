@@ -119,6 +119,77 @@
       ],
       "platforms": ["linux", "windows"],
       "status": "active"
+    },
+    {
+      "id": "CAP-CI-003",
+      "area": "ci",
+      "introduced_by": "b50c4a32d80bd1c746bf3269905ebc56e8638d94 (reviewed authoritative shard reports)",
+      "observable_behavior": "Hosted shards preserve the exact disjoint collected test set, keep stable platform status names, and refuse missing, duplicate, failed or mismatched shard evidence.",
+      "positive_targets": [
+        "tests/test_regression_architecture_acceptance.py::test_deterministic_disjoint_sharding_preserves_exact_union"
+      ],
+      "negative_targets": [
+        "tests/test_regression_architecture_acceptance.py::test_sharded_regression_execution_and_fail_closed_verification"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-PROV-002",
+      "area": "provider",
+      "introduced_by": "920097b63eba48b56c495c3dcb4e38cce2818d26 (reviewed model-independent execution)",
+      "observable_behavior": "Provider identity and quota routing remain provider-neutral. Review rejects aliases of an existing model as independence and prefers an eligible distinct provider.",
+      "positive_targets": [
+        "tests/test_model_independent_execution.py::test_adverse_review_prefers_cross_provider_over_same_provider_normal_reviewer"
+      ],
+      "negative_targets": [
+        "tests/test_model_independent_execution.py::test_scenario_h_same_model_under_different_aliases_refuses_false_independence",
+        "tests/test_model_independent_execution.py::test_scenario_f_provider_quota_exhausted_skips_all_models_on_same_account"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REC-002",
+      "area": "recovery",
+      "introduced_by": "920097b63eba48b56c495c3dcb4e38cce2818d26 (reviewed accountable baseline restart)",
+      "observable_behavior": "An audited baseline restart can resume delivery with exact scoped approval and a durable handoff, while exhausted attempts on unchanged inputs remain spent.",
+      "positive_targets": [
+        "tests/test_provider_operations.py::test_approved_baseline_restart_reopens_delivery_roles"
+      ],
+      "negative_targets": [
+        "tests/test_provider_operations.py::test_two_failed_attempts_exhaust_even_with_identity_changes"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REC-003",
+      "area": "recovery",
+      "introduced_by": "7498a417b34681e23f16d59d2974f7a064e2a7de (reviewed indexed binding audit)",
+      "observable_behavior": "Native binding indexes audit event type so unrelated history cannot force a full scan before prompt delivery, and a refused binding reaps the child and preserves unresolved ownership.",
+      "positive_targets": [
+        "tests/test_provider_operation_dispatch.py::test_native_provider_binds_without_scanning_long_unrelated_audit_history"
+      ],
+      "negative_targets": [
+        "tests/test_provider_operation_dispatch.py::test_process_bind_failure_reaps_child_and_preserves_unknown_outcome"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-GOV-001",
+      "area": "governance",
+      "introduced_by": "4283b1f62e18f3d2475de7e0472878ea1424e4a0 (reviewed capability preservation and trusted-evidence extension)",
+      "observable_behavior": "The quality gate preserves previously approved behavior and refuses removal, substitution, or weakening of executable test evidence against the trusted Git baseline.",
+      "positive_targets": [
+        "tests/test_capability_preservation.py::test_repository_accepted_capabilities_registry_passes_live_repo"
+      ],
+      "negative_targets": [
+        "tests/test_capability_preservation.py::test_trusted_base_binds_test_evidence_and_behavior"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
     }
   ]
 }

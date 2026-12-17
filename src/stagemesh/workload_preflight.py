@@ -21,7 +21,7 @@ from .contracts import (
     task_contract_path,
 )
 from .git import GitError, GitWorkspace
-from .scope_manifest import ScopeManifest, ScopeManifestError, literal_path, read_scope_manifest
+from .scope_manifest import ScopeManifest, ScopeManifestError, ScopeManifestReader, literal_path
 
 
 class SourceStateStore(Protocol):
@@ -707,33 +707,21 @@ def _manifests(
     changes: tuple[ChangeRecord, ...],
 ) -> dict[str, ScopeManifest]:
     manifests: dict[str, ScopeManifest] = {}
-    git = GitWorkspace(root)
+    reader = ScopeManifestReader(root, base, tuple(change.manifest_path for change in changes))
     for change in changes:
         try:
-            pin_result = git.run(
-                "--no-replace-objects",
-                "merge-base",
-                "--is-ancestor",
-                change.spec_pin,
-                base,
-                check=False,
-            )
+            valid_pin = reader.has_ancestor(change.spec_pin)
         except GitError as exc:
             raise WorkloadPreflightError(
                 "spec_pin", f"change {change.change_id} specification pin cannot be resolved"
             ) from exc
-        if pin_result.returncode != 0:
+        if not valid_pin:
             raise WorkloadPreflightError(
                 "spec_pin",
                 f"change {change.change_id} specification pin is not an ancestor of the base",
             )
         try:
-            manifest = read_scope_manifest(
-                root,
-                change.manifest_revision,
-                base,
-                change.manifest_path,
-            )
+            manifest = reader.read(change.manifest_revision, change.manifest_path)
         except ScopeManifestError as exc:
             raise WorkloadPreflightError("manifest", f"change {change.change_id}: {exc}") from exc
         if manifest.kind != change.kind:
