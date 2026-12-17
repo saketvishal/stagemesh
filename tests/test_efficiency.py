@@ -1672,7 +1672,7 @@ def _golden_merge_project(project: Path, count: int):
     return store, start, end
 
 
-def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, capsys):
+def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkeypatch, capsys):
     from stagemesh.domain import Stage
     from stagemesh.efficiency import format_efficiency
     from stagemesh.git import GitWorkspace
