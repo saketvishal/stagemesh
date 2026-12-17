@@ -56,6 +56,38 @@ NATIVE_NODE_RUNTIME_SECONDS = {
 }
 BATCHES_PER_WORKER_AND_TIER = 4
 INTEGRATION_BATCHES_PER_WORKER = 8
+# Windows essentials timings from hosted run 49961943294, summed over test phases.
+# Each sample records the observed node count and total seconds for this profile.
+WINDOWS_ESSENTIAL_FILE_TIMINGS: dict[str, tuple[int, float]] = {
+    "tests/test_active_gate_stop.py": (14, 9.63),
+    "tests/test_bounded_execution.py": (17, 33.90),
+    "tests/test_browser_evidence.py": (32, 17.89),
+    "tests/test_config_edit.py": (11, 2.93),
+    "tests/test_continuous_driver.py": (61, 11.75),
+    "tests/test_driver_lifecycle_harness.py": (4, 0.35),
+    "tests/test_exact_delivery.py": (1, 86.27),
+    "tests/test_gate_cleanup_confirmation.py": (24, 7.15),
+    "tests/test_installed_runtime.py": (11, 22.25),
+    "tests/test_objective_attachment.py": (1, 25.40),
+    "tests/test_objective_delivery.py": (4, 3.50),
+    "tests/test_objective_runtime_gates.py": (16, 42.26),
+    "tests/test_operator_stop.py": (30, 23.71),
+    "tests/test_planning_operation_dispatch.py": (47, 100.63),
+    "tests/test_provider_model_pin.py": (26, 3.31),
+    "tests/test_provider_operation_dispatch.py": (162, 124.77),
+    "tests/test_provider_outage_recovery.py": (58, 68.37),
+    "tests/test_pypi_release.py": (3, 12.27),
+    "tests/test_regression_architecture_acceptance.py": (51, 38.73),
+    "tests/test_research_crash_ownership.py": (2, 2.09),
+    "tests/test_review_operation_dispatch.py": (26, 58.54),
+    "tests/test_validation_crash_fence.py": (2, 6.20),
+    "tests/test_windows_longpaths_and_block_reason.py": (3, 0.78),
+    "tests/test_windows_user_installer.py": (7, 19.76),
+    "tests/test_workload_preflight.py": (2, 11.76),
+    "tests/test_workspace_environment_repair.py": (23, 14.25),
+    "tests/test_workspace_ownership.py": (8, 13.38),
+}
+WINDOWS_ESSENTIAL_BATCH_SECONDS = 95.0
 WINDOWS_ESSENTIAL_TIERS = frozenset(
     {TestTier.NATIVE_PLATFORM, TestTier.SERIAL_TIMING}
 )
@@ -900,12 +932,13 @@ class RegressionOrchestrator:
             TestTier.SERIAL_TIMING: "timing",
         }
         canonical_order = {nodeid: index for index, nodeid in enumerate(self._canonical_nodeids)}
+        windows_essential = self.selected_tiers == WINDOWS_ESSENTIAL_TIERS
         for tier in sorted(manifests_by_tier, key=lambda item: item.value):
             manifests = manifests_by_tier[tier]
             contract = TIER_ISOLATION_CONTRACTS[tier]
-            batch_target = (
-                NATIVE_TARGET_BATCH_SECONDS if tier is TestTier.NATIVE_PLATFORM else TARGET_BATCH_SECONDS
-            )
+            batch_target = NATIVE_TARGET_BATCH_SECONDS if tier is TestTier.NATIVE_PLATFORM else TARGET_BATCH_SECONDS
+            if windows_essential:
+                batch_target = WINDOWS_ESSENTIAL_BATCH_SECONDS
             planning_units: list[tuple[str, int, tuple[str, ...], float]] = []
             for manifest in manifests:
                 for file_path in manifest.files:
@@ -921,7 +954,7 @@ class RegressionOrchestrator:
                         )
                     measured_targets = (
                         tuple(nodeid for nodeid in targets if nodeid in NATIVE_NODE_RUNTIME_SECONDS)
-                        if tier is TestTier.NATIVE_PLATFORM else ()
+                        if tier is TestTier.NATIVE_PLATFORM and not windows_essential else ()
                     )
                     planning_units.extend(
                         (file_path, index, (nodeid,), NATIVE_NODE_RUNTIME_SECONDS[nodeid])
@@ -931,6 +964,11 @@ class RegressionOrchestrator:
                     if not targets:
                         continue
                     measured_seconds = FILE_RUNTIME_SECONDS.get(file_path)
+                    measured_count = len(file_targets)
+                    if windows_essential:
+                        sample_count, sample_seconds = WINDOWS_ESSENTIAL_FILE_TIMINGS.get(file_path, (1, 1.0))
+                        measured_count = len(targets)
+                        measured_seconds = sample_seconds * measured_count / sample_count
                     shard_count = (
                         min(len(targets), max(1, math.ceil(measured_seconds / batch_target)))
                         if measured_seconds is not None
@@ -943,7 +981,7 @@ class RegressionOrchestrator:
                     ):
                         shard = targets[offset : offset + shard_size]
                         weight = (
-                            measured_seconds * len(shard) / len(file_targets)
+                            measured_seconds * len(shard) / measured_count
                             if measured_seconds is not None
                             else float(len(shard))
                         )

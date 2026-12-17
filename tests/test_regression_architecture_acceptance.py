@@ -1490,3 +1490,34 @@ def test_windows_shards_balance_measured_lanes_before_node_count():
     assert [sum(lane.estimated_seconds for lane in shard) for shard in shards] == [305, 300]
     assert Counter(lane.lane_id for shard in shards for lane in shard) == Counter(lane.lane_id for lane in lanes)
     assert all(not lane.parallel_safe and lane.timeout_seconds == 600 for shard in shards for lane in shard)
+
+
+def test_windows_profile_uses_hosted_sample_weights_without_losing_new_cases(monkeypatch):
+    from stagemesh.regression_orchestrator import (
+        FILE_RUNTIME_SECONDS,
+        WINDOWS_ESSENTIAL_FILE_TIMINGS,
+        partition_lanes_into_shards,
+    )
+
+    hot, slow, new = "tests/test_hot.py", "tests/test_slow.py", "tests/test_new.py"
+    nodeids = tuple(f"{hot}::test_{index}" for index in range(21)) + (
+        f"{slow}::test_case", f"{new}::test_case",
+    )
+    baseline = Lane("native", TestTier.NATIVE_PLATFORM, False, (hot, slow, new), 600)
+    monkeypatch.setitem(WINDOWS_ESSENTIAL_FILE_TIMINGS, hot, (20, 160.0))
+    monkeypatch.setitem(WINDOWS_ESSENTIAL_FILE_TIMINGS, slow, (1, 87.0))
+    monkeypatch.setitem(FILE_RUNTIME_SECONDS, slow, 600.0)
+    orch = RegressionOrchestrator(lanes=(baseline,), jobs=1, selected_tiers=WINDOWS_ESSENTIAL_TIERS)
+    orch._canonical_nodeids = nodeids
+    orch._classified_nodeids = dict.fromkeys(nodeids, TestTier.NATIVE_PLATFORM)
+    try:
+        lanes = orch._build_execution_lanes()
+    finally:
+        orch._pool_isolation.cleanup()
+
+    shards = partition_lanes_into_shards(lanes, 3, balance_by_duration=True)
+    assert Counter(target for shard in shards for lane in shard for target in lane.files) == Counter(nodeids)
+    assert sum(lane.estimated_seconds for lane in lanes) == 21 * 8.0 + 87.0 + 1.0
+    assert len(lanes) == 3
+    assert max(lane.estimated_seconds for lane in lanes) <= 95.0
+    assert all(not lane.parallel_safe and lane.timeout_seconds == 600.0 for lane in lanes)
