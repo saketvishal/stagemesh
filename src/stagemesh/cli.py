@@ -1955,7 +1955,8 @@ def command_recover_infrastructure_operation(args: argparse.Namespace) -> int:
 
     def run(store, project):  # type: ignore[no-untyped-def]
         try:
-            report = authorize(store, project, args.task, Path(args.evidence_dir), args.approve_digest)
+            report = authorize(store, project, args.task, Path(args.evidence_dir), args.approve_digest,
+                               supersede=args.supersede_grant)
         except OperationRefusal as exc:
             raise RecoveryRefusal(exc.code, str(exc)) from exc
         if not args.json:
@@ -2022,7 +2023,7 @@ def _runtime_provider_selection(
 
 def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str | None, advance_ref: str, local: bool, no_pr: bool,
                 live_acceptance: str = LIVE_ACCEPTANCE_SKIP_FAILED, scope_id: str | None = None,
-                providers: tuple[str, ...] = (), unattended: bool = False):
+                providers: tuple[str, ...] = (), unattended: bool = False, draft_prs: bool = False):
     """The real hooks (child `continue` runs, baseline advance, PR opening, repo census, per-task safety checks) for a wave or window."""
     from .autonomy.gitfacts import GitFacts
     from .recovery import advance_baseline as advance_task_baseline
@@ -2053,7 +2054,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
         run_task=task_runner(),
         run_retained_stage=task_runner(retained_stage_only=True),
         advance_baseline=advance,
-        open_pr=None if no_pr or local else git_gh_pr_opener(project, base=base_ref.removeprefix("refs/heads/")),
+        open_pr=None if no_pr or local else git_gh_pr_opener(project, base=base_ref.removeprefix("refs/heads/"), draft=draft_prs),
         target_sha=lambda: facts.resolve(advance_ref),
         is_ancestor=facts.is_ancestor,
         repo_state=git_repo_state(store, project, base_ref),
@@ -2063,7 +2064,7 @@ def _wave_hooks(project: Path, store: Store, *, base_ref: str, staging_ref: str 
         retarget=lambda ref: _wave_hooks(
             project, store, base_ref=base_ref, staging_ref=ref, advance_ref=ref,
             local=local, no_pr=no_pr, live_acceptance=live_acceptance, scope_id=scope_id, providers=providers,
-            unattended=unattended,
+            unattended=unattended, draft_prs=draft_prs,
         ),
     )
 
@@ -2130,6 +2131,10 @@ def command_run_window(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     local = args.integration == INTEGRATION_LOCAL
+    draft_prs = getattr(args, "draft_pr", False)
+    if draft_prs and (local or args.no_pr or merge_defaults["auto_merge_ff"]):
+        print("--draft-pr requires PR publication without automatic merging", file=sys.stderr)
+        return 2
     base_ref = resolve_integration_ref(project, config.integration_ref) or "HEAD"
     if not local and not base_ref.startswith("refs/heads/"):
         print(f"PR mode needs the integration branch to be a local branch (refs/heads/...), got {base_ref}; use --integration local or set integration_ref", file=sys.stderr)
@@ -2143,6 +2148,7 @@ def command_run_window(args: argparse.Namespace) -> int:
         max_tasks=args.max_tasks,
         integration_mode=args.integration,
         open_prs=not args.no_pr,
+        draft_prs=draft_prs,
         advance_baselines=not args.no_advance_baselines,
         ci_mode=getattr(args, "ci_mode", "batch" if getattr(args, "batch_ci", False) else "immediate"),
         batch_ci=getattr(args, "ci_mode", "") == "batch" or bool(getattr(args, "batch_ci", False)),
@@ -2213,7 +2219,7 @@ def command_run_window(args: argparse.Namespace) -> int:
         hooks = _wave_hooks(
             project, store, base_ref=base_ref, staging_ref=staging_ref, advance_ref=base_ref if local else STAGING_REF, local=local, no_pr=args.no_pr,
             live_acceptance=LIVE_ACCEPTANCE_REQUIRED if options.strict_live else LIVE_ACCEPTANCE_SKIP_FAILED,
-            scope_id=options.scope_id, providers=options.providers, unattended=True,
+            scope_id=options.scope_id, providers=options.providers, unattended=True, draft_prs=options.draft_prs,
         )
         merger = None
         merger_error = None
@@ -6731,6 +6737,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_choice.add_argument("--auto-merge-ff", action="store_true", help="Opt in: parallel development, then serialized PR landing after named green hosted checks; fast-forward origin and local integration branch")
     window.add_argument("--required-checks", default="", help="Comma-separated hosted check names required by --auto-merge-ff; missing checks never count as green")
     window.add_argument("--no-pr", action="store_true", help="Do not open PRs (PR mode: finished work stays on the staging branch)")
+    window.add_argument("--draft-pr", action="store_true", help="Require a hosted draft pull request in PR-only mode")
     window.add_argument("--ci-mode", choices=("immediate", "batch"), default="immediate", help="CI publishing mode: immediate (default: publish each task PR individually) or batch (combine compatible tasks and publish only the terminal candidate)")
     window.add_argument("--batch-ci", action="store_true", default=False, help=argparse.SUPPRESS)
     window.add_argument("--no-advance-baselines", action="store_true", help="Do not advance stale baselines")
@@ -7171,6 +7178,7 @@ def build_parser() -> argparse.ArgumentParser:
     infrastructure_cmd.add_argument("--task", required=True)
     infrastructure_cmd.add_argument("--evidence-dir", required=True, help="Directory holding the verified correction receipts")
     infrastructure_cmd.add_argument("--approve-digest", help="Exact decision digest from a current preview")
+    infrastructure_cmd.add_argument("--supersede-grant", help="Exact unused grant to replace on its descendant runtime")
     infrastructure_cmd.add_argument("--json", action="store_true")
     infrastructure_cmd.set_defaults(func=command_recover_infrastructure_operation)
     identity_cmd = sub.add_parser(

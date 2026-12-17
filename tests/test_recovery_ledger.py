@@ -619,7 +619,7 @@ def _execute_composed_reviews(project, task, store, candidate, adapters, reopen,
     assert len({row["operation_digest"] for row in boundaries}) == 2
 
 
-def _exercise_composed_publication(project, git, baseline, task, candidate, policy, transport, reopen, monkeypatch):
+def _exercise_composed_publication(project, git, baseline, task, candidate, policy, transport, reopen, monkeypatch, *, draft=False):
     import json
     import subprocess
 
@@ -648,14 +648,18 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
         if args[:3] in {("gh", "pr", "list"), ("gh", "pr", "create")}:
             assert args[3:5] == ("--repo", "github.com/o/r")
             assert args[args.index("--head") + 1] == branch
+            if draft:
+                assert kwargs["env"]["GH_TOKEN"] == "synthetic-hosting-token"
             if args[2] == "list":
+                assert ("isDraft" in args[args.index("--json") + 1]) is draft
                 return subprocess.CompletedProcess(argv, 0, json.dumps(hosted_prs), "")
+            assert ("--draft" in args) is draft
             assert args[args.index("--base") + 1] == "main"
             assert not hosted_prs
             writes.append("create")
             hosted_prs.append({
                 "url": url, "state": "OPEN", "headRefOid": candidate, "baseRefName": "main",
-                "headRefName": branch, "isCrossRepository": False,
+                "headRefName": branch, "isCrossRepository": False, "isDraft": draft,
             })
             return subprocess.CompletedProcess(argv, 0, url, "")
         assert args[0] != "gh" and args[:2] not in {
@@ -666,11 +670,18 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
     def open_exact_pr():
         with monkeypatch.context() as hosted:
             hosted.setattr(subprocess, "run", host_edge)
-            return git_gh_pr_opener(project, base="main")(TaskRecord(task, integrated_candidate=candidate))
+            if draft:
+                hosted.setenv("STAGEMESH_GITHUB_TOKEN", "synthetic-hosting-token")
+            return git_gh_pr_opener(project, base="main", draft=draft)(TaskRecord(task, integrated_candidate=candidate))
 
     assert open_exact_pr() == url
     store = reopen("hosted_creation_before_receipt")
     assert not list(store.task_audit_events("delivery.pr_published", task))
+    if draft:
+        hosted_prs[0]["isDraft"] = False
+        with pytest.raises(RuntimeError, match="not a hosted draft"):
+            open_exact_pr()
+        hosted_prs[0]["isDraft"] = True
     assert open_exact_pr() == url
     record_publication(store, task, url, candidate, "main", delivery_policy=policy)
 
@@ -694,7 +705,8 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
         assert follow_up["state"] == "not_followed" and "did not authorize merge" in follow_up["reason"]
         assert not list(store.task_audit_events(PR_MERGED_OBSERVED, task))
     assert open_exact_pr() == url and writes == ["push", "create"]
-    assert len(list(store.task_audit_events(PR_CREATION_INTENT, task))) == 1
+    intent, = store.task_audit_events(PR_CREATION_INTENT, task)
+    assert json.loads(intent["payload"]).get("draft", False) is draft
     assert not transport.calls("PUT") and not transport.calls("PATCH")
     transport.merged = True  # Independent synthetic hosted merge for the existing reconciliation stage.
     transport.checks = "success"
@@ -1018,7 +1030,8 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
         reopen("publication_policy")
         assert exact_delivery.prepare_publication(store, task, candidate, "main") == policy
         if executed_review:
-            _exercise_composed_publication(project, git, fixture.base, task, candidate, policy, transport, reopen, monkeypatch)
+            _exercise_composed_publication(project, git, fixture.base, task, candidate, policy, transport, reopen, monkeypatch,
+                                           draft=infrastructure_recovery)
         else:
             record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
         reopen("publication")

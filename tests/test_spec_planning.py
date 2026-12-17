@@ -692,3 +692,45 @@ def test_infrastructure_recovery_rolls_back_consumption_if_intent_publication_fa
     assert list(store.task_audit_events(operations.AUTH_EVENT, task)) == []
     assert store.conn.execute("SELECT COUNT(*) FROM executions WHERE kind='IMPLEMENTATION'").fetchone()[0] == 2
     assert operations.reserve_attempt(store, operation, claim_id=None, command=builder).attempt == 1
+
+
+def test_infrastructure_recovery_supersedes_only_the_exact_unused_grant(exhausted_infrastructure_operation, monkeypatch):
+    from stagemesh import provider_infrastructure_recovery as recovery
+    from stagemesh.domain import ExecutionStatus
+    from stagemesh.provider_operations import OperationRefusal, finish_attempt, reserve_attempt
+
+    fixture, operation, builder, _, evidence = exhausted_infrastructure_operation
+    store, project, task = fixture.store, fixture.root, fixture.task_id
+    original = recovery.authorize(store, project, task, evidence, None)
+    prior = original["approval_digest"]
+    recovery.authorize(store, project, task, evidence, prior)
+    before = list(store.task_audit_events(recovery.APPROVAL_EVENT, task))
+
+    monkeypatch.setattr(recovery, "_verified_runtime", lambda: "e" * 40)
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_approval_changed"):
+        recovery.authorize(store, project, task, evidence, None)
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_replacement_invalid"):
+        recovery.authorize(store, project, task, evidence, None, supersede=prior)
+
+    monkeypatch.setattr(recovery.GitFacts, "is_ancestor", lambda self, older, newer: (older, newer) == ("f" * 40, "e" * 40))
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_replacement_invalid"):
+        recovery.authorize(store, project, task, evidence, None, supersede="a" * 64)
+    replacement = recovery.authorize(store, project, task, evidence, None, supersede=prior)
+    assert replacement["supersedes"] == prior and replacement["approval_digest"] != prior
+    assert list(store.task_audit_events(recovery.APPROVAL_EVENT, task)) == before
+
+    for _ in range(2):
+        assert recovery.authorize(store, project, task, evidence, replacement["approval_digest"], supersede=prior)["recorded"]
+    assert list(store.task_audit_events(recovery.APPROVAL_EVENT, task))[:1] == before
+    assert len(recovery.approvals(store, task)) == 2
+
+    monkeypatch.setattr(recovery, "_verified_runtime", lambda: "f" * 40)
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_approval_changed"):
+        reserve_attempt(store, operation, claim_id=None, command=builder)
+    monkeypatch.setattr(recovery, "_verified_runtime", lambda: "e" * 40)
+    successor = reserve_attempt(store, operation, claim_id=None, command=builder)
+    assert successor.attempt == 1 and successor.operation_digest != operation.operation_digest
+    finish_attempt(store, successor, ExecutionStatus.FAILED, result="fixture failure")
+    with pytest.raises(OperationRefusal, match="infrastructure_recovery_scope_invalid"):
+        recovery.authorize(store, project, task, evidence, None, supersede=prior)
+    assert len(recovery.approvals(store, task)) == 2

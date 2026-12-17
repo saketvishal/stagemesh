@@ -190,28 +190,70 @@ def _approval_body(store: Store, project: Path, inputs: OperationInputs, history
                 evidence_dir=_verified_evidence_directory(evidence_dir), proof=_predecessor_proof(store, inputs, history))
 
 
+_APPROVAL_FIELDS = {
+    'version', 'reason', 'task_id', 'predecessor_operation', 'inputs_digest', 'authority_digest',
+    'runtime_sha', 'policy_sha', 'evidence_dir', 'proof', 'approval_digest',
+}
+
+
+def _approval_scope(value: JsonObject) -> JsonObject:
+    varying = {'version', 'runtime_sha', 'approval_digest', 'supersedes'}
+    return {key: item for key, item in value.items() if key not in varying}
+
+
+def _valid_replacement(previous: JsonObject | None, value: JsonObject) -> bool:
+    return (previous is not None and previous['version'] == 1
+            and value['supersedes'] == previous['approval_digest']
+            and value['runtime_sha'] != previous['runtime_sha']
+            and _approval_scope(value) == _approval_scope(previous))
+
+
 def approvals(store: Store, task: str) -> list[JsonObject]:
     rows: list[JsonObject] = []
-    seen = set()
+    latest: dict[str, JsonObject] = {}
     for row in store.task_audit_events(APPROVAL_EVENT, task):
         value = json.loads(row['payload'], object_pairs_hook=_unique)
-        if not isinstance(value, dict) or set(value) != {'version', 'reason', 'task_id', 'predecessor_operation',
-                'inputs_digest', 'authority_digest', 'runtime_sha', 'policy_sha', 'evidence_dir', 'proof', 'approval_digest'}:
+        if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] not in (1, 2):
+            raise OperationRefusal('infrastructure_recovery_approval_invalid')
+        version = value['version']
+        fields = _APPROVAL_FIELDS if version == 1 else _APPROVAL_FIELDS | {'supersedes'}
+        if set(value) != fields:
             raise OperationRefusal('infrastructure_recovery_approval_invalid')
         body = {key: item for key, item in value.items() if key != 'approval_digest'}
-        if (value['task_id'] != task or type(value['version']) is not int or value['version'] != 1
-                or value['reason'] != REASON or value['policy_sha'] != POLICY_REVISION
+        if (value['task_id'] != task or value['reason'] != REASON or value['policy_sha'] != POLICY_REVISION
                 or not _hex(value['runtime_sha'], (40, 64))
                 or not isinstance(value['evidence_dir'], str) or not Path(value['evidence_dir']).is_absolute()
                 or any(not _hex(value[key]) for key in ('predecessor_operation', 'inputs_digest', 'authority_digest'))
-                or value['approval_digest'] != _digest(body) or value['predecessor_operation'] in seen):
+                or value['approval_digest'] != _digest(body)):
             raise OperationRefusal('infrastructure_recovery_approval_invalid')
-        seen.add(value['predecessor_operation'])
-        rows.append(dict(value))
+        predecessor = str(value['predecessor_operation'])
+        previous = latest.get(predecessor)
+        if (version == 1 and previous is not None) or (version == 2 and not _valid_replacement(previous, value)):
+            raise OperationRefusal('infrastructure_recovery_approval_invalid')
+        latest[predecessor] = dict(value)
+        rows.append(latest[predecessor])
     return rows
 
 
-def authorize(store: Store, project: Path, task: str, evidence_dir: Path, expected_digest: str | None) -> JsonObject:
+def _replacement_body(store: Store, body: JsonObject, existing: list[JsonObject], prior_digest: str) -> JsonObject:
+    from .provider_operations import _authorizations
+
+    original = existing[0] if existing else None
+    replacement = dict(body, version=2, supersedes=prior_digest)
+    if not _valid_replacement(original, replacement):
+        raise OperationRefusal('infrastructure_recovery_replacement_invalid')
+    assert original is not None
+    if any(row['reason'] == REASON and row['predecessor_operation'] == body['predecessor_operation']
+           for row in _authorizations(store)):
+        raise OperationRefusal('infrastructure_recovery_already_used')
+    facts = GitFacts(Path(__file__).resolve().parent)
+    if not facts.is_ancestor(str(original['runtime_sha']), str(body['runtime_sha'])):
+        raise OperationRefusal('infrastructure_recovery_replacement_invalid')
+    return replacement
+
+
+def authorize(store: Store, project: Path, task: str, evidence_dir: Path, expected_digest: str | None,
+              *, supersede: str | None = None) -> JsonObject:
     """Preview the exact owner decision. Record only a matching explicit operator approval."""
     if os.environ.get(PROVIDER_PROCESS_ENV):
         raise OperationRefusal('operator_decision')
@@ -223,16 +265,19 @@ def authorize(store: Store, project: Path, task: str, evidence_dir: Path, expect
         if latest is not None and latest['operation_digest'] != inputs.operation_digest:
             raise OperationRefusal('infrastructure_recovery_scope_invalid')
         body = _approval_body(store, project, inputs, history, evidence_dir)
+        existing = [item for item in approvals(store, task) if item['predecessor_operation'] == inputs.operation_digest]
+        if supersede is not None:
+            body = _replacement_body(store, body, existing, supersede)
         digest = _digest(body)
         approval = dict(**body, approval_digest=digest)
+        current = existing[-1] if existing else None
+        if current is not None and current != approval and (supersede is None or current['approval_digest'] != supersede):
+            raise OperationRefusal('infrastructure_recovery_approval_changed')
         if expected_digest is None:
             return dict(**approval, recorded=False)
         if expected_digest != digest:
             raise OperationRefusal('infrastructure_recovery_approval_changed')
-        existing = [item for item in approvals(store, task) if item['predecessor_operation'] == inputs.operation_digest]
-        if existing and existing != [approval]:
-            raise OperationRefusal('infrastructure_recovery_approval_changed')
-        if not existing:
+        if current != approval:
             store.add_audit_event(APPROVAL_EVENT, approval)
         return dict(**approval, recorded=True)
 
@@ -257,8 +302,10 @@ def consume(store: Store, inputs: OperationInputs, claim_id: str | None, history
     project = project_root(store)
     if project is None or _live_inputs(store, project, inputs.task_id, claim_id) != inputs:
         raise OperationRefusal('infrastructure_recovery_approval_changed')
-    approval = matching[0]
+    approval = matching[-1]
     body = _approval_body(store, project, inputs, history, Path(str(approval['evidence_dir'])))
+    if approval['version'] == 2:
+        body = dict(body, version=2, supersedes=approval['supersedes'])
     if approval != dict(**body, approval_digest=_digest(body)):
         raise OperationRefusal('infrastructure_recovery_approval_changed')
     allowance = dict(id='infrastructure-recovery:' + str(approval['approval_digest']),
@@ -273,10 +320,11 @@ def consume(store: Store, inputs: OperationInputs, claim_id: str | None, history
 
 
 def validate_receipt(store: Store, receipt: JsonObject, allowance: JsonObject) -> None:
-    matches = [row for row in approvals(store, str(receipt['task_id'])) if row['approval_digest'] == allowance['approval_digest']]
-    if len(matches) != 1:
+    matches = [row for row in approvals(store, str(receipt['task_id']))
+               if row['predecessor_operation'] == receipt['predecessor_operation']]
+    if not matches or matches[-1]['approval_digest'] != allowance['approval_digest']:
         raise OperationRefusal('infrastructure_recovery_approval_invalid')
-    approval = matches[0]
+    approval = matches[-1]
     if (allowance['candidate_sha'] is not None or allowance['task_id'] != receipt['task_id']
             or allowance['id'] != 'infrastructure-recovery:' + str(approval['approval_digest'])
             or receipt['predecessor_operation'] != approval['predecessor_operation']
@@ -292,9 +340,9 @@ def validate_transition(store: Store, receipt: JsonObject, value: JsonObject, hi
     inputs = _input(value['inputs'])
     original = replace(inputs, authorization_digest=None)
     matching = [row for row in approvals(store, inputs.task_id) if row['predecessor_operation'] == original.operation_digest]
-    if len(matching) != 1:
+    if not matching:
         raise OperationRefusal('infrastructure_recovery_approval_invalid')
-    approval = matching[0]
+    approval = matching[-1]
     sequence, _ = _auth_receipt_position(store, str(receipt['receipt_digest']))
     approved_rows = store.conn.execute(
         "SELECT rowid FROM audit_events WHERE event_type=? AND json_extract(payload,'$.approval_digest')=?",
