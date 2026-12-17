@@ -9,6 +9,7 @@ from pathlib import Path
 from .domain import ExecutionStatus
 from .persistence import Store
 from .provider_operations import (
+    EVENT as OP_EVENT,
     DispatchIntent,
     JsonObject,
     OperationInputs,
@@ -527,7 +528,17 @@ def _artifact(inputs: OperationInputs, command: JsonObject, payload: JsonObject)
     raise OperationRefusal("planning_result_role_invalid")
 
 
-def publish_planning_success(store: Store, receipt: DispatchIntent, payload: JsonObject) -> None:
+_OPTIONAL_RESULT_FIELDS = {"requested_model", "verified_effective_model"}
+
+
+def publish_planning_success(
+    store: Store,
+    receipt: DispatchIntent,
+    payload: JsonObject,
+    *,
+    requested_model: str | None = None,
+    verified_effective_model: str | None = None,
+) -> None:
     """After confirmed cleanup, publish accepted output and terminal receipt atomically."""
     history = _history(store)
     intent = _intent(history, receipt)
@@ -546,6 +557,10 @@ def publish_planning_success(store: Store, receipt: DispatchIntent, payload: Jso
         artifact_digest=digest,
         payload=payload,
     )
+    if isinstance(requested_model, str) and requested_model.strip():
+        value["requested_model"] = requested_model
+    if isinstance(verified_effective_model, str) and verified_effective_model.strip():
+        value["verified_effective_model"] = verified_effective_model
     value["result_digest"] = _digest(value)
     finish_attempt(
         store,
@@ -565,11 +580,15 @@ def _result_rows(store: Store, task: str) -> list[JsonObject]:
             value = json.loads(row["payload"], object_pairs_hook=_unique)
             if (
                 not isinstance(value, dict)
-                or set(value) != _FIELDS
+                or not _FIELDS <= set(value)
+                or not set(value) <= (_FIELDS | _OPTIONAL_RESULT_FIELDS)
                 or type(value["version"]) is not int
                 or value["version"] != 1
             ):
                 raise ValueError("fields")
+            for opt_key in _OPTIONAL_RESULT_FIELDS:
+                if opt_key in value and (not isinstance(value[opt_key], str) or not value[opt_key].strip()):
+                    raise ValueError("optional_model_field")
             if value["result_digest"] != _digest(
                 {key: item for key, item in value.items() if key != "result_digest"}
             ):
@@ -605,7 +624,11 @@ def _verified_result(value: JsonObject, intent: JsonObject, terminal: JsonObject
         or terminal["result"] != f"planning_result:{value['result_digest']}"
     ):
         raise OperationRefusal("planning_result_terminal_unproven")
-    return PlanningResult(dict(payload), digest, dict(command), str(intent["execution_id"]), inputs)
+    enriched_command = dict(command)
+    for opt_key in _OPTIONAL_RESULT_FIELDS:
+        if opt_key in value:
+            enriched_command[opt_key] = value[opt_key]
+    return PlanningResult(dict(payload), digest, enriched_command, str(intent["execution_id"]), inputs)
 
 
 def completed_planning_result(store: Store, inputs: OperationInputs) -> PlanningResult | None:
@@ -704,6 +727,10 @@ def planning_receipt_matches_result(
             retained.command[key] == receipt.get(key)
             for key in ("provider", "command_digest", "alias_digests")
         )
+        and all(
+            retained.command.get(key) == receipt.get(key)
+            for key in _OPTIONAL_RESULT_FIELDS
+        )
     )
 
 
@@ -746,7 +773,14 @@ def planning_authorizations(store: Store) -> list[JsonObject]:
             or value["version"] != 1
         ):
             raise OperationRefusal("planning_authorization_invalid")
-        if value["reason"] not in {"BASELINE_REPLAN", "PLAN_REVISION", "RECHALLENGE", "MIGRATE_PROTOCOL3", "ANSWERED_REVISION"} or value[
+        if value["reason"] not in {
+            "BASELINE_REPLAN",
+            "CONTRACT_REPLAN",
+            "PLAN_REVISION",
+            "RECHALLENGE",
+            "MIGRATE_PROTOCOL3",
+            "ANSWERED_REVISION",
+        } or value[
             "role"
         ] not in {
             "PLANNER",
@@ -782,21 +816,44 @@ def _prior_result(store: Store, intent: JsonObject, history: list[JsonObject]) -
 
 
 def _baseline_proof(
-    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+    store: Store,
+    current: OperationInputs,
+    previous: JsonObject,
+    history: list[JsonObject],
+    *,
+    upper_rowid: int | None = None,
 ) -> JsonObject:
     old = _input(previous["inputs"])
-    prior = _prior_result(store, previous, history)
+    if old.role == "PLANNER":
+        prior = _prior_result(store, previous, history)
+        artifact = prior.artifact_digest
+    else:
+        terminals = [
+            row
+            for row in history
+            if row["event"] == "terminal" and row["intent_digest"] == previous["digest"]
+        ]
+        if len(terminals) != 1 or terminals[0]["status"] not in (
+            ExecutionStatus.SUCCEEDED,
+            ExecutionStatus.FAILED,
+            "NOT_STARTED",
+        ):
+            raise OperationRefusal("planning_transition_predecessor_unproven")
+        if terminals[0]["status"] == ExecutionStatus.SUCCEEDED:
+            _prior_result(store, previous, history)
+        artifact = old.plan_digest
     stable_old = replace(
         old,
         baseline_sha=current.baseline_sha,
         candidate_sha=current.candidate_sha,
+        contract_digest=current.contract_digest,
         plan_digest=current.plan_digest,
         challenge_digest=current.challenge_digest,
         authorization_digest=None,
     )
     if (
         stable_old != replace(current, authorization_digest=None)
-        or old.baseline_sha == current.baseline_sha
+        or (old.baseline_sha == current.baseline_sha and old.contract_digest == current.contract_digest)
         or old.workload_digest is not None
         or current.workload_digest is not None
         or current.candidate_sha != current.baseline_sha
@@ -806,7 +863,6 @@ def _baseline_proof(
         raise OperationRefusal("planning_transition_authority_changed")
     if current.role == "PLANNER" and current.plan_digest is not None:
         raise OperationRefusal("planning_transition_authority_changed")
-    artifact = prior.artifact_digest if old.role == "PLANNER" else old.plan_digest
     expected = dict(
         task_id=current.task_id,
         artifact_digest=artifact,
@@ -815,14 +871,69 @@ def _baseline_proof(
         old_contract_digest=old.contract_digest,
         new_contract_digest=current.contract_digest,
     )
+    prev_row = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.digest')=? "
+        "ORDER BY rowid ASC LIMIT 1",
+        (OP_EVENT, str(previous["digest"])),
+    ).fetchone()
+    if prev_row is None:
+        raise OperationRefusal("planning_transition_predecessor_unproven")
+    prev_rowid = int(prev_row["rowid"])
+    rebind_id: str | None = None
+    archive_after = prev_rowid
+    if old.contract_digest != current.contract_digest:
+        if upper_rowid is None:
+            rebind_rows = store.conn.execute(
+                "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+                "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+                "AND rowid > ? ORDER BY rowid ASC",
+                ("task.contract_rebound", current.task_id, prev_rowid),
+            ).fetchall()
+        else:
+            rebind_rows = store.conn.execute(
+                "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+                "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+                "AND rowid > ? AND rowid < ? ORDER BY rowid ASC",
+                ("task.contract_rebound", current.task_id, prev_rowid, upper_rowid),
+            ).fetchall()
+        expected_new = current.contract_digest
+        for row in reversed(rebind_rows):
+            payload = json.loads(row["payload"], object_pairs_hook=_unique)
+            if payload.get("new_digest") != expected_new:
+                break
+            expected_new = payload.get("old_digest")
+            if expected_new == old.contract_digest:
+                rebind_id = str(rebind_rows[-1]["id"])
+                archive_after = int(rebind_rows[-1]["rowid"])
+                break
+        if rebind_id is None:
+            raise OperationRefusal("planning_transition_authority_changed")
+    if upper_rowid is None:
+        archive_rows = store.conn.execute(
+            "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND rowid > ? ORDER BY rowid ASC",
+            ("planning.stale_spec_archived", current.task_id, archive_after),
+        ).fetchall()
+    else:
+        archive_rows = store.conn.execute(
+            "SELECT rowid, id, payload FROM audit_events WHERE event_type=? "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND rowid > ? AND rowid < ? ORDER BY rowid ASC",
+            ("planning.stale_spec_archived", current.task_id, archive_after, upper_rowid),
+        ).fetchall()
     matches = [
         row
-        for row in store.task_audit_events("planning.stale_spec_archived", current.task_id)
+        for row in archive_rows
         if json.loads(row["payload"], object_pairs_hook=_unique) == expected
     ]
     if not matches:
         raise OperationRefusal("planning_transition_archive_missing")
-    proof: JsonObject = dict(archive_id=matches[0]["id"], archive_digest=_digest(expected))
+    archive_id = str(matches[0]["id"])
+    proof: JsonObject = dict(archive_id=archive_id, archive_digest=_digest(expected))
+    if rebind_id is not None:
+        proof["contract_rebind_id"] = rebind_id
     if current.role == "CHALLENGER":
         planners = [
             row
@@ -841,11 +952,17 @@ def _baseline_proof(
 
 
 def _transition_payload(
-    store: Store, current: OperationInputs, previous: JsonObject, history: list[JsonObject]
+    store: Store,
+    current: OperationInputs,
+    previous: JsonObject,
+    history: list[JsonObject],
+    *,
+    upper_rowid: int | None = None,
 ) -> JsonObject:
     old = _input(previous["inputs"])
-    if old.baseline_sha != current.baseline_sha:
-        reason, proof = "BASELINE_REPLAN", _baseline_proof(store, current, previous, history)
+    if old.baseline_sha != current.baseline_sha or old.contract_digest != current.contract_digest:
+        reason = "BASELINE_REPLAN" if old.baseline_sha != current.baseline_sha else "CONTRACT_REPLAN"
+        proof = _baseline_proof(store, current, previous, history, upper_rowid=upper_rowid)
     elif current.role == "CHALLENGER" and current.challenge_digest is not None:
         reason, proof = "MIGRATE_PROTOCOL3", _migration_proof(store, current, previous, history)
     else:
@@ -1096,8 +1213,18 @@ def validate_planning_transition(
         for row in history
         if row["event"] == "intent" and _input(row["inputs"]).scope == current.scope
     ]
-    expected = (_transition_payload(store, current, predecessors[-1], history) if predecessors
-                else _initial_transition_payload(store, current, history))
+    auth_row = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.receipt_digest')=? "
+        "ORDER BY rowid ASC LIMIT 1",
+        (AUTH_EVENT, str(current.authorization_digest)),
+    ).fetchone()
+    upper_rowid = int(auth_row["rowid"]) if auth_row is not None else None
+    expected = (
+        _transition_payload(store, current, predecessors[-1], history, upper_rowid=upper_rowid)
+        if predecessors
+        else _initial_transition_payload(store, current, history)
+    )
     if expected != matches[0]:
         raise OperationRefusal("planning_authorization_invalid")
     if not predecessors and current.role == "CHALLENGER":

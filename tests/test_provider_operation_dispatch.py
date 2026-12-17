@@ -969,3 +969,39 @@ def test_process_bind_failure_reaps_child_and_preserves_unknown_outcome(tmp_path
                 process.kill()
                 process.wait(timeout=3)
         rig.store.close()
+
+
+def test_native_provider_binds_without_scanning_long_unrelated_audit_history(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, {"first": "ok"})
+    bind_inputs(monkeypatch, rig)
+    bind = provider_operations.bind_process
+    instructions = 0
+
+    def record_steps():
+        nonlocal instructions
+        instructions += 1
+        return 0
+
+    def measure(store, *args, **kwargs):
+        store.conn.set_progress_handler(record_steps, 1_000)
+        try:
+            return bind(store, *args, **kwargs)
+        finally:
+            store.conn.set_progress_handler(None, 0)
+
+    monkeypatch.setattr(provider_operations, "bind_process", measure)
+    try:
+        rig.store.conn.executemany(
+            "INSERT INTO audit_events VALUES (?, 'queue.synthetic', '{}', 0)",
+            ((f"unrelated-{i}",) for i in range(120_000)),
+        )
+        rig.store.conn.commit()
+        adapter = rig.pool.adapters["first"]
+        result = adapter.run(rig.store, TASK, None, rig.project)
+        assert result.status == ExecutionStatus.SUCCEEDED
+        history = provider_operations._history(rig.store)
+        assert [row["event"] for row in history] == ["intent", "process", "terminal"]
+        assert history[-1]["status"] == "SUCCEEDED"
+        assert instructions < 120
+    finally:
+        rig.store.close()

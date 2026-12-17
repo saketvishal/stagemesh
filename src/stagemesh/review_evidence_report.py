@@ -17,7 +17,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 SCHEMA = "stagemesh.review-evidence.v1"
@@ -37,6 +37,7 @@ _DOCUMENT_KEYS = frozenset({
     "contract_hash", "baseline_sha", "policy_digest", "implementer", "reviews",
 })
 _IDENTITY_KEYS = frozenset({"provider", "command_digest", "alias_digests", "execution_id"})
+_OPTIONAL_MODEL_KEYS = frozenset({"requested_model", "verified_effective_model", "model_policy"})
 _REVIEW_KEYS = _IDENTITY_KEYS | frozenset({"verdict", "findings", "completed"})
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -92,6 +93,9 @@ def verify_review_evidence(
     expected_baseline_sha: str,
     expected_policy_digest: str,
     signing_key: bytes,
+    allow_same_provider_model_independence: bool = False,
+    model_aliases: Mapping[str, Mapping[str, str]] | None = None,
+    authorized_models: Mapping[str, Sequence[str]] | None = None,
 ) -> ReviewEvidenceReport:
     """Verify one envelope. Bad input returns a failed report and does not raise."""
     failures: list[str] = []
@@ -125,7 +129,14 @@ def verify_review_evidence(
     if claimed != requirement:
         _add(failures, "requirement_mismatch")
     if requirement in SUPPORTED_REQUIREMENTS and "malformed_document" not in failures:
-        _reviews(document, requirement, failures)
+        _reviews(
+        document,
+        requirement,
+        failures,
+        allow_same_provider_model_independence=allow_same_provider_model_independence,
+        model_aliases=model_aliases,
+        authorized_models=authorized_models,
+    )
     return _report(requirement, failures)
 
 
@@ -194,7 +205,15 @@ def _binding(
         _add(failures, mismatch)
 
 
-def _reviews(document: Mapping[str, object], requirement: str, failures: list[str]) -> None:
+def _reviews(
+    document: Mapping[str, object],
+    requirement: str,
+    failures: list[str],
+    *,
+    allow_same_provider_model_independence: bool = False,
+    model_aliases: Mapping[str, Mapping[str, str]] | None = None,
+    authorized_models: Mapping[str, Sequence[str]] | None = None,
+) -> None:
     reviews = document.get("reviews")
     implementer = _identity(document.get("implementer"), failures)
     if not isinstance(reviews, dict):
@@ -215,7 +234,13 @@ def _reviews(document: Mapping[str, object], requirement: str, failures: list[st
         review = _review(reviews.get(role), failures)
         if review is not None:
             actors.append((role, review))
-    _distinct(actors, failures)
+    _distinct(
+        actors,
+        failures,
+        allow_same_provider_model_independence=allow_same_provider_model_independence,
+        model_aliases=model_aliases,
+        authorized_models=authorized_models,
+    )
 
 
 @dataclass(frozen=True)
@@ -223,17 +248,20 @@ class _Actor:
     provider: str
     aliases: frozenset[str]
     execution_id: str
+    requested_model: str | None = None
+    verified_effective_model: str | None = None
+    model_policy: Mapping[str, object] | None = None
 
 
 def _identity(value: object, failures: list[str]) -> _Actor | None:
-    if not isinstance(value, dict) or set(value) != _IDENTITY_KEYS:
+    if not isinstance(value, dict) or not _IDENTITY_KEYS <= set(value) or (set(value) - _IDENTITY_KEYS) - _OPTIONAL_MODEL_KEYS:
         _add(failures, "malformed_identity")
         return None
     return _actor(value, failures)
 
 
 def _review(value: object, failures: list[str]) -> _Actor | None:
-    if not isinstance(value, dict) or set(value) != _REVIEW_KEYS:
+    if not isinstance(value, dict) or not _REVIEW_KEYS <= set(value) or (set(value) - _REVIEW_KEYS) - _OPTIONAL_MODEL_KEYS:
         _add(failures, "malformed_identity")
         return None
     if value.get("completed") is not True or value.get("verdict") != VERDICT_PASS:
@@ -271,16 +299,91 @@ def _actor(value: Mapping[str, object], failures: list[str]) -> _Actor | None:
     if not isinstance(execution_id, str) or not execution_id.strip():
         _add(failures, "malformed_identity")
         return None
-    return _Actor(provider.strip(), aliases, execution_id)
+    req_model = value.get("requested_model")
+    eff_model = value.get("verified_effective_model")
+    model_policy = value.get("model_policy")
+    if req_model is not None and (not isinstance(req_model, str) or not req_model.strip()):
+        _add(failures, "malformed_identity")
+        return None
+    if eff_model is not None and (not isinstance(eff_model, str) or not eff_model.strip()):
+        _add(failures, "malformed_identity")
+        return None
+    if model_policy is not None and not isinstance(model_policy, dict):
+        _add(failures, "malformed_identity")
+        return None
+    return _Actor(
+        provider.strip(),
+        aliases,
+        execution_id,
+        req_model.strip() if isinstance(req_model, str) else None,
+        eff_model.strip() if isinstance(eff_model, str) else None,
+        model_policy,
+    )
 
 
-def _distinct(actors: list[tuple[str, _Actor]], failures: list[str]) -> None:
+def _distinct(
+    actors: list[tuple[str, _Actor]],
+    failures: list[str],
+    *,
+    allow_same_provider_model_independence: bool = False,
+    model_aliases: Mapping[str, Mapping[str, str]] | None = None,
+    authorized_models: Mapping[str, Sequence[str]] | None = None,
+) -> None:
+    from .provider_models import canonical_model_id, models_are_distinct
+    from .review import _valid_role_model_policy
+
     execution_ids = [actor.execution_id for _, actor in actors]
     if len(execution_ids) != len(set(execution_ids)):
         _add(failures, "duplicate_execution")
     for index, (_, actor) in enumerate(actors):
         for _, other in actors[index + 1:]:
             if actor.provider.casefold() == other.provider.casefold():
-                _add(failures, "same_provider")
+                if not allow_same_provider_model_independence:
+                    _add(failures, "same_provider")
+                else:
+                    prov_key = actor.provider.casefold()
+                    caller_aliases = (
+                        model_aliases.get(actor.provider) or model_aliases.get(prov_key)
+                        if model_aliases else None
+                    )
+                    caller_allowed = (
+                        authorized_models.get(actor.provider) or authorized_models.get(prov_key) or ()
+                        if authorized_models else ()
+                    )
+                    actor_pol = _valid_role_model_policy(actor.model_policy, actor.provider)
+                    other_pol = _valid_role_model_policy(other.model_policy, other.provider)
+                    if not caller_allowed or actor_pol is None or other_pol is None:
+                        _add(failures, "same_provider")
+                        continue
+                    actor_allowed, actor_aliases = actor_pol
+                    other_allowed, other_aliases = other_pol
+                    ok_caller, _ = models_are_distinct(
+                        actor.requested_model, actor.verified_effective_model,
+                        other.requested_model, other.verified_effective_model,
+                        aliases=caller_aliases, require_verified_effective=True, authorized_models=caller_allowed,
+                    )
+                    ok_actor, _ = models_are_distinct(
+                        actor.requested_model, actor.verified_effective_model,
+                        other.requested_model, other.verified_effective_model,
+                        aliases=actor_aliases, require_verified_effective=True, authorized_models=actor_allowed,
+                    )
+                    ok_other, _ = models_are_distinct(
+                        actor.requested_model, actor.verified_effective_model,
+                        other.requested_model, other.verified_effective_model,
+                        aliases=other_aliases, require_verified_effective=True, authorized_models=other_allowed,
+                    )
+                    own_a_eff = canonical_model_id(actor.verified_effective_model, actor_aliases)
+                    own_o_eff = canonical_model_id(other.verified_effective_model, other_aliases)
+                    own_a_req = canonical_model_id(actor.requested_model, actor_aliases)
+                    own_o_req = canonical_model_id(other.requested_model, other_aliases)
+                    own_distinct = (
+                        None not in (own_a_eff, own_o_eff, own_a_req, own_o_req)
+                        and own_a_eff != own_o_eff
+                        and own_a_req != own_o_req
+                        and own_a_eff != own_o_req
+                        and own_o_eff != own_a_req
+                    )
+                    if not (ok_caller and ok_actor and ok_other and own_distinct):
+                        _add(failures, "same_provider")
             if actor.aliases & other.aliases:
                 _add(failures, "shared_command_digest")

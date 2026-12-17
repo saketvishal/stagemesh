@@ -1482,3 +1482,38 @@ def test_verifier_refuses_source_records_combined_across_atomic_publication(setu
     finally:
         if not same_connection:
             writer.close()
+
+
+def test_manifest_audit_reuses_immutable_reads_and_refuses_a_changed_blob(tmp_path, monkeypatch):
+    from stagemesh.git import GitWorkspace
+    from stagemesh.scope_manifest import ScopeManifestError, ScopeManifestReader
+
+    git = GitWorkspace(tmp_path)
+    git.init_if_needed()
+    git.run("config", "user.name", "Workload Fixture")
+    git.run("config", "user.email", "fixture@example.test")
+    paths = ("scope first.json", "scope-second.json")
+    for path in paths:
+        (tmp_path / path).write_text('{"scope":"planning-only"}', encoding="utf-8")
+    original = git.commit_all("Record authority manifests")
+    run = GitWorkspace.run
+    calls = []
+
+    def recorded(workspace, *args, **kwargs):
+        calls.append(args)
+        return run(workspace, *args, **kwargs)
+
+    monkeypatch.setattr(GitWorkspace, "run", recorded)
+    reader = ScopeManifestReader(tmp_path, original, paths)
+    assert reader.has_ancestor(original)
+    assert [reader.read(original, path).kind for path in paths] == ["planning-only"] * 2
+    assert sum("merge-base" in call for call in calls) == 1
+    tree_calls = [call for call in calls if "ls-tree" in call]
+    assert len(tree_calls) == 1 and tree_calls[0][-2:] == paths
+
+    (tmp_path / paths[1]).write_text('{"scope":"planning-only","files":[]}', encoding="utf-8")
+    changed = git.commit_all("Alter one authority manifest")
+    reader = ScopeManifestReader(tmp_path, changed, paths)
+    assert reader.read(original, paths[0]).kind == "planning-only"
+    with pytest.raises(ScopeManifestError, match="changed after its authority revision"):
+        reader.read(original, paths[1])

@@ -516,11 +516,14 @@ def _execute_composed_planning(project, task, store, reopen, monkeypatch):
     assert len(list(store.task_audit_events("planning.challenge_produced", task))) == 1
 
 
-def _execute_composed_implementation(project, task, store, inputs, adapter, command, monkeypatch):
+def _execute_composed_implementation(project, task, store, inputs, adapter, command, monkeypatch, *, checkpoint=False):
     import json
 
     from stagemesh import provider_operations, providers
     from stagemesh.domain import ExecutionStatus
+    from stagemesh.provider_events import ImplementationProgress
+    from stagemesh.validation_slot import set_window_deadline
+    import time
 
     launch = providers._launch_provider_process
     observed = []
@@ -530,13 +533,14 @@ def _execute_composed_implementation(project, task, store, inputs, adapter, comm
         observer = Store(store.db_path)
         try:
             intents = [json.loads(row["payload"]) for row in observer.task_audit_events(provider_operations.EVENT, task)]
-            intent, = [row for row in intents if row["event"] == "intent" and row["inputs"]["role"] == "IMPLEMENT"]
-            qualification, = [json.loads(row["payload"]) for row in observer.task_audit_events("provider.dispatch_qualification", task)]
+            intent = next(row for row in reversed(intents) if row["event"] == "intent" and row["inputs"]["role"] == "IMPLEMENT")
+            qualification, = [item for row in observer.task_audit_events("provider.dispatch_qualification", task)
+                              if (item := json.loads(row["payload"]))["intent_digest"] == intent["digest"]]
             assert qualification["intent_digest"] == intent["digest"]
             assert qualification["execution_id"] == intent["execution_id"]
             assert intent["command"] == command
-            with pytest.raises(provider_operations.OperationRefusal, match="operation_unknown"):
-                provider_operations.reserve_attempt(observer, inputs, claim_id=None, command=command)
+            with pytest.raises(provider_operations.OperationRefusal, match="operation_(unknown|exhausted)"):
+                provider_operations.reserve_attempt(observer, inputs, claim_id=claim, command=command)
             observed.append(provider_operations.DispatchIntent(
                 intent["operation_digest"], intent["digest"], intent["execution_id"], intent["attempt"],
             ))
@@ -544,9 +548,25 @@ def _execute_composed_implementation(project, task, store, inputs, adapter, comm
             observer.close()
         return launch(*args, **kwargs)
 
+    class SyntheticProgress(ImplementationProgress):
+        def __init__(self, command):
+            super().__init__(["codex"])
+
+        def command(self, command):
+            return command  # The disposable fixture already uses the test protocol.
+
+    claim = store.acquire_claim(task, "fixture-continuation") if checkpoint else None
     with monkeypatch.context() as boundary:
         boundary.setattr(providers, "_launch_provider_process", inspect_and_launch)
-        result = adapter.run(store, task, None, project)
+        if checkpoint:
+            boundary.setattr(providers, "ImplementationProgress", SyntheticProgress)
+            set_window_deadline(time.time() + 90, draft_only=True)
+        try:
+            result = adapter.run(store, task, claim, project)
+        finally:
+            if checkpoint:
+                set_window_deadline(None)
+                store.release_claim(claim)
     assert result.status is ExecutionStatus.SUCCEEDED, result
     assert result.durable_handoff and result.candidate_sha is not None
     operation, = observed
@@ -618,7 +638,7 @@ def _execute_composed_reviews(project, task, store, candidate, adapters, reopen,
     assert len({row["operation_digest"] for row in boundaries}) == 2
 
 
-def _exercise_composed_publication(project, git, baseline, task, candidate, policy, transport, reopen, monkeypatch):
+def _exercise_composed_publication(project, git, baseline, task, candidate, policy, transport, reopen, monkeypatch, *, draft=False, checkpoint=False):
     import json
     import subprocess
 
@@ -647,14 +667,18 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
         if args[:3] in {("gh", "pr", "list"), ("gh", "pr", "create")}:
             assert args[3:5] == ("--repo", "github.com/o/r")
             assert args[args.index("--head") + 1] == branch
+            if draft:
+                assert kwargs["env"]["GH_TOKEN"] == "synthetic-hosting-token"
             if args[2] == "list":
+                assert ("isDraft" in args[args.index("--json") + 1]) is draft
                 return subprocess.CompletedProcess(argv, 0, json.dumps(hosted_prs), "")
+            assert ("--draft" in args) is draft
             assert args[args.index("--base") + 1] == "main"
             assert not hosted_prs
             writes.append("create")
             hosted_prs.append({
                 "url": url, "state": "OPEN", "headRefOid": candidate, "baseRefName": "main",
-                "headRefName": branch, "isCrossRepository": False,
+                "headRefName": branch, "isCrossRepository": False, "isDraft": draft,
             })
             return subprocess.CompletedProcess(argv, 0, url, "")
         assert args[0] != "gh" and args[:2] not in {
@@ -665,11 +689,24 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
     def open_exact_pr():
         with monkeypatch.context() as hosted:
             hosted.setattr(subprocess, "run", host_edge)
-            return git_gh_pr_opener(project, base="main")(TaskRecord(task, integrated_candidate=candidate))
+            if draft:
+                hosted.setenv("STAGEMESH_GITHUB_TOKEN", "synthetic-hosting-token")
+            return git_gh_pr_opener(project, base="main", draft=draft)(TaskRecord(task, integrated_candidate=candidate))
 
+    if checkpoint:
+        with monkeypatch.context() as hosted:
+            hosted.setattr(subprocess, "run", host_edge)
+            with pytest.raises(RuntimeError, match="checkpoint_delivery_requires_draft"):
+                git_gh_pr_opener(project, base="main")(TaskRecord(task, integrated_candidate=candidate))
+        assert not writes
     assert open_exact_pr() == url
     store = reopen("hosted_creation_before_receipt")
     assert not list(store.task_audit_events("delivery.pr_published", task))
+    if draft:
+        hosted_prs[0]["isDraft"] = False
+        with pytest.raises(RuntimeError, match="not a hosted draft"):
+            open_exact_pr()
+        hosted_prs[0]["isDraft"] = True
     assert open_exact_pr() == url
     record_publication(store, task, url, candidate, "main", delivery_policy=policy)
 
@@ -693,21 +730,93 @@ def _exercise_composed_publication(project, git, baseline, task, candidate, poli
         assert follow_up["state"] == "not_followed" and "did not authorize merge" in follow_up["reason"]
         assert not list(store.task_audit_events(PR_MERGED_OBSERVED, task))
     assert open_exact_pr() == url and writes == ["push", "create"]
-    assert len(list(store.task_audit_events(PR_CREATION_INTENT, task))) == 1
+    intent, = store.task_audit_events(PR_CREATION_INTENT, task)
+    assert json.loads(intent["payload"]).get("draft", False) is draft
     assert not transport.calls("PUT") and not transport.calls("PATCH")
     transport.merged = True  # Independent synthetic hosted merge for the existing reconciliation stage.
     transport.checks = "success"
 
 
+def _synthetic_infrastructure_receipts(path, monkeypatch):
+    import hashlib
+    from stagemesh import provider_infrastructure_recovery as recovery
+
+    path.mkdir()
+    for name, text, setting in (
+        ("audit-index-stdin-control.out.log", b"failed on affected source, passed on corrected source", "REGRESSION_RECEIPT"),
+        ("review-audit-index.out.log", b"independently accepted correction fixture", "CORRECTION_REVIEW"),
+    ):
+        (path / name).write_bytes(text)
+        monkeypatch.setattr(recovery, setting, hashlib.sha256(text).hexdigest())
+    return path
+
+
+def _authorize_composed_infrastructure_recovery(project, task, store, inputs, adapter, command, monkeypatch, *, checkpoint=False):
+    import sys
+    import time
+
+    from stagemesh import provider_infrastructure_recovery as recovery, provider_operations
+    from stagemesh.domain import ExecutionStatus, Stage
+    from stagemesh.provider_acceptance import record_dispatch_qualification
+    from stagemesh.workspaces import prepare_task_workspace
+
+    store.advance_task(task, Stage.IMPLEMENT)
+    worktree = prepare_task_workspace(project, task)
+    for reason in ("implementation_failure", "provider_timeout"):
+        attempt = provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+        record_dispatch_qualification(store, attempt, adapter=adapter, capability="code", launch_cwd=worktree)
+        if reason == "implementation_failure":
+            provider_operations.bind_process(store, attempt, pid=4321, boot_id="synthetic",
+                executable=sys.executable,
+                process_create_time=(time.time() - 6 + recovery.WINDOWS_EPOCH_SECONDS) * 10_000_000)
+            store.add_audit_event("task.implementation_unsuccessful", {
+                "task_id": task, "execution_id": attempt.execution_id, "candidate_sha": None,
+                "reason": reason, "provider_output": (
+                    "Warning: no stdin data received in 3s. "
+                    "Error: Input must be provided either through stdin or as a prompt argument."
+                ),
+            })
+        provider_operations.finish_attempt(store, attempt, ExecutionStatus.FAILED, result=reason)
+    with pytest.raises(provider_operations.OperationRefusal, match="operation_exhausted"):
+        provider_operations.reserve_attempt(store, inputs, claim_id=None, command=command)
+    monkeypatch.setattr(recovery, "_verified_runtime", lambda: "f" * 40)
+    evidence = _synthetic_infrastructure_receipts(project.parent / "correction-evidence", monkeypatch)
+    preview = recovery.authorize(store, project, task, evidence, None)
+    recovery.authorize(store, project, task, evidence, preview["approval_digest"])
+    if checkpoint:
+        from stagemesh.autonomy.destructive_git import execute_preserved_cleanup
+        from stagemesh.git import GitWorkspace
+
+        claim = store.acquire_claim(task, "timeout-fixture")
+        successor = provider_operations.reserve_attempt(store, inputs, claim_id=claim, command=command)
+        record_dispatch_qualification(store, successor, adapter=adapter, capability="code", launch_cwd=worktree)
+        provider_operations.bind_process(store, successor, pid=4322, boot_id="synthetic",
+                                          executable=sys.executable, process_create_time=time.time())
+        provider_operations.finish_attempt(store, successor, ExecutionStatus.FAILED, result="provider_timeout")
+        target = worktree / "generated/ts.test.js"
+        target.parent.mkdir(exist_ok=True)
+        target.write_text("// partial fixture\n", encoding="utf-8")
+        cleanup = execute_preserved_cleanup(store, project, task, worktree, inputs.baseline_sha,
+            "discard a failed provider's partial edits only after preserving them")
+        assert cleanup.completed and cleanup.preserved_ref
+        sha = GitWorkspace(project).run("rev-parse", cleanup.preserved_ref).stdout.strip()
+        store.release_claim(claim)
+        monkeypatch.setattr(recovery, "_checkpoint_runtime", lambda: "e" * 40)
+        args = (store, project, task, sha, 60, 20, "Finish the fixture in scope.")
+        preview = recovery.authorize_checkpoint(*args, None)
+        recovery.authorize_checkpoint(*args, preview["approval_digest"])
+
+
 @pytest.mark.parametrize(
-    ("executed_planning", "executed_implementation", "executed_review"),
-    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, True, True),
-     (True, True, True)],
+    ("executed_planning", "executed_implementation", "executed_review", "infrastructure_recovery"),
+    [(False, False, False, False), (True, False, False, False), (False, True, False, False),
+     (True, True, False, False), (False, True, True, False), (True, True, True, False),
+     (False, True, True, True), (False, True, True, "checkpoint")],
     ids=["seeded-planning", "executed-planning", "executed-implementation", "executed-planning-and-implementation",
-         "executed-implementation-and-review", "executed-full-lifecycle"],
+         "executed-implementation-and-review", "executed-full-lifecycle", "corrected-infrastructure-draft-only", "preserved-checkpoint-draft-only"],
 )
 def test_composed_objective_delivery_reopens_without_duplicate_effects(
-    tmp_path, monkeypatch, executed_planning, executed_implementation, executed_review,
+    tmp_path, monkeypatch, executed_planning, executed_implementation, executed_review, infrastructure_recovery,
 ):
     """Exercise staged synthetic provider processes with simulated hosting effects."""
     import json
@@ -764,6 +873,7 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
         config = {**governed, **config,
             "planning_gate": {**governed["planning_gate"], **config["planning_gate"]},
             "merging": {"mode": "pr_only", **config["merging"]}}
+    checkpoint = infrastructure_recovery == "checkpoint"
     implementation_command = (sys.executable, "-c", "pass # implement")
     if executed_implementation:
         script = tmp_path / "synthetic_implementation.py"
@@ -773,7 +883,8 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
             "assert 'generated/ts.test.js' in sys.stdin.read()\n"
             "target = Path('generated/ts.test.js')\n"
             "target.parent.mkdir(exist_ok=True)\n"
-            "target.write_text('// composed synthetic candidate\\n', encoding='utf-8')\n",
+            + ("assert target.read_text(encoding='utf-8') == '// partial fixture\\n'\n" if checkpoint else "")
+            + "target.write_text('// composed synthetic candidate\\n', encoding='utf-8')\n",
             encoding="utf-8",
         )
         implementation_command = (sys.executable, str(script))
@@ -864,9 +975,12 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
         _dispatch_receipt(store, implementer)
         command = command_snapshot(implementer.name, implementer.command)
         git = GitWorkspace(project)
+        if infrastructure_recovery:
+            _authorize_composed_infrastructure_recovery(project, task, store, inputs, implementer, command, monkeypatch, checkpoint=checkpoint)
+            reopen("infrastructure_recovery_approval")
         if executed_implementation:
             operation, candidate = _execute_composed_implementation(
-                project, task, store, inputs, implementer, command, monkeypatch,
+                project, task, store, inputs, implementer, command, monkeypatch, checkpoint=checkpoint,
             )
             assert git.run("show", f"{candidate}:generated/ts.test.js").stdout == "// composed synthetic candidate\n"
             assert git.run("rev-parse", f"{candidate}^").stdout.strip() == fixture.base
@@ -965,11 +1079,24 @@ def test_composed_objective_delivery_reopens_without_duplicate_effects(
         reopen("publication_policy")
         assert exact_delivery.prepare_publication(store, task, candidate, "main") == policy
         if executed_review:
-            _exercise_composed_publication(project, git, fixture.base, task, candidate, policy, transport, reopen, monkeypatch)
+            _exercise_composed_publication(project, git, fixture.base, task, candidate, policy, transport, reopen, monkeypatch,
+                                           draft=bool(infrastructure_recovery), checkpoint=checkpoint)
         else:
             record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
         reopen("publication")
         record_publication(store, task, "https://github.com/o/r/pull/236", candidate, "main", delivery_policy=policy)
+        if infrastructure_recovery:
+            assert operation.operation_digest != inputs.operation_digest and operation.attempt == 1
+            assert count("executions", "kind='IMPLEMENTATION' AND status='FAILED'") == (3 if checkpoint else 2)
+            assert count("executions", "kind='IMPLEMENTATION' AND status='SUCCEEDED'") == 1
+            assert count("evidence", "kind='VALIDATION'") == 1
+            assert count("evidence", "kind='REVIEW'") == 2
+            assert count("candidates", "task_id=?", (task,)) == 1
+            assert count("audit_events", "event_type='delivery.pr_published'") == 1
+            assert task_delivery(store, task).state == "PUBLISHED"
+            assert count("audit_events", "event_type=?", (PR_MERGED_OBSERVED,)) == 0
+            assert not transport.calls("PUT") and not transport.calls("PATCH")
+            return
         transport.app_id = 999
         assert not GitHubOutboundSync(store, GitHubClient("o", "r", transport)).reconcile_merged(task)
         assert count("audit_events", "event_type=?", (PR_MERGED_OBSERVED,)) == 0

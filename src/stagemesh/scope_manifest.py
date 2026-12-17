@@ -39,43 +39,73 @@ def read_scope_manifest(
     path: str,
 ) -> ScopeManifest:
     """Read one unchanged manifest blob and verify its operations against the base tree."""
-    if not _REVISION.fullmatch(authority_revision) or not _REVISION.fullmatch(base_revision):
-        raise ScopeManifestError("manifest revisions must be full lowercase Git object ids")
-    if not literal_path(path):
-        raise ScopeManifestError("manifest path must be a bounded literal project path")
-    git = GitWorkspace(project)
-    try:
-        if git.run(
-            "--no-replace-objects",
-            "merge-base",
-            "--is-ancestor",
-            authority_revision,
-            base_revision,
-            check=False,
-        ).returncode:
-            raise ScopeManifestError(
-                "manifest authority revision must be an ancestor of the workload base"
+    return ScopeManifestReader(project, base_revision).read(authority_revision, path)
+
+
+class ScopeManifestReader:
+    """Reuse proven ancestry and exact tree entries inside a single workload audit."""
+
+    def __init__(self, project: Path, base_revision: str, manifest_paths: tuple[str, ...] = ()) -> None:
+        if not _REVISION.fullmatch(base_revision):
+            raise ScopeManifestError("manifest revisions must be full lowercase Git object ids")
+        if not all(literal_path(path) for path in manifest_paths):
+            raise ScopeManifestError("manifest path must be a bounded literal project path")
+        self.git = GitWorkspace(project)
+        self.base_revision = base_revision
+        self._manifest_paths = tuple(sorted(set(manifest_paths)))
+        self._ancestors: set[str] = set()
+        self._tree_entries: dict[str, dict[str, tuple[str, str]]] = {}
+
+    def has_ancestor(self, revision: str) -> bool:
+        if not _REVISION.fullmatch(revision):
+            return False
+        if revision not in self._ancestors:
+            result = self.git.run(
+                "--no-replace-objects", "merge-base", "--is-ancestor", revision, self.base_revision,
+                check=False,
             )
-        authority = _tree_entry(git, authority_revision, path)
-        current = _tree_entry(git, base_revision, path)
-        if authority is None or authority[0] not in {"100644", "100755"}:
-            raise ScopeManifestError("scope manifest is missing from its authority revision")
-        if current != authority:
-            raise ScopeManifestError("scope manifest changed after its authority revision")
-        size = int(git.run("--no-replace-objects", "cat-file", "-s", authority[1]).stdout.strip())
-        if size > 64_000:
-            raise ScopeManifestError("scope manifest exceeds 64000 bytes")
-        source = git.run(
-            "--no-replace-objects", "cat-file", "blob", authority[1], encoding="utf-8"
-        ).stdout
-        manifest = parse_scope_manifest(source, authority[1])
-        if manifest.kind == "direct":
-            _verify_operations(git, base_revision, manifest.files)
-        return manifest
-    except (GitError, OSError, UnicodeDecodeError, ValueError) as exc:
-        if isinstance(exc, ScopeManifestError):
-            raise
-        raise ScopeManifestError("Git could not read the immutable scope manifest") from exc
+            if result.returncode:
+                return False
+            self._ancestors.add(revision)
+        return True
+
+    def _manifest_entry(self, revision: str, path: str) -> tuple[str, str] | None:
+        if path not in self._manifest_paths:
+            return _read_entries(self.git, revision, (path,)).get(path)
+        if revision not in self._tree_entries:
+            self._tree_entries[revision] = _read_entries(self.git, revision, self._manifest_paths)
+        return self._tree_entries[revision].get(path)
+
+    def read(self, authority_revision: str, path: str) -> ScopeManifest:
+        if not _REVISION.fullmatch(authority_revision):
+            raise ScopeManifestError("manifest revisions must be full lowercase Git object ids")
+        if not literal_path(path):
+            raise ScopeManifestError("manifest path must be a bounded literal project path")
+        try:
+            if not self.has_ancestor(authority_revision):
+                raise ScopeManifestError(
+                    "manifest authority revision must be an ancestor of the workload base"
+                )
+            authority = self._manifest_entry(authority_revision, path)
+            current = self._manifest_entry(self.base_revision, path)
+            if authority is None or authority[0] not in {"100644", "100755"}:
+                raise ScopeManifestError("scope manifest is missing from its authority revision")
+            if current != authority:
+                raise ScopeManifestError("scope manifest changed after its authority revision")
+            size = int(self.git.run("--no-replace-objects", "cat-file", "-s", authority[1]).stdout.strip())
+            if size > 64_000:
+                raise ScopeManifestError("scope manifest exceeds 64000 bytes")
+            source = self.git.run(
+                "--no-replace-objects", "cat-file", "blob", authority[1], encoding="utf-8"
+            ).stdout
+            manifest = parse_scope_manifest(source, authority[1])
+            if manifest.kind == "direct":
+                _verify_operations(self.git, self.base_revision, manifest.files)
+            return manifest
+        except (GitError, OSError, UnicodeDecodeError, ValueError) as exc:
+            if isinstance(exc, ScopeManifestError):
+                raise
+            raise ScopeManifestError("Git could not read the immutable scope manifest") from exc
 
 
 def parse_scope_manifest(source: str, blob_sha: str = "") -> ScopeManifest:
@@ -157,8 +187,9 @@ def _verify_operations(
     base_revision: str,
     entries: tuple[tuple[str, str], ...],
 ) -> None:
+    base_entries = _read_entries(git, base_revision, tuple(path for path, _ in entries))
     for path, operation in entries:
-        existing = _tree_entry(git, base_revision, path)
+        existing = base_entries.get(path)
         if operation == "create" and existing is not None:
             raise ScopeManifestError(
                 f"manifest create operation conflicts with the base tree: {path}"
@@ -171,24 +202,40 @@ def _verify_operations(
             )
 
 
-def _tree_entry(git: GitWorkspace, revision: str, path: str) -> tuple[str, str] | None:
-    line = git.run(
-        "--no-replace-objects",
-        "--literal-pathspecs",
-        "ls-tree",
-        "-z",
-        revision,
-        "--",
-        path,
+def _read_entries(
+    git: GitWorkspace, revision: str, paths: tuple[str, ...]
+) -> dict[str, tuple[str, str]]:
+    result: dict[str, tuple[str, str]] = {}
+    chunk: list[str] = []
+    size = 0
+    for path in paths:
+        # Keep literal pathspecs well below Windows' UTF-16 command line limit.
+        weight = 2 * len(path) + 4
+        if chunk and size + weight > 12_000:
+            result.update(_read_entry_batch(git, revision, chunk))
+            chunk = []
+            size = 0
+        chunk.append(path)
+        size += weight
+    if chunk:
+        result.update(_read_entry_batch(git, revision, chunk))
+    return result
+
+
+def _read_entry_batch(git: GitWorkspace, revision: str, paths: list[str]) -> dict[str, tuple[str, str]]:
+    output = git.run(
+        "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", revision, "--", *paths,
         encoding="utf-8",
-    ).stdout.rstrip("\0")
-    if not line:
-        return None
-    metadata, separator, name = line.partition("\t")
-    if not separator or name != path:
-        return None
-    mode, kind, oid = metadata.split()
-    return (mode, oid) if kind == "blob" else None
+    ).stdout
+    requested = set(paths)
+    entries: dict[str, tuple[str, str]] = {}
+    for line in output.split("\0"):
+        metadata, separator, name = line.partition("\t")
+        if separator and name in requested:
+            mode, kind, oid = metadata.split()
+            if kind == "blob":
+                entries[name] = (mode, oid)
+    return entries
 
 
 def _distinct_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:

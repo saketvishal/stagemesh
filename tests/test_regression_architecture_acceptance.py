@@ -595,7 +595,7 @@ def test_component_planner_fail_closed_boundaries_preserved() -> None:
 
 def test_catalog_completeness_and_canonical_bijection() -> None:
     """Each cataloged suite must be included in the canonical regression lanes."""
-    assert len(FILE_TIER_MAP) == 246
+    assert len(FILE_TIER_MAP) == 248
     assert FILE_TIER_MAP["tests/test_governance_profile.py"] is TestTier.INTEGRATION_PROCESS
     assert FILE_TIER_MAP["tests/test_workload_preflight.py"] is TestTier.INTEGRATION_PROCESS
 
@@ -845,8 +845,9 @@ def test_native_batch_planner_leaves_headroom_without_changing_coverage(monkeypa
 def test_windows_workload_preflight_cases_are_packed_separately():
     from stagemesh.regression_orchestrator import NATIVE_NODE_RUNTIME_SECONDS
 
-    nodeids = tuple(NATIVE_NODE_RUNTIME_SECONDS)
-    lane = Lane("native", TestTier.NATIVE_PLATFORM, False, ("tests/test_workload_preflight.py",), 600.0)
+    path = "tests/test_workload_preflight.py"
+    nodeids = tuple(target for target in NATIVE_NODE_RUNTIME_SECONDS if target.startswith(path + "::"))
+    lane = Lane("native", TestTier.NATIVE_PLATFORM, False, (path,), 600.0)
     orchestrator = RegressionOrchestrator(lanes=(lane,), jobs=1)
     orchestrator._canonical_nodeids = nodeids
     try:
@@ -855,7 +856,7 @@ def test_windows_workload_preflight_cases_are_packed_separately():
         orchestrator._pool_isolation.cleanup()
 
     assert [batch.files for batch in execution] == [(nodeid,) for nodeid in nodeids]
-    assert [batch.estimated_seconds for batch in execution] == list(NATIVE_NODE_RUNTIME_SECONDS.values())
+    assert [batch.estimated_seconds for batch in execution] == [NATIVE_NODE_RUNTIME_SECONDS[target] for target in nodeids]
 
 
 def test_collection_audit_rejects_duplicate_tier_union(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1255,3 +1256,268 @@ def test_long_windows_lane_preserves_exact_selection(tmp_path, monkeypatch):
             assert result.passed and result.passed_count == 1
         finally:
             orchestrator._pool_isolation.cleanup()
+
+
+def test_deterministic_disjoint_sharding_preserves_exact_union() -> None:
+    """Deterministic shard partitioning must produce a repeatable, disjoint exact union of lanes."""
+    from stagemesh.regression_orchestrator import partition_lanes_into_shards
+
+    lanes = tuple(
+        Lane(
+            lane_id=f"native-batch-{i:02d}",
+            tier=TestTier.NATIVE_PLATFORM,
+            parallel_safe=False,
+            files=(f"tests/test_f{i}.py::test_a", f"tests/test_f{i}.py::test_b"),
+            timeout_seconds=600.0,
+            estimated_seconds=float(100 - i * 10),
+        )
+        for i in range(1, 10)
+    )
+    for n_shards in (1, 2, 3, 4):
+        first = partition_lanes_into_shards(lanes, n_shards)
+        second = partition_lanes_into_shards(lanes, n_shards)
+        assert first == second
+        assert len(first) == n_shards
+        all_ids = [lane.lane_id for shard in first for lane in shard]
+        assert len(all_ids) == len(lanes)
+        assert Counter(all_ids) == Counter(lane.lane_id for lane in lanes)
+        all_files = [f for shard in first for lane in shard for f in lane.files]
+        assert len(all_files) == len(set(all_files)) == 2 * len(lanes)
+
+    with pytest.raises(ValueError, match="shard_count must be >= 1"):
+        partition_lanes_into_shards(lanes, 0)
+
+    # Weight is the collected nodeid count, not the time estimate: the 5-nodeid lane is isolated,
+    # and a zero-nodeid lane carries no weight, so it never displaces a real lane.
+    def make(lane_id: str, count: int, estimate: float) -> Lane:
+        return Lane(
+            lane_id=lane_id,
+            tier=TestTier.NATIVE_PLATFORM,
+            parallel_safe=False,
+            files=tuple(f"tests/t_{lane_id}.py::t{n}" for n in range(count)),
+            timeout_seconds=600.0,
+            estimated_seconds=estimate,
+        )
+
+    weighted = (make("big", 5, 1.0), make("s1", 2, 900.0), make("s2", 2, 900.0), make("s3", 1, 900.0), make("empty", 0, 900.0))
+    shards = partition_lanes_into_shards(weighted, 2)
+    assert [sum(len(lane.files) for lane in shard) for shard in shards] == [5, 5]
+    assert {"big"} == {lane.lane_id for lane in shards[0]} - {"empty"} or {"big"} == {lane.lane_id for lane in shards[1]} - {"empty"}
+    assert partition_lanes_into_shards(weighted, 2) == shards
+
+
+def test_sharded_regression_execution_and_fail_closed_verification(tmp_path: Path) -> None:
+    """End-to-end 3-shard RegressionOrchestrator run verifies exact merged coverage and fails closed
+    on missing, failed, interrupted, duplicate, cross-head, dropped-test, or duplicated-test shards."""
+    import hashlib
+
+    from stagemesh.regression_orchestrator import verify_and_merge_shard_reports
+
+    test_files: list[Path] = []
+    all_nodeids: list[str] = []
+    lanes: list[Lane] = []
+    for idx in range(1, 4):
+        fp = tmp_path / f"test_shard_case_{idx}.py"
+        fp.write_text(
+            f"def test_case_{idx}_a():\n    assert True\n"
+            f"def test_case_{idx}_b():\n    assert True\n",
+            encoding="utf-8",
+        )
+        test_files.append(fp)
+        n_a = f"{fp}::test_case_{idx}_a"
+        n_b = f"{fp}::test_case_{idx}_b"
+        all_nodeids.extend([n_a, n_b])
+        lanes.append(
+            Lane(
+                lane_id=f"native-batch-{idx:02d}",
+                tier=TestTier.NATIVE_PLATFORM,
+                parallel_safe=False,
+                files=(n_a, n_b),
+                timeout_seconds=60.0,
+                estimated_seconds=10.0 * idx,
+            )
+        )
+    # Deliberately use reverse-sorted collection order so canonical_sha256 != sorted SHA-256
+    unsorted_nodeids = list(reversed(all_nodeids))
+    canonical_sha = hashlib.sha256("\n".join(unsorted_nodeids).encode("utf-8")).hexdigest()
+    collection_stub = {
+        "canonical_count": len(unsorted_nodeids),
+        "canonical_sha256": canonical_sha,
+        "canonical_nodeids": unsorted_nodeids,
+        "file_counts": {str(fp): 2 for fp in test_files},
+    }
+
+    report_paths: list[Path] = []
+    journal_paths: list[Path] = []
+    for shard_idx in (1, 2, 3):
+        rep = tmp_path / f"shard-{shard_idx}-report.json"
+        jrn = tmp_path / f"shard-{shard_idx}-journal.jsonl"
+        orch = RegressionOrchestrator(
+            lanes=tuple(lanes),
+            jobs=1,
+            repo_root=tmp_path,
+            journal_path=jrn,
+            report_path=rep,
+            shard_index=shard_idx,
+            shard_count=3,
+        )
+        orch._audit_collection = lambda c=collection_stub: c  # type: ignore[method-assign]
+        orch._build_execution_lanes = lambda ls=tuple(lanes): ls  # type: ignore[method-assign]
+        assert orch.run() == 0
+        report_paths.append(rep)
+        journal_paths.append(jrn)
+
+    # Happy path: exact 3/3 verification and merge
+    merged_rep = tmp_path / "merged-report.json"
+    merged_jrn = tmp_path / "merged-journal.jsonl"
+    merged = verify_and_merge_shard_reports(
+        report_paths,
+        expected_shards=3,
+        journal_paths=journal_paths,
+        merged_report_path=merged_rep,
+        merged_journal_path=merged_jrn,
+    )
+    assert merged["verdict"] == "PASSED"
+    assert merged["coverage"]["matches"] is True
+    assert merged["coverage"]["accounted_nodeids"] == 6
+    assert merged["aggregate_counts"]["passed"] == 6
+    assert merged["aggregate_counts"]["failed"] == 0
+    assert merged_rep.is_file() and merged_jrn.is_file()
+
+    # Fail-closed 1: missing shard report
+    with pytest.raises(ValueError, match="expected 3 shard report"):
+        verify_and_merge_shard_reports(report_paths[:2], expected_shards=3)
+
+    # Fail-closed 2: duplicate shard index
+    with pytest.raises(ValueError, match="duplicate shard index"):
+        verify_and_merge_shard_reports([report_paths[0], report_paths[0], report_paths[2]], expected_shards=3)
+
+    # Fail-closed 3: failed shard
+    bad_failed = tmp_path / "bad-failed.json"
+    d1 = json.loads(report_paths[0].read_text(encoding="utf-8"))
+    d1["verdict"] = "FAILED"
+    d1["failed_lanes"] = 1
+    bad_failed.write_text(json.dumps(d1), encoding="utf-8")
+    with pytest.raises(ValueError, match="did not pass"):
+        verify_and_merge_shard_reports([bad_failed, report_paths[1], report_paths[2]], expected_shards=3)
+
+    # Fail-closed 4: interrupted/cancelled shard
+    bad_interrupted = tmp_path / "bad-interrupted.json"
+    d_int = json.loads(report_paths[1].read_text(encoding="utf-8"))
+    d_int["verdict"] = "INTERRUPTED"
+    bad_interrupted.write_text(json.dumps(d_int), encoding="utf-8")
+    with pytest.raises(ValueError, match="did not pass"):
+        verify_and_merge_shard_reports([report_paths[0], bad_interrupted, report_paths[2]], expected_shards=3)
+
+    # Fail-closed 5: cross-head commit_sha mismatch (never mix evidence across heads)
+    bad_head = tmp_path / "bad-head.json"
+    d_head = json.loads(report_paths[2].read_text(encoding="utf-8"))
+    d_head["identity"]["commit_sha"] = "deadbeef" * 5
+    bad_head.write_text(json.dumps(d_head), encoding="utf-8")
+    with pytest.raises(ValueError, match="identity mismatch on commit_sha"):
+        verify_and_merge_shard_reports([report_paths[0], report_paths[1], bad_head], expected_shards=3)
+
+    # Fail-closed 6: dropped test nodeid across shards
+    bad_drop = tmp_path / "bad-drop.json"
+    d_drop = json.loads(report_paths[0].read_text(encoding="utf-8"))
+    d_drop["shard"]["shard_nodeids"] = d_drop["shard"]["shard_nodeids"][:1]
+    d_drop["shard"]["shard_nodeids_sha256"] = hashlib.sha256(
+        "\n".join(sorted(d_drop["shard"]["shard_nodeids"])).encode("utf-8")
+    ).hexdigest()
+    bad_drop.write_text(json.dumps(d_drop), encoding="utf-8")
+    with pytest.raises(ValueError, match="merged shard nodeid count"):
+        verify_and_merge_shard_reports([bad_drop, report_paths[1], report_paths[2]], expected_shards=3)
+
+    # Fail-closed 7: duplicated test nodeid across shards
+    bad_dup = tmp_path / "bad-dup.json"
+    d_dup = json.loads(report_paths[1].read_text(encoding="utf-8"))
+    d0 = json.loads(report_paths[0].read_text(encoding="utf-8"))
+    d_dup["shard"]["shard_nodeids"] = list(d0["shard"]["shard_nodeids"])
+    d_dup["shard"]["shard_nodeids_sha256"] = d0["shard"]["shard_nodeids_sha256"]
+    bad_dup.write_text(json.dumps(d_dup), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate nodeid across shards"):
+        verify_and_merge_shard_reports([report_paths[0], bad_dup, report_paths[2]], expected_shards=3)
+
+    # Fail-closed 8: blank expected_head_sha or blank expected_ci_head_sha rejected
+    with pytest.raises(ValueError, match="expected_head_sha must be a non-empty SHA"):
+        verify_and_merge_shard_reports(report_paths, expected_shards=3, expected_head_sha="")
+    with pytest.raises(ValueError, match="expected_ci_head_sha"):
+        verify_and_merge_shard_reports(report_paths, expected_shards=3, expected_head_sha="a" * 40)
+
+    # Fail-closed 9: empty or missing shard journals rejected
+    with pytest.raises(ValueError, match="expected 3 shard journal"):
+        verify_and_merge_shard_reports(report_paths, expected_shards=3, journal_paths=[])
+    with pytest.raises(ValueError, match="expected 3 shard journal"):
+        verify_and_merge_shard_reports(
+            report_paths, expected_shards=3, merged_journal_path=tmp_path / "merged-empty.jsonl"
+        )
+    with pytest.raises(ValueError, match="missing or empty shard journal"):
+        verify_and_merge_shard_reports(
+            report_paths, expected_shards=3, journal_paths=[journal_paths[0], tmp_path / "missing.jsonl", journal_paths[2]]
+        )
+
+    # Fail-closed 10: malformed execution_plan entry rejected
+    bad_plan = tmp_path / "bad-plan.json"
+    d_plan = json.loads(report_paths[0].read_text(encoding="utf-8"))
+    d_plan["execution_plan"].append(None)
+    bad_plan.write_text(json.dumps(d_plan), encoding="utf-8")
+    with pytest.raises(ValueError, match="execution_plan contains non-object entry"):
+        verify_and_merge_shard_reports([bad_plan, report_paths[1], report_paths[2]], expected_shards=3)
+
+    # Fail-closed 11: resuming shard 1 journal as shard 2 must fail closed
+    orch_mismatch = RegressionOrchestrator(
+        lanes=tuple(lanes),
+        jobs=1,
+        repo_root=tmp_path,
+        journal_path=journal_paths[0],
+        resume=True,
+        shard_index=2,
+        shard_count=3,
+    )
+    orch_mismatch._audit_collection = lambda c=collection_stub: c  # type: ignore[method-assign]
+    orch_mismatch._build_execution_lanes = lambda ls=tuple(lanes): ls  # type: ignore[method-assign]
+    assert orch_mismatch.run() == 2
+
+
+def test_windows_shards_balance_measured_lanes_before_node_count():
+    from stagemesh.regression_orchestrator import partition_lanes_into_shards
+
+    lanes = tuple(
+        Lane(name, TestTier.NATIVE_PLATFORM, False, tuple(f"{name}:{i}" for i in range(count)), 600, seconds)
+        for name, count, seconds in (("slow-a", 1, 290), ("slow-b", 1, 270), ("large", 120, 30), ("small", 2, 15))
+    )
+    shards = partition_lanes_into_shards(lanes, 2, balance_by_duration=True)
+    assert [sum(lane.estimated_seconds for lane in shard) for shard in shards] == [305, 300]
+    assert Counter(lane.lane_id for shard in shards for lane in shard) == Counter(lane.lane_id for lane in lanes)
+    assert all(not lane.parallel_safe and lane.timeout_seconds == 600 for shard in shards for lane in shard)
+
+
+def test_windows_profile_uses_hosted_sample_weights_without_losing_new_cases(monkeypatch):
+    from stagemesh.regression_orchestrator import (
+        FILE_RUNTIME_SECONDS,
+        WINDOWS_ESSENTIAL_FILE_TIMINGS,
+        partition_lanes_into_shards,
+    )
+
+    hot, slow, new = "tests/test_hot.py", "tests/test_slow.py", "tests/test_new.py"
+    nodeids = tuple(f"{hot}::test_{index}" for index in range(21)) + (
+        f"{slow}::test_case", f"{new}::test_case",
+    )
+    baseline = Lane("native", TestTier.NATIVE_PLATFORM, False, (hot, slow, new), 600)
+    monkeypatch.setitem(WINDOWS_ESSENTIAL_FILE_TIMINGS, hot, (20, 160.0))
+    monkeypatch.setitem(WINDOWS_ESSENTIAL_FILE_TIMINGS, slow, (1, 87.0))
+    monkeypatch.setitem(FILE_RUNTIME_SECONDS, slow, 600.0)
+    orch = RegressionOrchestrator(lanes=(baseline,), jobs=1, selected_tiers=WINDOWS_ESSENTIAL_TIERS)
+    orch._canonical_nodeids = nodeids
+    orch._classified_nodeids = dict.fromkeys(nodeids, TestTier.NATIVE_PLATFORM)
+    try:
+        lanes = orch._build_execution_lanes()
+    finally:
+        orch._pool_isolation.cleanup()
+
+    shards = partition_lanes_into_shards(lanes, 3, balance_by_duration=True)
+    assert Counter(target for shard in shards for lane in shard for target in lane.files) == Counter(nodeids)
+    assert sum(lane.estimated_seconds for lane in lanes) == 21 * 8.0 + 87.0 + 1.0
+    assert len(lanes) == 3
+    assert max(lane.estimated_seconds for lane in lanes) <= 95.0
+    assert all(not lane.parallel_safe and lane.timeout_seconds == 600.0 for lane in lanes)

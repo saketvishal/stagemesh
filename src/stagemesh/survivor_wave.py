@@ -502,6 +502,7 @@ def run_wave(
     admission_problem: Callable[[], str | None] | None = None,
     ci_mode: str = "immediate",
     batch_ci: bool = False,
+    draft_only: bool = False,
 ) -> WaveReport:
     """Dispatch bounded task runs; windows may reserve separate verification capacity.
 
@@ -653,7 +654,7 @@ def run_wave(
 
     from .validation_slot import set_window_deadline
 
-    set_window_deadline(deadline, clock=clock)
+    set_window_deadline(deadline, clock=clock, draft_only=draft_only)
     worker_limit = max(1, concurrency) + (verification_concurrency or 0)
     pool_cm = ThreadPoolExecutor(max_workers=worker_limit)
     pool = pool_cm.__enter__()
@@ -1129,7 +1130,7 @@ def subprocess_task_runner(
         if providers:
             argv += ["--providers", ",".join(providers)]
         from .provider_authorization import UNATTENDED_ENV
-        from .validation_slot import window_deadline_for_subprocess
+        from .validation_slot import draft_only_window_deadline, window_deadline_for_subprocess
 
         env = os.environ.copy()
         if unattended:
@@ -1137,6 +1138,10 @@ def subprocess_task_runner(
         window_deadline = window_deadline_for_subprocess()
         if window_deadline is not None:
             env["STAGEMESH_WINDOW_DEADLINE"] = repr(float(window_deadline))
+            if draft_only_window_deadline() is not None:
+                env["STAGEMESH_WINDOW_DRAFT_ONLY"] = "1"
+            else:
+                env.pop("STAGEMESH_WINDOW_DRAFT_ONLY", None)
         proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
         try:
             data = json.loads(proc.stdout)
@@ -1195,7 +1200,8 @@ def _pr_matches_destination(pr: dict, branch: str, repository: str | None) -> bo
     return True
 
 
-def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], float] = time.time) -> Callable[[TaskRecord], str]:
+def git_gh_pr_opener(project: Path, base: str = "main", *, draft: bool = False,
+                     clock: Callable[[], float] = time.time) -> Callable[[TaskRecord], str]:
     """Push the task's integrated head to a branch and open a PR for it. Never force-pushes and never merges.
 
     The branch points at the candidate that was integrated, so it also carries the commits integrated before it (stacked); merge
@@ -1215,7 +1221,14 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
                 not_started("deadline_before_spawn")
             raise RuntimeError("window deadline reached before PR publication command")
         try:
-            proc = subprocess.run(argv, cwd=project, capture_output=True, text=True, check=False, timeout=remaining)
+            if draft and argv[0] == "gh":
+                from .config import load_config
+                token = load_config(project, detect_remote=False).github.token
+                environment = dict(os.environ, GH_TOKEN=token) if token else None
+                proc = subprocess.run(argv, cwd=project, capture_output=True, text=True, check=False,
+                                      timeout=remaining, env=environment)
+            else:
+                proc = subprocess.run(argv, cwd=project, capture_output=True, text=True, check=False, timeout=remaining)
         except FileNotFoundError:
             if not_started is not None:
                 not_started("executable_not_found")
@@ -1262,6 +1275,10 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
                 raise RuntimeError("pr_creation_authority_changed")
             if current_repository is None:
                 raise RuntimeError("pr_creation_repository_missing")
+            from .provider_infrastructure_recovery import checkpoint_requires_draft
+
+            if not draft and checkpoint_requires_draft(delivery_store, record.task_id):
+                raise RuntimeError("checkpoint_delivery_requires_draft")
             policy = exact_delivery.prepare_publication(
                 delivery_store, record.task_id, str(record.integrated_candidate), base, project,
             )
@@ -1270,6 +1287,8 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
                         "policy_digest": exact_delivery.digest(policy) if policy is not None else None}
             if branch is not None:
                 identity["head_ref"] = branch
+            if draft:
+                identity["draft"] = True
             if reserve:
                 return reserve_pr_creation(delivery_store, identity)
             return reserved_pr_branch(delivery_store, identity)
@@ -1279,8 +1298,11 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
     def lookup(branch: str, repo_args: tuple[str, ...]) -> list[dict]:
         from .exact_delivery import _unique_object
 
+        fields = "url,state,headRefOid,baseRefName,headRefName,isCrossRepository"
+        if draft:
+            fields += ",isDraft"
         values = json.loads(run("gh", "pr", "list", *repo_args, "--state", "all", "--head", branch,
-                                "--json", "url,state,headRefOid,baseRefName,headRefName,isCrossRepository"),
+                                "--json", fields),
                             object_pairs_hook=_unique_object)
         if not isinstance(values, list) or any(not isinstance(pr, dict) for pr in values):
             raise RuntimeError("PR lookup returned invalid metadata; publication was not repeated")
@@ -1290,6 +1312,8 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
         if len(prior) != 1 or prior[0].get("state") not in {"OPEN", "MERGED"}:
             raise RuntimeError("existing task PR is missing, closed or ambiguous; publication was not repeated")
         pr = prior[0]
+        if draft and (pr.get("state") != "OPEN" or pr.get("isDraft") is not True):
+            raise RuntimeError("existing task PR is not a hosted draft; publication was not repeated")
         if pr.get("headRefOid") != sha or pr.get("baseRefName") != base:
             raise RuntimeError("existing task PR head or base differs from the verified candidate")
         if not _pr_matches_destination(pr, branch, repository):
@@ -1388,7 +1412,8 @@ def git_gh_pr_opener(project: Path, base: str = "main", *, clock: Callable[[], f
             finally:
                 delivery_store.close()
 
-        created_url = execute("gh", "pr", "create", *repo_args, "--base", base, "--head", branch,
+        draft_args = ("--draft",) if draft else ()
+        created_url = execute("gh", "pr", "create", *repo_args, *draft_args, "--base", base, "--head", branch,
                               "--title", f"{record.title} (task {record.task_id})", "--body", body,
                               not_started=record_no_start).stdout.strip()
         url = exact_existing(lookup(branch, repo_args), branch, sha, target_repository)

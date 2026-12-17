@@ -164,8 +164,11 @@ class WindowOptions:
     follow_up: bool = False
     follow_up_interval_seconds: int = 600
     follow_up_ttl_seconds: int = 86400
+    draft_prs: bool = False
 
     def __post_init__(self) -> None:
+        if self.draft_prs and (self.integration_mode != INTEGRATION_PR or not self.open_prs or self.auto_merge_ff):
+            raise ValueError("draft pull requests require PR publication without automatic merging")
         if self.ci_mode == "batch":
             self.batch_ci = True
         elif self.batch_ci:
@@ -315,6 +318,7 @@ class WindowReport:
                 "providers": list(self.options.providers),
                 "integration_mode": self.options.integration_mode,
                 "open_prs": self.options.open_prs,
+                "draft_prs": self.options.draft_prs,
                 "strict_live": self.options.strict_live,
                 "auto_merge_ff": self.options.auto_merge_ff,
                 "ci_mode": self.options.ci_mode,
@@ -710,6 +714,7 @@ def _window_provider_pool(config: StageMeshConfig, *, strict_live: bool) -> Prov
         cooldown_seconds=config.provider_failure_cooldown_seconds, policy=config.provider_selection_policy,
         weights=config.provider_weights, priorities=priorities, require_live_acceptance=True,
         block_unproven=strict_live, live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
+        allow_same_provider_model_independence=config.allow_same_provider_model_independence,
     )
 
 
@@ -1337,6 +1342,8 @@ def _resume_argv(options: WindowOptions) -> list[str]:
         argv.extend(("--label", options.required_label))
     if not options.open_prs:
         argv.append("--no-pr")
+    if options.draft_prs:
+        argv.append("--draft-pr")
     if not options.advance_baselines:
         argv.append("--no-advance-baselines")
     if options.strict_live:
@@ -1868,6 +1875,7 @@ def run_window(
                 admission_problem=admission_problem,
                 ci_mode=options.ci_mode,
                 batch_ci=options.batch_ci,
+                draft_only=options.draft_prs,
             )
             attempted.update(fresh)
             report.selected.extend(task_id for task_id in batch if task_id not in report.selected)

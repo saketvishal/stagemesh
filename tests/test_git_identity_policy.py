@@ -360,6 +360,19 @@ def test_provider_environment_removes_desktop_bridges_and_is_headless() -> None:
     assert env["NO_COLOR"] == "1"
 
 
+def test_provider_environment_excludes_coordinator_github_credentials() -> None:
+    from stagemesh.git_identity import provider_environment
+
+    private_keys = ("stagemesh_github_token", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+    configured = dict.fromkeys(private_keys, "synthetic-coordinator-secret")
+    configured["PROVIDER_SESSION_MARKER"] = "existing-sign-in"
+    for provider in ("grok", "claude", "codex", "agy"):
+        child = provider_environment(base=configured, provider_name=provider)
+        assert all(key not in child for key in private_keys)
+        assert child["PROVIDER_SESSION_MARKER"] == "existing-sign-in"
+    assert configured["stagemesh_github_token"] == "synthetic-coordinator-secret"
+
+
 def test_grok_provider_environment_disables_unattached_agent_home_capabilities() -> None:
     from stagemesh.git_identity import provider_environment
 

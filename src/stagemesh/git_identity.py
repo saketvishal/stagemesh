@@ -40,6 +40,9 @@ _EMAIL_IN_TRAILER = re.compile(r"<(?P<email>[^<>]*)>")
 # as file:// browser tabs.  Authentication/configuration variables such as
 # CODEX_HOME remain available; only live session integration is removed.
 _PROVIDER_DESKTOP_ENV_PREFIXES = ("BROWSER_USE_ACCESS_", "CODEX_APP_")
+_COORDINATOR_GITHUB_CREDENTIALS = frozenset({
+    "STAGEMESH_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+})
 _PROVIDER_DESKTOP_ENV_NAMES = frozenset(
     {
         "BROWSER",
@@ -329,7 +332,8 @@ def provider_environment(
     to the provider's own git configuration."""
     env = dict(os.environ if base is None else base)
     for key in tuple(env):
-        if key in _PROVIDER_DESKTOP_ENV_NAMES or key.startswith(_PROVIDER_DESKTOP_ENV_PREFIXES):
+        if (key.upper() in _COORDINATOR_GITHUB_CREDENTIALS
+                or key in _PROVIDER_DESKTOP_ENV_NAMES or key.startswith(_PROVIDER_DESKTOP_ENV_PREFIXES)):
             env.pop(key, None)
     if provider_name and provider_name.casefold() == "grok":
         # Grok imports Claude, Codex and Cursor user capabilities by default.

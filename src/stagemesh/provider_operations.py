@@ -93,6 +93,7 @@ class DispatchIntent:
     intent_digest: str
     execution_id: str
     attempt: int
+    checkpoint: JsonObject | None = None
 
 
 def _unique(pairs: list[tuple[str, object]]) -> JsonObject:
@@ -128,7 +129,7 @@ def _history(store: Store) -> list[JsonObject]:
     chains: dict[str, str] = {}
     intents: dict[str, list[JsonObject]] = {}
     executions: set[str] = set()
-    for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (EVENT,)):
+    for row in store.conn.execute('SELECT rowid,payload FROM audit_events WHERE event_type=? ORDER BY rowid', (EVENT,)):
         try:
             value = json.loads(row['payload'], object_pairs_hook=_unique)
             if not isinstance(value, dict) or value.get('event') not in _FIELDS:
@@ -143,7 +144,7 @@ def _history(store: Store) -> list[JsonObject]:
             if value['previous_digest'] != chains.get(key):
                 raise ValueError('chain')
             if value['event'] == 'intent':
-                _validate_replacement(store, value, intents.get(key, []), records)
+                _validate_replacement(store, value, intents.get(key, []), records, rowid=int(row['rowid']))
                 _validate_intent(store, value, intents.get(key, []), executions)
                 intents.setdefault(key, []).append(value)
                 executions.add(value['execution_id'])
@@ -162,18 +163,22 @@ def _history(store: Store) -> list[JsonObject]:
     return records
 
 
-def _validate_replacement(store: Store, value: JsonObject, previous: list[JsonObject], records: list[JsonObject]) -> None:
+def _validate_replacement(
+    store: Store, value: JsonObject, previous: list[JsonObject], records: list[JsonObject], *, rowid: int,
+) -> None:
     if previous:
-        if _consumed_attempts(previous, records) >= 2:
+        if (len(previous) >= 1 if _infrastructure_recovery(store, _input(value['inputs'])) else _consumed_attempts(previous, records) >= 2):
             raise ValueError('operation budget exceeded')
         terminal = [r for r in records if r['event'] == 'terminal' and r['intent_digest'] == previous[-1]['digest']]
         if len(terminal) != 1 or terminal[0]['status'] not in (ExecutionStatus.FAILED, 'NOT_STARTED') or value['candidate_ids'] != previous[-1]['candidate_ids'] or terminal[0]['candidate_sha'] != _input(previous[-1]['inputs']).candidate_sha:
             raise ValueError('unproven replacement')
     current = _input(value['inputs'])
     if current.authorization_digest is not None:
-        _validate_authorized_transition(store, value, records)
-    elif any(r['event'] == 'intent' and _input(r['inputs']).scope == current.scope and r['operation_digest'] != value['operation_digest'] for r in records):
-        raise OperationRefusal('operation_input_authorization_required')
+        _validate_authorized_transition(store, value, records, rowid=rowid)
+    else:
+        latest = next((r for r in reversed(records) if r['event'] == 'intent' and _input(r['inputs']).scope == current.scope), None)
+        if latest is not None and latest['operation_digest'] != value['operation_digest']:
+            _require_baseline_restart(store, current, latest, records, upper_rowid=rowid)
 
 
 def _validate_intent(store: Store, value: JsonObject, previous: list[JsonObject], executions: set[str]) -> None:
@@ -300,14 +305,18 @@ def _append(store: Store, event: str, task: str, operation: str, history: list[J
     return value
 
 
-def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | None, command: JsonObject) -> DispatchIntent:
+def reserve_attempt(
+    store: Store, inputs: OperationInputs, *, claim_id: str | None, command: JsonObject,
+    checkpoint_window_at: float | None = None, provider_hard_seconds: float | None = None,
+) -> DispatchIntent:
     inputs.validate()
     if not _valid_command(command):
         raise OperationRefusal('operation_command_invalid')
     with store.conn.atomic():
         history = _history(store)
         _validate_claim(store, claim_id, inputs.task_id, active=True)
-        inputs = _repair_inputs(store, inputs, claim_id, history)
+        inputs = _repair_inputs(store, inputs, claim_id, history, command=command,
+                                checkpoint_window_at=checkpoint_window_at, provider_hard_seconds=provider_hard_seconds)
         if inputs.role == 'CHALLENGER' and inputs.challenge_digest is not None:
             from .provider_planning_operations import validate_legacy_dispatch
             validate_legacy_dispatch(store, inputs, command)
@@ -316,6 +325,8 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         intents = [r for r in history if r['event'] == 'intent']
         same_scope = [r for r in intents if r['operation_digest'] == inputs.operation_digest]
         candidates = sorted(row[0] for row in store.conn.execute('SELECT id FROM candidates WHERE task_id=?', (inputs.task_id,)))
+        infrastructure_recovery = _infrastructure_recovery(store, inputs)
+        checkpoint = _checkpoint_dispatch(store, inputs)
         if same_scope:
             previous = same_scope[-1]
             if candidates != previous['candidate_ids']:
@@ -327,7 +338,7 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
                 raise OperationRefusal('operation_candidate_recorded')
             if terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
                 raise OperationRefusal('operation_completed')
-            if _consumed_attempts(same_scope, history) >= 2:
+            if infrastructure_recovery or checkpoint is not None or _consumed_attempts(same_scope, history) >= 2:
                 raise OperationRefusal('operation_exhausted')
         _require_selected_actor_approval(store, inputs, command)
         execution_id = store.start_execution(task_id=inputs.task_id, claim_id=claim_id,
@@ -336,8 +347,11 @@ def reserve_attempt(store: Store, inputs: OperationInputs, *, claim_id: str | No
         value = _append(store, 'intent', inputs.task_id, inputs.operation_digest, history,
                         inputs=asdict(inputs), attempt=len(same_scope) + 1, execution_id=execution_id,
                         claim_id=claim_id, command=command, candidate_ids=candidates)
+        if infrastructure_recovery or checkpoint is not None:
+            rowid = int(store.conn.execute('SELECT last_insert_rowid()').fetchone()[0])
+            _validate_replacement(store, value, same_scope, history, rowid=rowid)
         _validate_intent(store, value, same_scope, {str(r['execution_id']) for r in intents})
-        return DispatchIntent(inputs.operation_digest, str(value['digest']), execution_id, len(same_scope) + 1)
+        return DispatchIntent(inputs.operation_digest, str(value['digest']), execution_id, len(same_scope) + 1, checkpoint)
 
 
 def _intent(history: list[JsonObject], receipt: DispatchIntent) -> JsonObject:
@@ -431,6 +445,10 @@ def _current_delivery_inputs(store: Store, project: object, task: str, role: str
     plan, challenge, approval = _implementation_planning(store, project, task, str(baseline), str(bound.digest),
         boundary='task_pickup')  # Collect authority; reservation verifies the actual selected actor.
     candidate = store.latest_candidate(task)
+    if candidate is not None:
+        from .recovery import _candidate_superseded
+        if _candidate_superseded(store, task, str(candidate['sha'])):
+            candidate = None
     result = OperationInputs(task, f'{config.github.owner}/{config.github.repo}'.casefold(), str(baseline), str(bound.digest),
         None if workload is None else _digest({'task_id': task, **workload}), role,
         None if candidate is None else str(candidate['sha']), plan, challenge, approval)
@@ -570,7 +588,104 @@ def _raw_inputs(inputs: OperationInputs) -> JsonObject:
     return asdict(replace(inputs, authorization_digest=None))
 
 
-def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, history: list[JsonObject]) -> OperationInputs:
+
+def _restart_events(store: Store, task_id: str, event: str, after: int, before: int | None):
+    return store.conn.execute(
+        "SELECT rowid,payload FROM audit_events WHERE event_type=? AND rowid>? "
+        "AND (? IS NULL OR rowid<?) "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+        "ORDER BY rowid",
+        (event, after, before, before, task_id),
+    )
+
+
+def _restart_baseline(
+    store: Store, current: OperationInputs, previous: OperationInputs, terminal_candidate: object,
+    after: int, before: int | None,
+) -> int:
+    baseline = previous.baseline_sha
+    selected = None
+    for row in _restart_events(store, current.task_id, 'task.baseline_advanced', after, before):
+        event = json.loads(row['payload'], object_pairs_hook=_unique)
+        superseded = event.get('superseded_candidates')
+        prior_candidates = (previous.candidate_sha, terminal_candidate) if selected is None else ()
+        if (event.get('operator_action') != 'ADVANCE_BASELINE' or event.get('worktree_reset') is not True
+                or event.get('old_baseline') != baseline or not _hex(event.get('new_baseline'), (40, 64))
+                or event['new_baseline'] == baseline or not isinstance(superseded, list)
+                or any(sha is not None and sha not in superseded for sha in prior_candidates)
+                or (current.candidate_sha is not None and current.candidate_sha in superseded)):
+            raise OperationRefusal('operation_input_authorization_required')
+        baseline = str(event['new_baseline'])
+        selected = int(row['rowid'])
+    if selected is None or baseline != current.baseline_sha:
+        raise OperationRefusal('operation_input_authorization_required')
+    return selected
+
+
+def _restart_candidate_proven(store: Store, current: OperationInputs, records: list[JsonObject]) -> bool:
+    if current.role == 'IMPLEMENT':
+        return current.candidate_sha is None
+    if current.candidate_sha is None:
+        return False
+    candidate = store.conn.execute(
+        'SELECT durable_handoff FROM candidates WHERE task_id=? AND sha=?',
+        (current.task_id, current.candidate_sha),
+    ).fetchone()
+    if candidate is None or candidate['durable_handoff'] != 1:
+        return False
+    implementation = next(
+        (r for r in reversed(records) if r['event'] == 'intent'
+         and _input(r['inputs']).scope == (current.task_id, 'IMPLEMENT')), None,
+    )
+    if implementation is None:
+        return False
+    inputs = _input(implementation['inputs'])
+    if _raw_inputs(inputs) != _raw_inputs(replace(current, role='IMPLEMENT', candidate_sha=inputs.candidate_sha)):
+        return False
+    return any(
+        r['event'] == 'terminal' and r['intent_digest'] == implementation['digest']
+        and r['status'] == ExecutionStatus.SUCCEEDED and r['candidate_sha'] == current.candidate_sha
+        for r in records
+    )
+
+
+def _require_baseline_restart(
+    store: Store, current: OperationInputs, latest: JsonObject, records: list[JsonObject],
+    *, upper_rowid: int | None = None,
+) -> None:
+    """Use only an audited workspace reset and a subsequent exact accountable approval."""
+    old = _input(latest['inputs'])
+    if (current.role not in {'IMPLEMENT', 'REVIEW_NORMAL', 'REVIEW_ADVERSE'}
+            or old.baseline_sha == current.baseline_sha
+            or not (current.plan_digest and current.challenge_digest and current.approval_digest)
+            or current.approval_digest == old.approval_digest
+            or replace(old, baseline_sha=current.baseline_sha, candidate_sha=current.candidate_sha,
+                       plan_digest=current.plan_digest, challenge_digest=current.challenge_digest,
+                       approval_digest=current.approval_digest, authorization_digest=None) != current
+            or not _restart_candidate_proven(store, current, records)):
+        raise OperationRefusal('operation_input_authorization_required')
+    previous = store.conn.execute(
+        "SELECT rowid FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.digest')=?",
+        (EVENT, latest['digest']),
+    ).fetchone()
+    terminal = next((r for r in records if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']), None)
+    if previous is None or terminal is None or terminal['status'] not in {ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED, 'NOT_STARTED'}:
+        raise OperationRefusal('operation_input_authorization_required')
+    reset = _restart_baseline(store, current, old, terminal['candidate_sha'], int(previous['rowid']), upper_rowid)
+    approvals = list(_restart_events(store, current.task_id, 'planning_approval_recorded', reset, upper_rowid))
+    approval = json.loads(approvals[-1]['payload'], object_pairs_hook=_unique) if approvals else {}
+    if ((approval.get('version'), approval.get('decision'), approval.get('baseline_sha'), approval.get('contract_hash'),
+         approval.get('planning_spec_hash'), approval.get('planning_challenge_hash'), _digest(approval))
+            != (2, 'approve', current.baseline_sha, current.contract_digest, current.plan_digest,
+                current.challenge_digest, current.approval_digest)):
+        raise OperationRefusal('operation_input_authorization_required')
+
+
+def _repair_inputs(
+    store: Store, inputs: OperationInputs, claim_id: str | None, history: list[JsonObject], *, command: JsonObject | None = None,
+    checkpoint_window_at: float | None = None, provider_hard_seconds: float | None = None,
+) -> OperationInputs:
     previous = [r for r in history if r['event'] == 'intent' and _input(r['inputs']).scope == inputs.scope]
     if not previous:
         if inputs.authorization_digest is not None:
@@ -582,9 +697,28 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
     latest = previous[-1]
     old = _input(latest['inputs'])
     if _raw_inputs(old) == _raw_inputs(inputs):
+        if inputs.role == 'REVIEW_NORMAL':
+            from .provider_review_operations import authorize_review_model_refresh, review_model_refresh_requested
+            if review_model_refresh_requested():
+                latest_terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == latest['digest']]
+                if len(latest_terminal) == 1 and latest_terminal[0]['status'] == ExecutionStatus.SUCCEEDED:
+                    return authorize_review_model_refresh(store, inputs, latest, history, command=command)
+        if inputs.role == 'IMPLEMENT' and inputs.candidate_sha is None:
+            from .provider_infrastructure_recovery import consume, consume_checkpoint
+
+            unreserved = replace(inputs, authorization_digest=None)
+            if old.authorization_digest is None:
+                return consume(store, unreserved, claim_id, history)
+            checkpoint = consume_checkpoint(store, unreserved, claim_id, history, latest,
+                                            window_at=checkpoint_window_at, hard_seconds=provider_hard_seconds)
+            if checkpoint is not None:
+                return checkpoint
         return replace(inputs, authorization_digest=old.authorization_digest)
     if recovery_problem(store, task_id=inputs.task_id, allow_review_owner=True):
         raise OperationRefusal('operation_input_authorization_required')
+    if old.baseline_sha != inputs.baseline_sha and inputs.role in {'IMPLEMENT', 'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
+        _require_baseline_restart(store, inputs, latest, history)
+        return inputs
     if inputs.role in {'REVIEW_NORMAL', 'REVIEW_ADVERSE'}:
         from .provider_review_operations import authorize_review_repair
         return authorize_review_repair(store, inputs, latest, history)
@@ -595,7 +729,8 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
         raise OperationRefusal('operation_input_authorization_required')
     if replace(old, candidate_sha=inputs.candidate_sha, authorization_digest=None) != replace(inputs, authorization_digest=None):
         raise OperationRefusal('operation_input_authorization_required')
-    _repair_predecessor(latest, inputs, history)
+    now = time.time()
+    _repair_predecessor(store, latest, inputs, history, before_time=now)
     allowance = _repair_allowance(store, inputs, claim_id)
     payload: JsonObject = dict(version=1, reason='CANDIDATE_REPAIR', task_id=inputs.task_id,
         claim_id=claim_id, predecessor_operation=latest['operation_digest'], old_inputs_digest=_digest(latest['inputs']),
@@ -607,7 +742,7 @@ def _repair_inputs(store: Store, inputs: OperationInputs, claim_id: str | None, 
         raise OperationRefusal('operation_authorization_conflict')
     if not existing:
         store.conn.execute('INSERT INTO audit_events VALUES (?,?,?,?)',
-                           (str(uuid.uuid4()), AUTH_EVENT, json.dumps(payload, sort_keys=True), time.time()))
+                           (str(uuid.uuid4()), AUTH_EVENT, json.dumps(payload, sort_keys=True), now))
     return replace(inputs, authorization_digest=str(payload['receipt_digest']))
 
 
@@ -616,10 +751,32 @@ def _repair_authority(inputs: OperationInputs) -> str:
                     if key not in {'candidate_sha', 'plan_digest', 'challenge_digest', 'approval_digest', 'authorization_digest'}})
 
 
-def _repair_predecessor(previous: JsonObject, inputs: OperationInputs, history: list[JsonObject]) -> None:
+def _repair_predecessor(
+    store: Store,
+    previous: JsonObject,
+    inputs: OperationInputs,
+    history: list[JsonObject],
+    *,
+    before_time: float | None = None,
+    max_rowid: int | None = None,
+) -> None:
     terminal = [r for r in history if r['event'] == 'terminal' and r['intent_digest'] == previous['digest']]
-    if len(terminal) != 1 or terminal[0]['status'] != ExecutionStatus.SUCCEEDED or terminal[0]['candidate_sha'] != inputs.candidate_sha:
+    if len(terminal) != 1 or terminal[0]['status'] != ExecutionStatus.SUCCEEDED:
         raise OperationRefusal('operation_input_authorization_required')
+    prev_sha = terminal[0]['candidate_sha']
+    if prev_sha == inputs.candidate_sha:
+        return
+    if not _text(prev_sha) or not _text(inputs.candidate_sha):
+        raise OperationRefusal('operation_input_authorization_required')
+    from .provider_review_operations import _audited_rebase_chain
+    _audited_rebase_chain(
+        store,
+        inputs.task_id,
+        str(prev_sha),
+        str(inputs.candidate_sha),
+        before_time=before_time,
+        max_rowid=max_rowid,
+    )
 
 
 def _repair_allowance(store: Store, inputs: OperationInputs, claim_id: str | None) -> JsonObject:
@@ -627,14 +784,46 @@ def _repair_allowance(store: Store, inputs: OperationInputs, claim_id: str | Non
         "SELECT tr.*,ra.claim_id,ra.state,ra.kind FROM task_remediations tr "
         "JOIN retry_attempts ra ON ra.retry_event_id=tr.retry_event_id "
         "WHERE tr.task_id=? AND ra.claim_id=?", (inputs.task_id, claim_id)).fetchall()
-    if len(rows) != 1:
+    if len(rows) == 1:
+        row = rows[0]
+        if row['cleared'] != 0 or row['kind'] != 'remediation' or row['state'] != 'CLAIMED' or row['candidate_sha'] != inputs.candidate_sha:
+            raise OperationRefusal('operation_input_authorization_required')
+        allowance: JsonObject = {key: row[key] for key in ('id', 'task_id', 'stage', 'candidate_sha', 'budget_epoch', 'retry_event_id')}
+        event = _repair_event(store, allowance)
+        allowance['queue_digest'] = _digest(event)
+    elif len(rows) == 0:
+        if not _text(claim_id):
+            raise OperationRefusal('operation_input_authorization_required')
+        retries = store.conn.execute(
+            "SELECT * FROM retry_attempts WHERE task_id=? AND claim_id=? AND kind='remediation' AND state='CLAIMED'",
+            (inputs.task_id, claim_id),
+        ).fetchall()
+        if len(retries) != 1:
+            raise OperationRefusal('operation_input_authorization_required')
+        retry_event_id = str(retries[0]['retry_event_id'])
+        event_row = store.conn.execute(
+            "SELECT payload FROM audit_events WHERE id=? AND event_type='task.remediation_queued'",
+            (retry_event_id,),
+        ).fetchone()
+        if event_row is None:
+            raise OperationRefusal('operation_input_authorization_required')
+        raw_event = json.loads(event_row[0], object_pairs_hook=_unique)
+        if not isinstance(raw_event, dict) or raw_event.get('candidate_sha') != inputs.candidate_sha:
+            raise OperationRefusal('operation_input_authorization_required')
+        allowance = {
+            'id': '',
+            'task_id': inputs.task_id,
+            'stage': raw_event.get('stage'),
+            'candidate_sha': inputs.candidate_sha,
+            'recovery_round': raw_event.get('recovery_round'),
+            'recovery_action': raw_event.get('recovery_action'),
+            'retry_event_id': retry_event_id,
+        }
+        event, round_event_id = _recovery_repair_event(store, allowance, require_id=False)
+        allowance['id'] = f'recovery-round:{round_event_id}'
+        allowance['queue_digest'] = _digest(event)
+    else:
         raise OperationRefusal('operation_input_authorization_required')
-    row = rows[0]
-    if row['cleared'] != 0 or row['kind'] != 'remediation' or row['state'] != 'CLAIMED' or row['candidate_sha'] != inputs.candidate_sha:
-        raise OperationRefusal('operation_input_authorization_required')
-    allowance = {key: row[key] for key in ('id', 'task_id', 'stage', 'candidate_sha', 'budget_epoch', 'retry_event_id')}
-    event = _repair_event(store, allowance)
-    allowance['queue_digest'] = _digest(event)
     candidates = store.conn.execute('SELECT * FROM candidates WHERE task_id=? AND sha=?', (inputs.task_id, inputs.candidate_sha)).fetchall()
     if len(candidates) != 1 or candidates[0]['durable_handoff'] != 1:
         raise OperationRefusal('operation_candidate_unproven')
@@ -653,25 +842,109 @@ def _repair_event(store: Store, allowance: JsonObject) -> JsonObject:
     return value
 
 
+def _recovery_repair_event(store: Store, allowance: JsonObject, *, require_id: bool = True) -> tuple[JsonObject, str]:
+    from .remediation_recovery import MAX_EXHAUSTION_ROUNDS, ROUND_EVENT
+
+    retry_event_id = allowance.get('retry_event_id')
+    if not _text(retry_event_id):
+        raise OperationRefusal('operation_allowance_invalid')
+    row = store.conn.execute(
+        "SELECT rowid, payload FROM audit_events WHERE id=? AND event_type='task.remediation_queued'",
+        (retry_event_id,),
+    ).fetchone()
+    if row is None:
+        raise OperationRefusal('operation_allowance_invalid')
+    value = json.loads(row['payload'], object_pairs_hook=_unique)
+    if not isinstance(value, dict) or 'remediation_id' in value:
+        raise OperationRefusal('operation_allowance_invalid')
+    if any(value.get(key) != allowance[key] for key in ('task_id', 'candidate_sha', 'stage', 'recovery_round', 'recovery_action')):
+        raise OperationRefusal('operation_allowance_invalid')
+    if type(value.get('finding_count')) is not int or value['finding_count'] < 1:
+        raise OperationRefusal('operation_allowance_invalid')
+    if type(value.get('recovery_round')) is not int or not 1 <= value['recovery_round'] <= MAX_EXHAUSTION_ROUNDS:
+        raise OperationRefusal('operation_allowance_invalid')
+    if value.get('recovery_action') not in {'SWITCH_PROVIDER', 'REPAIR_WORKTREE'}:
+        raise OperationRefusal('operation_allowance_invalid')
+    if value.get('stage') not in {'VALIDATE', 'REVIEW', 'INTEGRATE'}:
+        raise OperationRefusal('operation_allowance_invalid')
+    round_rows = store.conn.execute(
+        "SELECT id, payload FROM audit_events WHERE event_type=? "
+        "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+        "AND rowid < ? ORDER BY rowid DESC",
+        (ROUND_EVENT, allowance['task_id'], int(row['rowid'])),
+    ).fetchall()
+    matched_round_id: str | None = None
+    for r in round_rows:
+        parsed = json.loads(r['payload'], object_pairs_hook=_unique)
+        if (
+            isinstance(parsed, dict)
+            and parsed.get('task_id') == allowance['task_id']
+            and parsed.get('candidate_sha') == allowance['candidate_sha']
+            and parsed.get('stage') == allowance['stage']
+            and parsed.get('action') == allowance['recovery_action']
+            and parsed.get('round') == allowance['recovery_round']
+        ):
+            matched_round_id = str(r['id'])
+            break
+    if matched_round_id is None:
+        raise OperationRefusal('operation_allowance_invalid')
+    if require_id and allowance.get('id') != f'recovery-round:{matched_round_id}':
+        raise OperationRefusal('operation_allowance_invalid')
+    return value, matched_round_id
+
+
 def _authorizations(store: Store) -> list[JsonObject]:
+    from .provider_infrastructure_recovery import CHECKPOINT_REASON, REASON, checkpoint_grant, validate_receipt
+
     records: list[JsonObject] = []
     consumed: set[str] = set()
     fields = {'version', 'reason', 'task_id', 'predecessor_operation', 'old_inputs_digest', 'new_inputs_digest', 'authority_digest', 'allowance', 'receipt_digest', 'claim_id'}
+    ordinary_fields = {'id', 'task_id', 'stage', 'candidate_sha', 'budget_epoch', 'retry_event_id', 'queue_digest'}
+    recovery_fields = {'id', 'task_id', 'stage', 'candidate_sha', 'recovery_round', 'recovery_action', 'retry_event_id', 'queue_digest'}
+    checkpoint_fields = {'id', 'task_id', 'candidate_sha', 'approval_digest', 'original_operation', 'reserved_at', 'absolute_at'}
+    checkpoint_lineages: set[str] = set()
     for row in store.conn.execute('SELECT payload FROM audit_events WHERE event_type=? ORDER BY rowid', (AUTH_EVENT,)):
         value = json.loads(row[0], object_pairs_hook=_unique)
-        if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1 or value['reason'] != 'CANDIDATE_REPAIR':
+        if not isinstance(value, dict) or set(value) != fields or type(value['version']) is not int or value['version'] != 1 or value['reason'] not in {'CANDIDATE_REPAIR', REASON, CHECKPOINT_REASON}:
             raise OperationRefusal('operation_authorization_invalid')
         if value['receipt_digest'] != _digest({key: val for key, val in value.items() if key != 'receipt_digest'}):
             raise OperationRefusal('operation_authorization_invalid')
         if not _text(value['task_id']) or any(not _hex(value[key]) for key in ('predecessor_operation', 'old_inputs_digest', 'new_inputs_digest', 'authority_digest')):
             raise OperationRefusal('operation_authorization_invalid')
         allowance = value['allowance']
-        if not isinstance(allowance, dict) or set(allowance) != {'id', 'task_id', 'stage', 'candidate_sha', 'budget_epoch', 'retry_event_id', 'queue_digest'}:
+        if not isinstance(allowance, dict):
             raise OperationRefusal('operation_allowance_invalid')
-        original = store.conn.execute('SELECT * FROM task_remediations WHERE id=?', (allowance['id'],)).fetchone()
-        if original is None or any(original[key] != val for key, val in allowance.items() if key != 'queue_digest'):
+        if value['reason'] == CHECKPOINT_REASON:
+            if (set(allowance) != checkpoint_fields or not _text(allowance['id']) or allowance['id'] in consumed
+                    or not _hex(allowance['original_operation'])
+                    or checkpoint_lineages & {allowance['original_operation'], value['predecessor_operation']}
+                    or not _text(value['claim_id'])):
+                raise OperationRefusal('operation_allowance_invalid')
+            _validate_claim(store, value['claim_id'], str(value['task_id']), active=False)
+            checkpoint_grant(store, value, allowance)
+            consumed.add(allowance['id'])
+            checkpoint_lineages.update((allowance['original_operation'], value['predecessor_operation']))
+            records.append(value)
+            continue
+        if value['reason'] == REASON:
+            if set(allowance) != {'id', 'task_id', 'candidate_sha', 'approval_digest'} or allowance['id'] in consumed:
+                raise OperationRefusal('operation_allowance_invalid')
+            validate_receipt(store, value, allowance)
+            consumed.add(str(allowance['id']))
+            records.append(value)
+            continue
+        if set(allowance) == ordinary_fields:
+            original = store.conn.execute('SELECT * FROM task_remediations WHERE id=?', (allowance['id'],)).fetchone()
+            if original is None or any(original[key] != val for key, val in allowance.items() if key != 'queue_digest'):
+                raise OperationRefusal('operation_allowance_invalid')
+            event = _repair_event(store, allowance)
+        elif set(allowance) == recovery_fields:
+            if not _text(value['claim_id']):
+                raise OperationRefusal('operation_allowance_invalid')
+            event, _round_id = _recovery_repair_event(store, allowance)
+        else:
             raise OperationRefusal('operation_allowance_invalid')
-        if _digest(_repair_event(store, allowance)) != allowance['queue_digest'] or allowance['id'] in consumed or value['task_id'] != allowance['task_id']:
+        if _digest(event) != allowance['queue_digest'] or allowance['id'] in consumed or value['task_id'] != allowance['task_id']:
             raise OperationRefusal('operation_allowance_invalid')
         _validate_claim(store, value['claim_id'], str(value['task_id']), active=False)
         retry = store.conn.execute('SELECT * FROM retry_attempts WHERE retry_event_id=?', (allowance['retry_event_id'],)).fetchone()
@@ -682,7 +955,27 @@ def _authorizations(store: Store) -> list[JsonObject]:
     return records
 
 
-def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject]) -> None:
+def _infrastructure_recovery(store: Store, inputs: OperationInputs) -> bool:
+    if inputs.role != 'IMPLEMENT' or inputs.authorization_digest is None or inputs.candidate_sha is not None:
+        return False
+    from .provider_infrastructure_recovery import REASON
+
+    return any(row['receipt_digest'] == inputs.authorization_digest and row['reason'] == REASON
+               for row in _authorizations(store))
+
+
+def _checkpoint_dispatch(store: Store, inputs: OperationInputs) -> JsonObject | None:
+    from .provider_infrastructure_recovery import CHECKPOINT_REASON, checkpoint_grant
+
+    if inputs.role != 'IMPLEMENT' or inputs.authorization_digest is None or inputs.candidate_sha is not None:
+        return None
+    for receipt in _authorizations(store):
+        if receipt['receipt_digest'] == inputs.authorization_digest and receipt['reason'] == CHECKPOINT_REASON:
+            return {**checkpoint_grant(store, receipt, receipt['allowance']), 'absolute_at': receipt['allowance']['absolute_at']}
+    return None
+
+
+def _validate_authorized_transition(store: Store, value: JsonObject, records: list[JsonObject], *, rowid: int) -> None:
     current = _input(value['inputs'])
     if current.role in {'PLANNER', 'CHALLENGER'}:
         from .provider_planning_operations import validate_planning_transition
@@ -696,6 +989,13 @@ def _validate_authorized_transition(store: Store, value: JsonObject, records: li
     if len(matching) != 1:
         raise OperationRefusal('operation_input_authorization_required')
     receipt = matching[0]
+    from .provider_infrastructure_recovery import CHECKPOINT_REASON, REASON, validate_checkpoint_transition, validate_transition
+    if receipt['reason'] == CHECKPOINT_REASON:
+        validate_checkpoint_transition(store, receipt, value, records, rowid)
+        return
+    if receipt['reason'] == REASON:
+        validate_transition(store, receipt, value, records, rowid)
+        return
     allowance = receipt['allowance']
     if not isinstance(allowance, dict) or receipt['task_id'] != current.task_id or allowance['task_id'] != current.task_id or allowance['candidate_sha'] != current.candidate_sha:
         raise OperationRefusal('operation_authorization_invalid')
@@ -707,10 +1007,21 @@ def _validate_authorized_transition(store: Store, value: JsonObject, records: li
             or receipt['new_inputs_digest'] != _digest(_raw_inputs(current)) or receipt['authority_digest'] != _repair_authority(current)
             or replace(old, candidate_sha=current.candidate_sha, authorization_digest=None) != replace(current, authorization_digest=None)):
         raise OperationRefusal('operation_authorization_invalid')
-    _repair_predecessor(previous[-1], current, records)
+    receipt_rowid, receipt_time = _auth_receipt_position(store, str(receipt['receipt_digest']))
+    _repair_predecessor(
+        store, previous[-1], current, records, before_time=receipt_time, max_rowid=receipt_rowid,
+    )
     first = [r for r in records if r['event'] == 'intent' and r['operation_digest'] == value['operation_digest']]
     if not first and value['claim_id'] != receipt['claim_id']:
         raise OperationRefusal('operation_authorization_invalid')
+
+
+def _auth_receipt_position(store: Store, receipt_digest: str) -> tuple[int, float]:
+    for row in store.conn.execute('SELECT rowid, payload, created_at FROM audit_events WHERE event_type=? ORDER BY rowid', (AUTH_EVENT,)):
+        data = json.loads(row['payload'])
+        if isinstance(data, dict) and data.get('receipt_digest') == receipt_digest:
+            return int(row['rowid']), float(row['created_at'])
+    raise OperationRefusal('operation_authorization_invalid')
 
 
 def _consumed_attempts(intents: list[JsonObject], records: list[JsonObject]) -> int:

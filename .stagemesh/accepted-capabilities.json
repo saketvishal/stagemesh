@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "registry_id": "stagemesh-accepted-capabilities/1",
+  "capabilities": [
+    {
+      "id": "CAP-CI-001",
+      "area": "ci",
+      "introduced_by": "83a1afc / 3e5dd25 / 7dd2e32 (audited CI validation plans and post-merge dedup)",
+      "observable_behavior": "Hosted CI computes exact-diff validation plans, keeps required job names and mandatory quality/invariant steps unconditional, and avoids duplicate post-merge full runs.",
+      "positive_targets": [
+        "tests/test_ci_workflow_policy.py::test_protected_jobs_compute_and_publish_exact_diff_plan_without_renaming",
+        "tests/test_ci_workflow_policy.py::test_pr_merge_group_schedule_and_manual_runs_avoid_post_merge_duplicate"
+      ],
+      "negative_targets": [
+        "tests/test_ci_workflow_policy.py::test_mandatory_steps_never_depend_on_focused_mode"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-CI-002",
+      "area": "ci",
+      "introduced_by": "3e4ec44 / da3db22 (bounded Windows platform regression and complete Linux coverage)",
+      "observable_behavior": "Full mode executes one authoritative regression per OS with complete test taxonomy accounting and fails closed on unknown or duplicate test classifications.",
+      "positive_targets": [
+        "tests/test_ci_workflow_policy.py::test_full_mode_has_one_authoritative_regression_and_published_evidence"
+      ],
+      "negative_targets": [
+        "tests/test_regression_architecture_acceptance.py::test_unknown_tier_classification_fails_closed",
+        "tests/test_regression_architecture_acceptance.py::test_duplicate_classification_fails_closed"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-PROV-001",
+      "area": "provider",
+      "introduced_by": "provider_catalog.py / provider_pool.py (provider-neutral adapter registry and failover)",
+      "observable_behavior": "Provider quota exhaustion falls through to the next eligible provider without hardcoding provider names, while ordinary implementation defects do not silently skip providers.",
+      "positive_targets": [
+        "tests/test_provider_pool.py::test_weekly_limit_falls_through_to_the_next_provider_without_naming_it"
+      ],
+      "negative_targets": [
+        "tests/test_provider_pool.py::test_ordinary_implementation_error_does_not_skip_to_the_next_provider"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-PLAN-001",
+      "area": "planning",
+      "introduced_by": "spec_planning.py (governed planning spec, challenge, and accountable approval)",
+      "observable_behavior": "Version-2 accountable planning approvals validate strictly against frozen spec/challenge/contract/baseline bindings and reject malformed or incomplete artifacts.",
+      "positive_targets": [
+        "tests/test_accountable_planning_approval.py::test_version_two_artifact_validates_with_and_without_challenge"
+      ],
+      "negative_targets": [
+        "tests/test_accountable_planning_approval.py::test_artifact_rejects_malformed_fields",
+        "tests/test_accountable_planning_approval.py::test_artifact_rejects_missing_key_and_non_object_and_challenge_shape"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-VAL-001",
+      "area": "validation",
+      "introduced_by": "contracts.py / validation.py (scoped validation and executable contract invariants)",
+      "observable_behavior": "Deterministic validation executes real required tests and command invariants while failing closed on failing or ambiguous executable invariants.",
+      "positive_targets": [
+        "tests/test_invariant_semantics.py::test_validator_executes_real_gates_not_prose"
+      ],
+      "negative_targets": [
+        "tests/test_invariant_semantics.py::test_executable_invariant_failure_is_not_silently_dropped",
+        "tests/test_invariant_semantics.py::test_ambiguous_legacy_invariant_fails_closed"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REV-001",
+      "area": "review",
+      "introduced_by": "review.py / review_identity.py (independent review roles and bound identities)",
+      "observable_behavior": "Independent review requires distinct normal and adverse role executions bound to the candidate, refusing a single execution as a complete pair.",
+      "positive_targets": [
+        "tests/test_distinct_review_roles.py::test_two_distinct_role_invocations_earn_bound_pair"
+      ],
+      "negative_targets": [
+        "tests/test_distinct_review_roles.py::test_one_executed_adverse_review_is_not_a_distinct_normal_adverse_pair"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REC-001",
+      "area": "recovery",
+      "introduced_by": "69798a5 / provider_operations.py (acceptance durability and resumable operation ledger)",
+      "observable_behavior": "Task recovery preserves durable operation state across restarts, blocks unknown intents after reopen, and refuses input mutation from minting new operations.",
+      "positive_targets": [
+        "tests/test_provider_operations.py::test_prior_candidate_allows_review_retry_but_new_candidate_prevents_it"
+      ],
+      "negative_targets": [
+        "tests/test_provider_operations.py::test_unknown_intent_blocks_after_reopen_and_provider_change",
+        "tests/test_provider_operations.py::test_input_mutation_does_not_mint_an_operation"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-DEL-001",
+      "area": "delivery",
+      "introduced_by": "ca9a3ee / exact_delivery.py (governed exact delivery and policy freeze)",
+      "observable_behavior": "Governed delivery freezes policy idempotently across reopen, refuses host/repository mismatches, and refuses reusing frozen policy after authority drift.",
+      "positive_targets": [
+        "tests/test_exact_delivery.py::test_policy_freeze_is_idempotent_and_survives_reopen"
+      ],
+      "negative_targets": [
+        "tests/test_exact_delivery.py::test_governed_merge_refuses_host_mismatch",
+        "tests/test_exact_delivery.py::test_current_authority_drift_cannot_reuse_frozen_policy"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-CI-003",
+      "area": "ci",
+      "introduced_by": "b50c4a32d80bd1c746bf3269905ebc56e8638d94 (reviewed authoritative shard reports)",
+      "observable_behavior": "Hosted shards preserve the exact disjoint collected test set, keep stable platform status names, and refuse missing, duplicate, failed or mismatched shard evidence.",
+      "positive_targets": [
+        "tests/test_regression_architecture_acceptance.py::test_deterministic_disjoint_sharding_preserves_exact_union"
+      ],
+      "negative_targets": [
+        "tests/test_regression_architecture_acceptance.py::test_sharded_regression_execution_and_fail_closed_verification"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-PROV-002",
+      "area": "provider",
+      "introduced_by": "920097b63eba48b56c495c3dcb4e38cce2818d26 (reviewed model-independent execution)",
+      "observable_behavior": "Provider identity and quota routing remain provider-neutral. Review rejects aliases of an existing model as independence and prefers an eligible distinct provider.",
+      "positive_targets": [
+        "tests/test_model_independent_execution.py::test_adverse_review_prefers_cross_provider_over_same_provider_normal_reviewer"
+      ],
+      "negative_targets": [
+        "tests/test_model_independent_execution.py::test_scenario_h_same_model_under_different_aliases_refuses_false_independence",
+        "tests/test_model_independent_execution.py::test_scenario_f_provider_quota_exhausted_skips_all_models_on_same_account"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REC-002",
+      "area": "recovery",
+      "introduced_by": "920097b63eba48b56c495c3dcb4e38cce2818d26 (reviewed accountable baseline restart)",
+      "observable_behavior": "An audited baseline restart can resume delivery with exact scoped approval and a durable handoff, while exhausted attempts on unchanged inputs remain spent.",
+      "positive_targets": [
+        "tests/test_provider_operations.py::test_approved_baseline_restart_reopens_delivery_roles"
+      ],
+      "negative_targets": [
+        "tests/test_provider_operations.py::test_two_failed_attempts_exhaust_even_with_identity_changes"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REC-003",
+      "area": "recovery",
+      "introduced_by": "7498a417b34681e23f16d59d2974f7a064e2a7de (reviewed indexed binding audit)",
+      "observable_behavior": "Native binding indexes audit event type so unrelated history cannot force a full scan before prompt delivery, and a refused binding reaps the child and preserves unresolved ownership.",
+      "positive_targets": [
+        "tests/test_provider_operation_dispatch.py::test_native_provider_binds_without_scanning_long_unrelated_audit_history"
+      ],
+      "negative_targets": [
+        "tests/test_provider_operation_dispatch.py::test_process_bind_failure_reaps_child_and_preserves_unknown_outcome"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-GOV-001",
+      "area": "governance",
+      "introduced_by": "4283b1f62e18f3d2475de7e0472878ea1424e4a0 (reviewed capability preservation and trusted-evidence extension)",
+      "observable_behavior": "The quality gate preserves previously approved behavior and refuses removal, substitution, or weakening of executable test evidence against the trusted Git baseline.",
+      "positive_targets": [
+        "tests/test_capability_preservation.py::test_repository_accepted_capabilities_registry_passes_live_repo",
+        "tests/test_capability_preservation.py::test_quality_gate_uses_protected_main_for_same_head_runs"
+      ],
+      "negative_targets": [
+        "tests/test_capability_preservation.py::test_trusted_base_binds_test_evidence_and_behavior"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    }
+  ]
+}

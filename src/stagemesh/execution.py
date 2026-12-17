@@ -23,6 +23,7 @@ from .efficiency import provider_budget_refusal
 from .git import GitWorkspace
 from .git_identity import provider_environment
 from .persistence import Store
+from .provider_events import ImplementationProgress
 from .process_identity import (
     classify_process,
     owner_execution_fields,
@@ -66,6 +67,7 @@ class ExecutionResult:
 
 _QUOTA = re.compile(
     r"weekly limit|usage limit|usage cap|plan limit|capacity exhausted|"
+    r"hit your [^\n]{0,30}limit|\b\d+-hour limit|hourly limit|session limit|"
     r"rate[_ ]limit|quota exceeded|exceeded your current quota|too many requests|"
     r"\b429\b|insufficient_quota|overloaded_error|rate_limit_error|"
     r"credit balance|out of credits|insufficient credits|resource_exhausted|quota exhausted|usage limit reached|"
@@ -80,6 +82,15 @@ _PAYMENT_EXHAUSTED = re.compile(
 )
 _RETRY = re.compile(r"(?i)(?:resets\s+[^\n]{1,80}|retry[- ]after[:\s]+[^\n]{1,40})")
 TOOL_EXECUTION_FAILURE = "tool_execution_failure"
+MODEL_UNAVAILABLE = "model_unavailable"
+_MODEL_UNAVAILABLE = re.compile(
+    r"model_not_found|model_unavailable|model\s+not\s+found|unknown\s+model|"
+    r"invalid\s+model|unsupported\s+model|model\s+is\s+not\s+supported|"
+    r"model\s+is\s+unavailable|model\s+is\s+deprecated|"
+    r"do\s+not\s+have\s+access\s+to\s+(?:the\s+)?model|"
+    r"model[^\n]{0,60}(?:does\s+not\s+exist|not\s+available|not\s+enabled|not\s+supported|unavailable)",
+    re.IGNORECASE,
+)
 _TOOL_FAILURE = re.compile(
     r"npm ERR!\s+Missing script|"
     r"browser executable doesn't exist|"
@@ -140,7 +151,7 @@ def classify_failure(
     if any(m in combined for m in [
         "unauthorized", "authentication", "not logged in", "login required",
         "invalid api key", "auth failure", "missing credentials", "authenticate",
-        "invalid_api_key", "authentication_error", "forbidden", "401", "403",
+        "invalid_api_key", "authentication_error", "401",
         "please log in", "please login", "please sign in", "log in again", "session has expired", "session expired",
         "not authenticated", "please run /login",
     ]):
@@ -154,6 +165,12 @@ def classify_failure(
         "connection reset", "overloaded", "server_error", "timed out", "timeout"
     ]):
         return True, "transient_provider_failure"
+
+    if any(m in combined for m in ["forbidden", "403"]):
+        return True, "authentication_failure"
+
+    if _MODEL_UNAVAILABLE.search(combined):
+        return True, MODEL_UNAVAILABLE
 
     return False, "implementation_failure"
 
@@ -298,7 +315,18 @@ def retain_provider_cleanup(store: Store, task_ids: set[str], identity: ProcessI
     return retained
 
 
-def communicate_bounded(proc: subprocess.Popen[str], input_text: str, timeout: float) -> tuple[str, str, bool]:
+@dataclass(frozen=True)
+class ImplementationDeadline:
+    monotonic_at: float
+    inactivity_seconds: float
+    progress: ImplementationProgress
+    wall_at: float | None = None
+
+
+def communicate_bounded(
+    proc: subprocess.Popen[str], input_text: str, timeout: float,
+    *, implementation_deadline: ImplementationDeadline | None = None,
+) -> tuple[str, str, bool]:
     """Run proc to completion, killing its process tree if it exceeds `timeout`. Returns (stdout, stderr, timed_out).
 
     Every provider subprocess goes through here, so an interrupted run can find and kill all of them
@@ -312,7 +340,7 @@ def communicate_bounded(proc: subprocess.Popen[str], input_text: str, timeout: f
         _ACTIVE_PROVIDER_PROCESSES.add(proc)
         _ACTIVE_PROVIDER_SCOPES[proc] = scope
     try:
-        return _communicate_bounded(proc, input_text, timeout, control)
+        return _communicate_bounded(proc, input_text, timeout, control, implementation_deadline)
     except OperatorStopRequested as exc:
         if not exc.cleanup_complete and isinstance(control, QueueStopControl) and control.task_id is not None:
             try:
@@ -363,26 +391,69 @@ def bind_provider_process(store: Store, operation: DispatchIntent, proc: subproc
         raise
 
 
+def _communicate_provider_events(
+    proc: subprocess.Popen[str], input_text: str, progress: ImplementationProgress,
+) -> tuple[str, str]:
+    # Drain both pipes while writing stdin. A Windows pipe write may block.
+    # The existing bounded supervisor owns termination of this process tree.
+    assert proc.stdout is not None and proc.stderr is not None and proc.stdin is not None
+    output: list[str] = []
+    errors: list[str] = []
+    failures: list[BaseException] = []
+
+    def drain(stream, destination: list[str], observe: Callable[[str], None] | None = None) -> None:
+        try:
+            with stream:
+                for line in stream:
+                    destination.append(line)
+                    if observe is not None:
+                        observe(line)
+        except BaseException as exc:  # noqa: BLE001 -- propagate reader failure to the supervisor
+            failures.append(exc)
+
+    stdout_reader = threading.Thread(target=drain, args=(proc.stdout, output, progress.observe), daemon=True)
+    stderr_reader = threading.Thread(target=drain, args=(proc.stderr, errors), daemon=True)
+    stdout_reader.start()
+    stderr_reader.start()
+    try:
+        with suppress(BrokenPipeError), proc.stdin:
+            proc.stdin.write(input_text)
+    finally:
+        stdout_reader.join()
+        stderr_reader.join()
+        proc.wait()
+    if failures:
+        raise failures[0]
+    return "".join(output), "".join(errors)
+
+
 def _communicate_bounded(
     proc: subprocess.Popen[str], input_text: str, timeout: float, control: QueueStopControl | None = None,
+    implementation_deadline: ImplementationDeadline | None = None,
 ) -> tuple[str, str, bool]:
     identity = popen_identity(proc)
     done = threading.Event()
     outputs, failures = [], []
+    finished_at: list[float] = []
 
     def communicate():
         try:
-            outputs.append(proc.communicate(input=input_text))
+            if implementation_deadline is None:
+                outputs.append(proc.communicate(input=input_text))
+            else:
+                outputs.append(_communicate_provider_events(proc, input_text, implementation_deadline.progress))
         except BaseException as exc:  # noqa: BLE001 -- transport failures cannot silently become a provider verdict
             failures.append(exc)
         finally:
+            finished_at.append(time.monotonic())
             done.set()
 
     # Windows may block inside the stdin write before communicate's own timeout.
     # The caller enforces the deadline independently and retains ownership if I/O cannot be reaped.
     worker = threading.Thread(target=communicate, name=f"provider-io-{proc.pid}", daemon=True)
+    started = time.monotonic()
+    deadline = started + timeout
     worker.start()
-    deadline = time.monotonic() + timeout
     cleanup_deadline = None
     timed_out, termination_attempted, termination_confirmed = False, False, False
     identity_unverified_reported = False
@@ -394,6 +465,15 @@ def _communicate_bounded(
             except Exception as exc:  # noqa: BLE001 -- stop observability failing must not accept provider output
                 monitor_failure = exc
         finished = done.is_set()
+        if implementation_deadline is not None and not timed_out:
+            observed_at = finished_at[0] if finished else time.monotonic()
+            absolute_at = implementation_deadline.monotonic_at
+            if implementation_deadline.wall_at is not None and time.time() >= implementation_deadline.wall_at:
+                absolute_at = min(absolute_at, observed_at)  # Wall-clock movement can only shorten the frozen bound.
+            timed_out = implementation_deadline.progress.check_timeout(
+                observed_at, started=started, legacy_at=deadline, absolute_at=absolute_at,
+                inactivity=implementation_deadline.inactivity_seconds,
+            )
         if finished:
             worker.join(timeout=1)
             with _ACTIVE_LOCK:
@@ -420,7 +500,8 @@ def _communicate_bounded(
                 raise OperatorStopRequested(str(stop.get("reason") or "operator stop"))
             stdout, stderr = outputs[0]
             return stdout, stderr, timed_out
-        timed_out = timed_out or time.monotonic() >= deadline
+        if implementation_deadline is None:
+            timed_out = timed_out or time.monotonic() >= deadline
         if timed_out or monitor_failure is not None or (stop and stop["terminate_running"]):
             if cleanup_deadline is None:
                 cleanup_deadline = time.monotonic() + STOP_CLEANUP_SECONDS

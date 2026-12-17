@@ -33,7 +33,7 @@ _mu = threading.Lock()
 _depth = threading.local()
 _wait_deadline: ContextVar[float | None] = ContextVar("stagemesh_validation_wait_deadline", default=None)
 _cancel_wait: ContextVar[object | None] = ContextVar("stagemesh_validation_cancel", default=None)
-_window_deadline: tuple[float, Callable[[], float]] | None = None
+_window_deadline: tuple[float, Callable[[], float], bool] | None = None
 
 
 def canonical_lock_path(raw: str) -> Path:
@@ -66,14 +66,23 @@ def window_deadline_for_subprocess() -> float | None:
     boundary = _window_deadline
     if boundary is None:
         return None
-    deadline, clock = boundary
+    deadline, clock, _draft_only = boundary
     return time.time() + (deadline - clock())
 
 
-def set_window_deadline(deadline: float | None, *, clock: Callable[[], float] | None = None) -> None:
+def draft_only_window_deadline() -> float | None:
+    boundary = _window_deadline
+    if boundary is not None:
+        return window_deadline_for_subprocess() if boundary[2] else None
+    return _environment_window_deadline() if os.environ.get("STAGEMESH_WINDOW_DRAFT_ONLY") == "1" else None
+
+
+def set_window_deadline(
+    deadline: float | None, *, clock: Callable[[], float] | None = None, draft_only: bool = False,
+) -> None:
     """Publish the window's deadline together with its clock to every in-process worker."""
     global _window_deadline
-    _window_deadline = None if deadline is None else (deadline, time.time if clock is None else clock)
+    _window_deadline = None if deadline is None else (deadline, time.time if clock is None else clock, draft_only)
 
 
 def bind_validation_wait(deadline: float | None = None, cancel=None):
@@ -104,7 +113,7 @@ def _deadline_exceeded() -> bool:
         return True
     boundary = _window_deadline
     if boundary is not None:
-        window, clock = boundary
+        window, clock, _draft_only = boundary
         return clock() >= window
     window = _environment_window_deadline()
     return window is not None and time.time() >= window

@@ -60,6 +60,7 @@ from .execution import (
     bind_provider_process,
     capacity_evidence,
     classify_failure,
+    ImplementationDeadline,
     communicate_bounded,
     popen_session_kwargs,
     provider_timeout_seconds,
@@ -76,6 +77,7 @@ from .provider_events import (
     CAPABILITY_EVIDENCE_MISSING,
     CAPABILITY_POLICY_VIOLATION,
     SUCCESSFUL_REVIEW_STOP_REASONS,
+    ImplementationProgress,
     ProviderEventError,
     event_stream_command,
     loaded_receipts,
@@ -96,7 +98,7 @@ from .research_context import (
     research_request,
     source_snapshot,
 )
-from .review_identity import command_snapshot, note_review_identity, record_implementation_identity
+from .review_identity import attach_model_evidence, command_snapshot, note_review_identity, record_implementation_identity
 from .workspace_guard import (
     EXTERNAL_WORKSPACE_MUTATION,
     WorkspaceLease,
@@ -241,6 +243,42 @@ class RuntimeCommandAdapter:
     # Opt-in read-only research role run in the task workspace before this provider implements; None keeps the old behavior.
     research: ResearchRole | None = None
     recovery_setup_actions: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    models: tuple[str, ...] = ()
+    role_models: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    model_aliases: tuple[tuple[str, str], ...] = ()
+    model_flag: str | None = None
+    allow_same_provider_model_independence: bool = False
+
+    def models_for_role(self, role: str) -> tuple[str, ...]:
+        key = role.strip().upper()
+        for configured_role, entries in self.role_models:
+            if configured_role == key:
+                return entries
+        return self.models
+
+    def alias_map(self) -> dict[str, str]:
+        return dict(self.model_aliases)
+
+    def requested_model_for(self, capability: str) -> str | None:
+        from .provider_authorization import pinned_model
+        return pinned_model(self.command_for(capability))
+
+    def with_model(self, model: str, capability: str) -> RuntimeCommandAdapter:
+        """Return a variant of this adapter pinned to `model` for `capability`."""
+        base = self.command
+        if capability == "code" and self.implement_command is not None:
+            base = self.implement_command
+        elif capability == "review" and self.review_command is not None:
+            base = self.review_command
+        flag = self.model_flag
+        if flag is None:
+            flag = "-m" if "-m" in base[1:] and "--model" not in base[1:] else "--model"
+        updated = tuple(_set_command_option(list(base), flag, model))
+        if capability == "code":
+            return dataclasses.replace(self, implement_command=updated)
+        if capability == "review":
+            return dataclasses.replace(self, review_command=updated)
+        return dataclasses.replace(self, command=updated)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _validate_name(self.name))
@@ -462,6 +500,10 @@ class RuntimeCommandAdapter:
                     ExecutionStatus.FAILED,
                     failure_reason=f"capability_unavailable: {exc}",
                 )
+        from .provider_infrastructure_recovery import _checkpoint_approvals
+
+        checkpoint_approvals = _checkpoint_approvals(store, task_id) if remediation is None else []
+        checkpoint = checkpoint_approvals[0] if checkpoint_approvals else None
         event_stream = evidence_mode == OBSERVED_LOAD_REQUIRED or mcp_requested
         if event_stream:
             try:
@@ -472,7 +514,20 @@ class RuntimeCommandAdapter:
                     ExecutionStatus.FAILED,
                     failure_reason=f"{CAPABILITY_EVIDENCE_MISSING}: {exc}",
                 )
-        command_identity = command_snapshot(self.name, configured_command, self.identity_commands("code"))
+        progress = None
+        identity_command = configured_command
+        if checkpoint is not None:
+            progress = ImplementationProgress(list(configured_command))
+            try:
+                configured_command = tuple(progress.command(list(configured_command)))
+            except ProviderEventError:
+                return ExecutionResult(ExecutionStatus.FAILED, capacity_failure=True,
+                                       failure_reason="provider_qualification_checkpoint_progress")
+            identity_command = self.command_for("code")
+            event_stream = True
+            task_prompt += ("\n\nThe workspace contains the authorized checkpoint. Complete only this remaining work:\n"
+                            + str(checkpoint["remaining_work"]))
+        command_identity = command_snapshot(self.name, identity_command, (*self.identity_commands("code"), configured_command))
         command, provider_input = _command_and_input(configured_command, task_prompt)
         lease.check("before_agent")
         refused = _authorization_refusal(
@@ -498,6 +553,7 @@ class RuntimeCommandAdapter:
             require_frozen_workload_selection(project, store, task_id)
             operation = None
             launch_command = command
+            monotonic_stop = None
             try:
                 operation_inputs = provider_operations.current_implementation_inputs(store, project, task_id)
                 if operation_inputs is not None:
@@ -505,11 +561,31 @@ class RuntimeCommandAdapter:
 
                     ttl = load_config(project).live_acceptance_ttl_seconds
                     require_dispatch_readiness(store, self.name, "code", adapter=self, ttl_seconds=ttl, launch_cwd=run_path)
-                    operation = provider_operations.reserve_attempt(store, operation_inputs, claim_id=claim_id, command=command_identity)
+                    from .validation_slot import draft_only_window_deadline
+
+                    wall_anchor, monotonic_anchor = time.time(), time.monotonic()
+                    operation = provider_operations.reserve_attempt(
+                        store, operation_inputs, claim_id=claim_id, command=command_identity,
+                        checkpoint_window_at=draft_only_window_deadline() if checkpoint is not None else None,
+                        provider_hard_seconds=(provider_timeout_seconds(self.timeout_seconds)
+                                               if self.timeout_seconds is not None or os.environ.get("STAGEMESH_PROVIDER_TIMEOUT_SECONDS") else None),
+                    )
+                    if (operation.checkpoint is None) != (checkpoint is None):
+                        raise provider_operations.OperationRefusal("checkpoint_dispatch_identity_changed")
+                elif checkpoint is not None:
+                    raise provider_operations.OperationRefusal("checkpoint_dispatch_identity_changed")
                 bound_execution_id = lease.bind_before_launch(operation.execution_id if operation is not None else None)
                 if operation is not None:
                     proof = record_dispatch_qualification(store, operation, adapter=self, capability="code", ttl_seconds=ttl, launch_cwd=run_path)
                     launch_command = [proof["launch_executable"], *command[1:]]
+                    if operation.checkpoint is not None:
+                        monotonic_stop = monotonic_anchor + (operation.checkpoint["absolute_at"] - wall_anchor)
+                        if time.monotonic() >= monotonic_stop:
+                            raise provider_operations.OperationRefusal("checkpoint_window_expired")
+                        lease.seed_checkpoint(str(operation.checkpoint["checkpoint"]), operation.checkpoint["checkpoint_paths"])
+                        lease.check("before_agent")
+                        if time.monotonic() >= monotonic_stop:
+                            raise provider_operations.OperationRefusal("checkpoint_window_expired")
             except WorkspaceMutation:
                 if operation is not None:
                     provider_operations.cancel_unstarted(store, operation, result=EXTERNAL_WORKSPACE_MUTATION)
@@ -580,9 +656,22 @@ class RuntimeCommandAdapter:
                     store, task_id, self.name, "IMPLEMENT", capability_audit
                 )
                 attempt_call = CallRecorder(store, task_id, purpose, self.name)
-                out, err, attempt_timed_out = communicate_bounded(
-                    attempt_proc, provider_input, provider_timeout_seconds(self.timeout_seconds)
-                )
+                legacy_timeout = provider_timeout_seconds(self.timeout_seconds)
+                if operation is not None and operation.checkpoint is not None and progress is not None:
+                    assert monotonic_stop is not None
+                    limits = ImplementationDeadline(monotonic_stop, operation.checkpoint["inactivity"], progress,
+                                                    wall_at=operation.checkpoint["absolute_at"])
+                    out, err, attempt_timed_out = communicate_bounded(
+                        attempt_proc, provider_input, legacy_timeout, implementation_deadline=limits,
+                    )
+                    store.add_audit_event("provider.implementation_progress", {
+                        "task_id": task_id, "execution_id": operation.execution_id, "intent_digest": operation.intent_digest,
+                        "budget_source": operation.checkpoint["approval_digest"], "absolute_at": operation.checkpoint["absolute_at"],
+                        "inactivity_seconds": limits.inactivity_seconds, "terminal_reason": "timeout" if attempt_timed_out else "process_ended",
+                        **progress.receipt(),
+                    })
+                else:
+                    out, err, attempt_timed_out = communicate_bounded(attempt_proc, provider_input, legacy_timeout)
                 attempt_cleanup_confirmed = True
                 attempt_call.observe(out, err)
                 lease.after_agent()
@@ -634,7 +723,7 @@ class RuntimeCommandAdapter:
                 )
                 provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
                 plan = evidence.get("recovery") if isinstance(evidence, dict) else None
-                if not retried and isinstance(plan, dict) and plan.get("action") in {"retry_once", "setup"}:
+                if checkpoint is None and not retried and isinstance(plan, dict) and plan.get("action") in {"retry_once", "setup"}:
                     if budget_refusal := _provider_budget_refusal(store, task_id, project):
                         return ExecutionResult(ExecutionStatus.FAILED, failure_reason=budget_refusal)
                     recovery_command: Sequence[str] = command
@@ -890,8 +979,41 @@ class RuntimeCommandAdapter:
                     failure_reason=failure_reason,
                     provider_output=output or None,
                 )
+            if checkpoint is not None:
+                from .autonomy.gitfacts import GitFacts
+
+                facts = GitFacts(run_path)
+                edited = facts.git.run("diff", "--no-renames", "--name-only", "-z", str(checkpoint["checkpoint"]), sha).stdout
+                candidate_paths = facts.git.run("diff", "--no-renames", "--name-only", "-z", baseline_sha, sha).stdout
+                manifest = set(checkpoint["manifest"])
+                out_of_scope = not (set(filter(None, edited.split("\0"))) | set(filter(None, candidate_paths.split("\0")))) <= manifest
+                if not edited or out_of_scope:
+                    reason = "checkpoint_scope_violation" if out_of_scope else "checkpoint_unmodified"
+                    call.finish("failed", reason)
+                    provider_operations.finish_execution(store, execution_id, ExecutionStatus.FAILED, result=reason)
+                    return ExecutionResult(ExecutionStatus.FAILED, failure_reason=reason)
+            from .provider_authorization import pinned_model
+            from .provider_models import extract_verified_effective_model
+
+            auth_models = list(dict.fromkeys([*self.models, *(m for _, ms in self.role_models for m in ms)]))
+            impl_model_policy: dict[str, object] | None = (
+                {
+                    "allow_same_provider_model_independence": True,
+                    "provider": self.name,
+                    "authorized_models": auth_models,
+                    "model_aliases": self.alias_map(),
+                }
+                if (self.allow_same_provider_model_independence and auth_models)
+                else None
+            )
+            impl_model_identity = attach_model_evidence(
+                command_identity,
+                requested_model=pinned_model(command),
+                verified_effective_model=extract_verified_effective_model(stdout, stderr, provider=self.name),
+                model_policy=impl_model_policy,
+            )
             store.add_candidate(task_id, sha, self.name, durable_handoff=True)
-            record_implementation_identity(store, task_id, sha, execution_id, command_identity)
+            record_implementation_identity(store, task_id, sha, execution_id, impl_model_identity)
             lease.seal(sha)
             call.finish("succeeded", candidate=sha)
             provider_operations.finish_execution(store, execution_id, ExecutionStatus.SUCCEEDED, sha)
@@ -1244,6 +1366,28 @@ class RuntimeCommandAdapter:
                 _remove_temporary_provider_settings(temporary_settings)
             cleanup_confirmed = True
             provider_review_operations.note_review_cleanup()
+            from .provider_authorization import pinned_model
+            from .provider_models import extract_verified_effective_model
+
+            auth_models = list(dict.fromkeys([*self.models, *(m for _, ms in self.role_models for m in ms)]))
+            rev_model_policy: dict[str, object] | None = (
+                {
+                    "allow_same_provider_model_independence": True,
+                    "provider": self.name,
+                    "authorized_models": auth_models,
+                    "model_aliases": self.alias_map(),
+                }
+                if (self.allow_same_provider_model_independence and auth_models)
+                else None
+            )
+            note_review_identity(
+                attach_model_evidence(
+                    command_identity,
+                    requested_model=pinned_model(command),
+                    verified_effective_model=extract_verified_effective_model(stdout, stderr, provider=self.name),
+                    model_policy=rev_model_policy,
+                )
+            )
             note_call_usage(extract_usage(stdout, stderr))  # the caller records the call (it owns the store and the purpose)
             if timed_out:
                 return _review_infrastructure_failure(PROVIDER_TIMEOUT)
@@ -2110,6 +2254,11 @@ def adapters_from_config(config: StageMeshConfig, *, unattended: bool | None = N
                     (kind, _stage_command(adapter.name, command) or ())
                     for kind, command in spec.recovery_setup_actions
                 ),
+                models=spec.models,
+                role_models=spec.role_models,
+                model_aliases=spec.model_aliases,
+                model_flag=spec.model_flag,
+                allow_same_provider_model_independence=config.allow_same_provider_model_independence,
             )
         if config.research is not None:
             adapter = dataclasses.replace(

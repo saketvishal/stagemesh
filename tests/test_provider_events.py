@@ -1127,3 +1127,53 @@ def test_runtime_configures_codex_mcp_and_requires_invocation_receipt(
         assert "RAW_RESULT_MARKER" not in row["payload"]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(("mode", "timed_out"), [
+    ("legacy", True), ("progressing", False), ("silent", True),
+    ("repeated", True), ("absolute", True), ("embedded", True),
+])
+def test_implementation_deadline_uses_only_qualified_progress(mode, timed_out):
+    import subprocess
+    import sys
+    import time
+
+    from stagemesh.execution import ImplementationDeadline, communicate_bounded, popen_session_kwargs
+    from stagemesh.provider_events import ImplementationProgress
+
+    script = """
+import json, sys, time
+mode = sys.argv[1]
+print(json.dumps({'type': 'thread.started', 'thread_id': 'fixture-session'}), flush=True)
+for index in range(7):
+    time.sleep(.12)
+    item = {'type': 'file_change', 'id': str(index), 'status': 'completed',
+            'changes': [{'path': str(index) if mode != 'repeated' else 'same', 'kind': 'update'}]}
+    frame = {'type': 'item.completed', 'item': item}
+    if mode == 'embedded':
+        frame = {'type': 'item.updated', 'item': {'aggregated_output': json.dumps(frame)}}
+    if mode != 'silent':
+        print(json.dumps(frame), flush=True)
+if mode != 'progressing':
+    time.sleep(10)
+"""
+    progress = ImplementationProgress(["codex"])
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", script, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, **popen_session_kwargs(),
+    )
+    if mode == "legacy":
+        _, _, expired = communicate_bounded(child, "", .42)
+    else:
+        limits = ImplementationDeadline(time.monotonic() + (.55 if mode == "absolute" else 3), .38, progress)
+        _, _, expired = communicate_bounded(child, "", .42, implementation_deadline=limits)
+    assert expired is timed_out
+    if mode == "progressing":
+        assert progress.receipt()["events"] == 7
+    if mode in {"silent", "embedded"}:
+        assert progress.receipt()["events"] == 0
+        assert progress.receipt()["timeout_reason"] == "no_progress"
+    if mode == "absolute":
+        assert progress.receipt()["timeout_reason"] == "absolute_deadline"
+    if mode == "repeated":
+        assert progress.receipt()["timeout_reason"] == "inactivity"

@@ -117,6 +117,9 @@ class PlanningChallenge:
     required_decisions: tuple[str, ...]
     version: int = 1
     decision_requests: tuple[PlanningDecisionRequest, ...] = ()
+    planner_model: str | None = None
+    challenger_model: str | None = None
+    independence_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +271,9 @@ def _parse_planning_challenge(
         "verdict",
         "findings",
         "required_decisions",
+        "planner_model",
+        "challenger_model",
+        "independence_basis",
     }
     version = payload.get('version')
     if type(version) is int and version == 2:
@@ -279,8 +285,26 @@ def _parse_planning_challenge(
     spec_hash = _identity(payload.get("planning_spec_hash"), "planning_spec_hash", _CONTRACT_HASH, problems)
     planner = _provider_name(payload.get("planner_provider"), "planner_provider", problems)
     challenger = _provider_name(payload.get("challenger_provider"), "challenger_provider", problems)
+    raw_planner_model = payload.get("planner_model")
+    raw_challenger_model = payload.get("challenger_model")
+    raw_basis = payload.get("independence_basis")
+    planner_model = _text(raw_planner_model) if raw_planner_model is not None else None
+    challenger_model = _text(raw_challenger_model) if raw_challenger_model is not None else None
+    independence_basis = _text(raw_basis) if raw_basis is not None else None
+    if raw_planner_model is not None and planner_model is None:
+        problems.append("planner_model must be a non-empty string")
+    if raw_challenger_model is not None and challenger_model is None:
+        problems.append("challenger_model must be a non-empty string")
+    if raw_basis is not None and independence_basis not in {"independent_provider", "same_provider_distinct_verified_model"}:
+        problems.append("independence_basis must be independent_provider or same_provider_distinct_verified_model")
     if planner and challenger and planner.casefold() == challenger.casefold():
-        problems.append("planner_provider and challenger_provider must be different")
+        from .provider_models import models_are_distinct
+
+        distinct, _ = models_are_distinct(
+            planner_model, planner_model, challenger_model, challenger_model, require_verified_effective=True,
+        )
+        if independence_basis != "same_provider_distinct_verified_model" or not distinct:
+            problems.append("planner_provider and challenger_provider must be different")
     verdict = payload.get("verdict")
     if verdict not in CHALLENGE_VERDICTS:
         problems.append(f"challenge verdict must be one of {', '.join(CHALLENGE_VERDICTS)}")
@@ -337,6 +361,9 @@ def _parse_planning_challenge(
         required_decisions,
         version,
         requests,
+        planner_model,
+        challenger_model,
+        independence_basis,
     )
     return challenge, ()
 
@@ -419,6 +446,9 @@ def fit_provider_planning_challenge(payload: Any) -> FrozenPlanningChallenge:
             required_decisions=challenge.required_decisions,
             version=challenge.version,
             decision_requests=challenge.decision_requests,
+            planner_model=challenge.planner_model,
+            challenger_model=challenge.challenger_model,
+            independence_basis=challenge.independence_basis,
         )
 
     compact = _largest_fitting(fitted, _challenge_canonical_json)
@@ -501,6 +531,9 @@ def _challenge_canonical_json(challenge: PlanningChallenge) -> str:
             "required_decisions": list(challenge.required_decisions),
             **({'decision_requests': [dict(key=item.key, requirement_id=item.requirement_id)
                                      for item in challenge.decision_requests]} if challenge.version == 2 else {}),
+            **({"planner_model": challenge.planner_model} if challenge.planner_model is not None else {}),
+            **({"challenger_model": challenge.challenger_model} if challenge.challenger_model is not None else {}),
+            **({"independence_basis": challenge.independence_basis} if challenge.independence_basis is not None else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -2066,7 +2099,9 @@ def _boundary_decision(
         if (
             binding is None
             or str(binding["digest"]) != contract_hash
-            or (binding["baseline_sha"] is not None and str(binding["baseline_sha"]) != baseline_sha)
+            or not _binding_baseline_matches_or_rebased(
+                store, project, task_id, candidate_sha, contract_hash, baseline_sha, binding,
+            )
         ):
             return _approval_block(
                 APPROVAL_BINDING_STALE, "candidate contract binding differs from the approved contract or baseline", NEXT_OBTAIN_APPROVAL
@@ -2144,8 +2179,238 @@ def _trusted_planning_actor(store: Store, event_type: str, task_id: str, artifac
     return None
 
 
+def _authorized_candidate_repair_edges(
+    store: Store,
+    task_id: str,
+    *,
+    contract_hash: str | None = None,
+    approved_baseline: str | None = None,
+) -> dict[str, list[str]] | None:
+    """Return {produced_sha: [source_sha, ...]} for verified CANDIDATE_REPAIR IMPLEMENT operations,
+    or None if the authorization ledger is invalid or contains duplicate intent digests."""
+    from .provider_operations import OperationRefusal, _authorizations, _digest
+
+    try:
+        auth_receipts = _authorizations(store)
+    except (OperationRefusal, ValueError, TypeError):
+        return None
+    repair_auth_by_digest = {
+        str(r["receipt_digest"]): r
+        for r in auth_receipts
+        if r.get("reason") == "CANDIDATE_REPAIR" and str(r.get("task_id") or "") == task_id
+    }
+    seen_intent_digests: set[str] = set()
+    impl_intents: dict[str, tuple[str, str | None, str | None]] = {}
+    repair_edges: dict[str, list[str]] = {}
+    for row in store.conn.execute(
+        "SELECT payload FROM audit_events WHERE event_type='provider.operation' ORDER BY rowid ASC"
+    ):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or str(payload.get("task_id") or "") != task_id:
+            continue
+        op_event = payload.get("event")
+        if op_event == "intent":
+            digest = payload.get("digest")
+            if isinstance(digest, str) and digest:
+                if digest in seen_intent_digests:
+                    return None  # duplicate intent digest fails closed even if filtered
+                seen_intent_digests.add(digest)
+            op_inputs = payload.get("inputs")
+            if (
+                isinstance(digest, str)
+                and digest
+                and isinstance(op_inputs, dict)
+                and op_inputs.get("role") == "IMPLEMENT"
+                and isinstance(op_inputs.get("candidate_sha"), str)
+                and op_inputs["candidate_sha"]
+            ):
+                auth_digest = op_inputs.get("authorization_digest")
+                receipt = repair_auth_by_digest.get(str(auth_digest or ""))
+                if receipt is None:
+                    continue
+                allowance = receipt.get("allowance")
+                raw_inputs = {**op_inputs, "authorization_digest": None}
+                try:
+                    raw_digest = _digest(raw_inputs)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not isinstance(allowance, dict)
+                    or allowance.get("candidate_sha") != op_inputs["candidate_sha"]
+                    or receipt.get("new_inputs_digest") != raw_digest
+                ):
+                    continue
+                op_contract = op_inputs.get("contract_digest")
+                op_baseline = op_inputs.get("baseline_sha")
+                if contract_hash is not None and op_contract != contract_hash:
+                    continue
+                if approved_baseline is not None and op_baseline != approved_baseline:
+                    continue
+                impl_intents[digest] = (
+                    op_inputs["candidate_sha"],
+                    str(op_contract) if isinstance(op_contract, str) else None,
+                    str(op_baseline) if isinstance(op_baseline, str) else None,
+                )
+        elif op_event == "terminal" and payload.get("status") == "SUCCEEDED":
+            intent_digest = payload.get("intent_digest")
+            produced_sha = payload.get("candidate_sha")
+            info = impl_intents.get(str(intent_digest or ""))
+            if info is not None and isinstance(produced_sha, str) and produced_sha and produced_sha != info[0]:
+                repair_edges.setdefault(produced_sha, []).append(info[0])
+    return repair_edges
+
+
+def _binding_baseline_matches_or_rebased(
+    store: Store,
+    project: Path,
+    task_id: str,
+    candidate_sha: str,
+    contract_hash: str,
+    approved_baseline: str,
+    binding: Any,
+) -> bool:
+    """Accept an exact approved baseline match or a StageMesh-audited chain of integration.rebased
+    and authorized same-baseline IMPLEMENT CANDIDATE_REPAIR transitions anchored to the approved
+    (contract_hash, approved_baseline), with Git ancestry verified on every rebase hop."""
+    current_baseline = binding["baseline_sha"]
+    if current_baseline is None:
+        return False
+
+    repair_edges = _authorized_candidate_repair_edges(
+        store, task_id, contract_hash=contract_hash, approved_baseline=approved_baseline,
+    )
+    if repair_edges is None:
+        return False
+
+    rebased_edges: dict[str, list[tuple[str, str]]] = {}
+    derived_rebase_pairs: set[tuple[str, str]] = set()
+    for row in store.conn.execute(
+        "SELECT event_type, payload FROM audit_events WHERE event_type IN (?, ?) ORDER BY rowid ASC",
+        ("integration.rebased", _DERIVATION_EVENT),
+    ):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or str(payload.get("task_id") or "") != task_id:
+            continue
+        to_sha = payload.get("candidate_sha")
+        from_sha = payload.get("from_candidate")
+        if not isinstance(to_sha, str) or not to_sha or not isinstance(from_sha, str) or not from_sha or to_sha == from_sha:
+            continue
+        if row["event_type"] == _DERIVATION_EVENT:
+            if payload.get("kind") == "rebase":
+                derived_rebase_pairs.add((to_sha, from_sha))
+        else:
+            onto = payload.get("onto")
+            if isinstance(onto, str) and onto:
+                rebased_edges.setdefault(to_sha, []).append((from_sha, onto))
+
+    def _binding_proves(sha: str) -> bool:
+        """A rebase source counts only with a bound, same-contract, non-null approved-baseline binding."""
+        source = store.contract_binding(task_id, sha)
+        return (
+            source is not None
+            and str(source["digest"]) == contract_hash
+            and source["baseline_sha"] is not None
+            and str(source["baseline_sha"]) == approved_baseline
+        )
+
+    def _has_cross_baseline_rebase(node: str) -> bool:
+        """Fail closed: any rebase edge touching the node must have both a matching derivation
+        and a matching integration.rebased receipt with onto == approved_baseline and a proven
+        same-contract, approved-baseline source binding."""
+        node_rebased = set(rebased_edges.get(node, ()))
+        for from_sha, onto in node_rebased:
+            if onto != approved_baseline or (node, from_sha) not in derived_rebase_pairs:
+                return True
+            if not _binding_proves(from_sha):
+                return True
+        for to_sha, from_sha in derived_rebase_pairs:
+            if to_sha == node:
+                if (from_sha, approved_baseline) not in node_rebased or not _binding_proves(from_sha):
+                    return True
+        return False
+
+    def _anchor_repair_chain_acyclic(anchor_sha: str, visited: set[str]) -> bool:
+        """Verify that the approved-baseline anchor has no cross-baseline rebase edges
+        (including derived-only) and no ambiguous or cyclic repair edges."""
+        node = anchor_sha
+        for _ in range(_MAX_LINEAGE):
+            if _has_cross_baseline_rebase(node):
+                return False
+            p_edges = repair_edges.get(node) or []
+            if not p_edges:
+                return True
+            if len(p_edges) != 1:
+                return False
+            parent = p_edges[0]
+            if parent in visited:
+                return False
+            visited.add(parent)
+            node = parent
+        return False
+
+    if str(current_baseline) == approved_baseline:
+        return _anchor_repair_chain_acyclic(candidate_sha, {candidate_sha})
+
+    cur = candidate_sha
+    seen: set[str] = {cur}
+    hop_baselines: list[tuple[str, str]] = []
+    for _ in range(_MAX_LINEAGE):
+        cur_binding = store.contract_binding(task_id, cur)
+        if cur_binding is None or str(cur_binding["digest"]) != contract_hash or cur_binding["baseline_sha"] is None:
+            return False
+        cur_baseline = str(cur_binding["baseline_sha"])
+        r_edges = rebased_edges.get(cur) or []
+        p_edges = repair_edges.get(cur) or []
+        if len(r_edges) == 1 and not p_edges:
+            from_sha, onto = r_edges[0]
+            if cur_baseline != onto or (cur, from_sha) not in derived_rebase_pairs or from_sha in seen:
+                return False
+            prev_binding = store.contract_binding(task_id, from_sha)
+            if prev_binding is None or str(prev_binding["digest"]) != contract_hash or prev_binding["baseline_sha"] is None:
+                return False
+            prev_baseline = str(prev_binding["baseline_sha"])
+            hop_baselines.append((prev_baseline, onto))
+        elif len(p_edges) == 1 and not r_edges:
+            from_sha = p_edges[0]
+            if from_sha in seen:
+                return False
+            prev_binding = store.contract_binding(task_id, from_sha)
+            if (
+                prev_binding is None
+                or str(prev_binding["digest"]) != contract_hash
+                or prev_binding["baseline_sha"] is None
+                or str(prev_binding["baseline_sha"]) != cur_baseline
+            ):
+                return False
+            prev_baseline = cur_baseline
+        else:
+            return False
+        seen.add(from_sha)
+        if prev_baseline == approved_baseline:
+            if not _anchor_repair_chain_acyclic(from_sha, seen):
+                return False
+            import subprocess
+            for anc_sha, desc_sha in hop_baselines:
+                proc = subprocess.run(
+                    ["git", "-C", str(project), "merge-base", "--is-ancestor", anc_sha, desc_sha],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return False
+            return True
+        cur = from_sha
+    return False
+
+
 def _candidate_lineage(store: Store, task_id: str, candidate_sha: str) -> set[str] | None:
-    """The candidate and its unambiguous ancestors through trusted StageMesh derivation events."""
+    """The candidate and its unambiguous ancestors through trusted StageMesh derivation and repair events."""
     derived: dict[str, set[str]] = {}
     event_kinds = {_DERIVATION_EVENT: None, **_INTEGRATION_DERIVATION_EVENTS}
     for event_type, expected_kind in event_kinds.items():
@@ -2168,6 +2433,16 @@ def _candidate_lineage(store: Store, task_id: str, candidate_sha: str) -> set[st
             ):
                 continue
             derived.setdefault(child, set()).add(parent)
+
+    repair_edges = _authorized_candidate_repair_edges(store, task_id)
+    if repair_edges is None:
+        return None
+    for child, parents in repair_edges.items():
+        if _SHA.fullmatch(child) is None:
+            continue
+        for parent in parents:
+            if _SHA.fullmatch(parent) is not None and child != parent:
+                derived.setdefault(child, set()).add(parent)
 
     lineage: set[str] = set()
     resolving: set[str] = set()

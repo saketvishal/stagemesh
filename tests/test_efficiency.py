@@ -12,7 +12,6 @@ import sys
 import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -1676,12 +1675,9 @@ def _golden_merge_project(project: Path, count: int):
 def test_golden_efficiency_allocation_uses_current_exact_merges(tmp_path, monkeypatch, capsys):
     from stagemesh.domain import Stage
     from stagemesh.efficiency import format_efficiency
-    from stagemesh import workload_preflight
     from stagemesh.git import GitWorkspace
     from stagemesh.workload_preflight import DEFAULT_SNAPSHOT
 
-    # Reuse decoded manifests from the same immutable Git pins in this disposable repository.
-    monkeypatch.setattr(workload_preflight, "read_scope_manifest", lru_cache(maxsize=16)(workload_preflight.read_scope_manifest))
     project = tmp_path / "project"
     project.mkdir()
     store, _start, end = _golden_merge_project(project, 10)

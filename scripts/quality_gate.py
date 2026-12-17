@@ -13,15 +13,25 @@ import ast
 import io
 import json
 import os
+import platform
 import subprocess
 import sys
+import tempfile
 import tokenize
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from stagemesh.capability_preservation import (  # noqa: E402
+    CAPABILITIES_BOOTSTRAP_SHA,
+    CAPABILITIES_PATH,
+    CapabilityPreservationError,
+    load_capability_registry,
+    verify_capability_preservation,
+)
 from stagemesh.quality_policy import QualityPolicyError, load_quality_policy  # noqa: E402
 
 
@@ -42,7 +52,7 @@ def _git(*args: str, check: bool = True) -> str:
         ["git", *args],
         cwd=ROOT,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=False,
         timeout=60,
     )
@@ -124,7 +134,9 @@ def _type_escape_findings(paths: tuple[str, ...]) -> list[str]:
     return findings
 
 
-def _run(command: list[str], label: str, timeout: int = 300) -> dict[str, object]:
+def _run(
+    command: list[str], label: str, timeout: int = 300, *, env: dict[str, str] | None = None
+) -> dict[str, object]:
     try:
         result = subprocess.run(
             command,
@@ -133,6 +145,7 @@ def _run(command: list[str], label: str, timeout: int = 300) -> dict[str, object
             text=True,
             check=False,
             timeout=timeout,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise QualityGateFailure(f"{label} could not complete: {exc}") from exc
@@ -234,6 +247,127 @@ def _dead_code_checks(changes: ChangeSet, confidence: int) -> list[dict[str, obj
     ]
 
 
+def _head_matches_checkout(changes: ChangeSet) -> bool:
+    parents = _git("rev-list", "--parents", "-n", "1", "HEAD").split()
+    if not parents:
+        return False
+    checked_out = parents[0]
+    if changes.head == checked_out:
+        return True
+    # Only GitHub pull_request synthetic merge checkouts may differ from changes.head,
+    # and only when HEAD is a 2-parent merge of the exact base and PR head SHAs.
+    return (
+        os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        and changes.base is not None
+        and changes.base != changes.head
+        and len(parents) == 3
+        and set(parents[1:]) == {changes.base, changes.head}
+    )
+
+
+def _evidence_base(changes: ChangeSet, registry: str) -> str:
+    base = changes.base
+    if not base or base == changes.head:
+        base = _git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+    if base == changes.head:
+        # Protected main accepts merge commits, whose first parent is the previous main.
+        base = _git("rev-parse", "--verify", f"{changes.head}^1")
+    if _git("ls-tree", base, "--", registry):
+        return base
+    _git("merge-base", "--is-ancestor", CAPABILITIES_BOOTSTRAP_SHA, changes.head)
+    return CAPABILITIES_BOOTSTRAP_SHA
+
+
+def _capability_preservation_check(changes: ChangeSet) -> dict[str, object]:
+    if not _head_matches_checkout(changes):
+        raise QualityGateFailure(
+            f"capability preservation requires checked-out HEAD to match requested head ({changes.head})"
+        )
+    candidate_path = ROOT / CAPABILITIES_PATH
+    if not candidate_path.is_file():
+        raise QualityGateFailure(f"{CAPABILITIES_PATH.as_posix()} is missing")
+    try:
+        candidate_registry = load_capability_registry(candidate_path.read_text(encoding="utf-8"))
+        registry = CAPABILITIES_PATH.as_posix()
+        evidence_base = _evidence_base(changes, registry)
+        base_registry = load_capability_registry(_git("show", f"{evidence_base}:{registry}"))
+        base_files = set(_git(
+            "ls-tree", "-r", "--name-only", evidence_base, "--", "tests", "conftest.py", "pyproject.toml",
+        ).splitlines())
+
+
+        def read_base_test(path: str) -> str | None:
+            if path in base_files:
+                return _git("show", f"{evidence_base}:{path}")
+            return None
+
+        result = verify_capability_preservation(
+            ROOT,
+            base_registry=base_registry,
+            candidate_registry=candidate_registry,
+            approved_disposition_digest=None,
+            read_base_test=read_base_test,
+        )
+        targets = sorted({
+            target for cap in candidate_registry.capabilities
+            if cap.status == "active" and platform.system().lower() in cap.platforms
+            for target in (*cap.positive_targets, *cap.negative_targets)
+        })
+        return {
+            **result, "evidence_base_sha": evidence_base,
+            "evidence_base_is_candidate": evidence_base == changes.head, "platform_targets": targets,
+        }
+    except (OSError, CapabilityPreservationError) as exc:
+        raise QualityGateFailure(str(exc)) from exc
+
+
+def _validate_evidence_execution(report_path: Path, targets: set[str]) -> int:
+    try:
+        report = ET.parse(report_path)
+    except (OSError, ET.ParseError) as exc:
+        raise QualityGateFailure("capability pytest evidence is unavailable") from exc
+    passed: set[str] = set()
+    cases = list(report.iter("testcase"))
+    for case in cases:
+        location = case.get("file", "").replace(chr(92), "/")
+        target = f"{location}::{case.get('name', '').split('[', 1)[0]}"
+        if target not in targets or any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+            raise QualityGateFailure(f"capability target did not pass: {target}")
+        passed.add(target)
+    if passed != targets:
+        raise QualityGateFailure(f"capability targets were not executed: {sorted(targets - passed)}")
+    return len(cases)
+
+
+def _execute_capability_evidence(preservation: dict[str, object]) -> dict[str, object]:
+    targets = preservation["platform_targets"]
+    if not isinstance(targets, list) or not targets or not all(isinstance(target, str) for target in targets):
+        raise QualityGateFailure("capability test selection is empty or invalid for this platform")
+    environment = {
+        key: value for key, value in os.environ.items() if key not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
+    }
+    environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    # Load the installed pytest before adding the exact checkout source to its import path.
+    pytest_from_checkout = (
+        "import sys; import pytest; sys.path.insert(0, sys.argv.pop(1)); "
+        "raise SystemExit(pytest.main(sys.argv[1:]))"
+    )
+    with tempfile.TemporaryDirectory(prefix="stagemesh-capability-") as directory:
+        receipt = Path(directory) / "pytest.xml"
+        record = _run(
+            [
+                sys.executable, "-I", "-c", pytest_from_checkout, str(ROOT / "src"),
+                "-c", str(ROOT / "pyproject.toml"), "--rootdir", str(ROOT),
+                "-q", "-o", "junit_family=xunit1",
+                "--junitxml", str(receipt), *targets,
+            ],
+            "capability-test-evidence",
+            env=environment,
+        )
+        record["passed_cases"] = _validate_evidence_execution(receipt, set(targets))
+        return record
+
+
 def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
     policy = load_quality_policy(ROOT)
     if policy is None:
@@ -245,6 +379,7 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         )
     changes = _changes(mode, base, head)
     records: list[dict[str, object]] = []
+    preservation: dict[str, object] | None = None
     selected = "static" if mode == "fast" else mode
     if selected in {"static", "ci", "commit"}:
         records.extend(_static_checks(changes, policy.complexity_max))
@@ -252,6 +387,10 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         records.extend(_type_checks(changes, policy.strict_modules))
     if selected in {"dead-code", "ci", "commit"}:
         records.extend(_dead_code_checks(changes, policy.dead_code_min_confidence))
+    if selected in {"ci", "commit"}:
+        preservation = _capability_preservation_check(changes)
+    if mode == "ci" and preservation is not None:
+        records.append(_execute_capability_evidence(preservation))
     return {
         "schema": "stagemesh.quality-gate/1",
         "status": "PASS",
@@ -263,6 +402,7 @@ def run(mode: str, base: str | None, head: str | None) -> dict[str, object]:
         "changed_files": list(changes.changed),
         "added_files": list(changes.added),
         "commands": records,
+        "capability_preservation": preservation,
         "limits": {
             "complexity_max": policy.complexity_max,
             "dead_code_min_confidence": policy.dead_code_min_confidence,

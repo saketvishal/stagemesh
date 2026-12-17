@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +89,132 @@ def event_stream_command(command: tuple[str, ...] | list[str]) -> list[str]:
     raise ProviderEventError(
         f"observed skill loading is unsupported for provider executable: {executable or '(missing)'}"
     )
+
+
+class ImplementationProgress:
+    """Observe only host-emitted lifecycle records from this dispatch's stdout."""
+
+    def __init__(self, command: list[str]) -> None:
+        self.provider = Path(command[0]).stem.lower()
+        self._lock = threading.Lock()
+        self._session: str | None = None
+        self._started_at: float | None = None
+        self._first_progress: float | None = None
+        self._last_progress: float | None = None
+        self._maximum_gap = 0.0
+        self._pending: dict[str, str] = {}
+        self._completed: set[str] = set()
+        self._latest: dict[str, object] | None = None
+        self._timeout_reason: str | None = None
+
+    def command(self, command: list[str]) -> list[str]:
+        if self.provider not in {"claude", "codex"}:
+            raise ProviderEventError("workload progress is unverified for this adapter")
+        args = event_stream_command(command)
+        return _ensure_flag(args, "--verbose") if self.provider == "claude" else args
+
+    def observe(self, line: str) -> None:
+        if len(line) > 262_144:
+            return
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(event, dict):
+            return
+        observed = time.monotonic()
+        with self._lock:
+            if self.provider == "claude":
+                self._claude(event, observed)
+            elif self.provider == "codex":
+                self._codex(event, observed)
+
+    def _begin(self, session: object, observed: float) -> None:
+        if self._session is None and isinstance(session, str) and 0 < len(session) <= 128:
+            self._session = session
+            self._started_at = observed
+
+    def _track(self, key: object, name: object, args: object) -> None:
+        if not isinstance(key, str) or not key or len(key) > 128 or len(self._pending) >= 128:
+            return
+        normalized = json.dumps([name, args], sort_keys=True, separators=(",", ":"))
+        self._pending.setdefault(key, hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest())
+
+    def _complete(self, key: object, observed: float, kind: str, *, success: bool) -> None:
+        if not isinstance(key, str) or self._started_at is None:
+            return
+        digest = self._pending.pop(key, None)
+        if not success or digest is None or digest in self._completed or len(self._completed) >= 512:
+            return
+        self._completed.add(digest)
+        self._maximum_gap = max(self._maximum_gap, observed - (self._last_progress or self._started_at))
+        self._first_progress = self._first_progress or observed
+        self._last_progress = observed
+        self._latest = {"kind": kind, "observed_at": time.time(), "digest": digest}
+
+    def _claude(self, event: dict[str, Any], observed: float) -> None:
+        event_type = event.get("type")
+        session = event.get("session_id")
+        if event_type == "system" and event.get("subtype") == "init":
+            self._begin(session, observed)
+        if self._session is None or session != self._session:
+            return
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            return
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if event_type == "assistant" and item.get("type") == "tool_use":
+                name = item.get("name")
+                args = item.get("input")
+                if name in ("Bash", "Edit", "MultiEdit", "Write") and isinstance(args, dict) and args:
+                    self._track(item.get("id"), name, args)
+            elif event_type == "user" and item.get("type") == "tool_result":
+                self._complete(item.get("tool_use_id"), observed, "completed_tool", success=item.get("is_error", False) is False)
+
+    def _codex(self, event: dict[str, Any], observed: float) -> None:
+        event_type = event.get("type")
+        if event_type == "thread.started":
+            self._begin(event.get("thread_id"), observed)
+        if self._session is None:
+            return
+        item = event.get("item")
+        if not isinstance(item, dict):
+            return
+        key = item.get("id")
+        if item.get("type") == "command_execution":
+            command = item.get("command")
+            if event_type == "item.started" and isinstance(command, str) and command:
+                self._track(key, "command_execution", command)
+            elif event_type == "item.completed":
+                self._complete(key, observed, "completed_tool", success=type(item.get("exit_code")) is int and item["exit_code"] == 0)
+        elif item.get("type") == "file_change" and event_type == "item.completed" and item.get("status") == "completed":
+            changes = item.get("changes")
+            if isinstance(changes, list) and changes:
+                self._track(key, "file_change", changes)
+                self._complete(key, observed, "file_change", success=True)
+
+    def check_timeout(self, now: float, *, started: float, legacy_at: float, absolute_at: float, inactivity: float) -> bool:
+        with self._lock:
+            if now >= absolute_at:
+                self._timeout_reason = "absolute_deadline"
+            elif self._started_at is None or self._started_at >= legacy_at:
+                if now >= legacy_at:
+                    self._timeout_reason = "startup_deadline"
+            elif self._first_progress is None or self._last_progress is None:
+                if now >= min(legacy_at, max(started, self._started_at) + inactivity):
+                    self._timeout_reason = "no_progress"
+            elif self._first_progress >= legacy_at:
+                self._timeout_reason = "no_progress"
+            elif self._maximum_gap >= inactivity or now >= self._last_progress + inactivity:
+                self._timeout_reason = "inactivity"
+            return self._timeout_reason is not None
+
+    def receipt(self) -> dict[str, object]:
+        with self._lock:
+            return {"events": len(self._completed), "last": self._latest, "timeout_reason": self._timeout_reason}
 
 
 def provider_event_response(stdout: str) -> str | None:

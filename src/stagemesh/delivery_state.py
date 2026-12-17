@@ -145,6 +145,10 @@ _CREATION_FIELDS = {"task_id", "repository", "base", "head_ref", "candidate_sha"
 _NOT_STARTED_REASONS = {"deadline_before_spawn", "executable_not_found"}
 
 
+def _creation_fields(value: dict[str, Any]) -> set[str]:
+    return _CREATION_FIELDS | ({"draft"} if value.get("draft") is True else set())
+
+
 def _release_unstarted_intent(active: dict[str, dict[str, Any]], receipt: Any) -> str:
     if (not isinstance(receipt, dict) or set(receipt) != {"version", "task_id", "intent_id", "intent_digest", "reason"}
             or type(receipt["version"]) is not int or receipt["version"] != 1
@@ -170,8 +174,8 @@ def _creation_intents(store: Store, task_id: str) -> dict[str, dict[str, Any]]:
             if row["event_type"] == PR_CREATION_NOT_STARTED:
                 active_digests.remove(_release_unstarted_intent(active, value))
                 continue
-            if (not isinstance(value, dict) or set(value) != _CREATION_FIELDS | {"version", "intent_digest"}
-                    or type(value["version"]) is not int or value["version"] != 1
+            if (not isinstance(value, dict) or set(value) != _creation_fields(value) | {"version", "intent_digest"}
+                    or type(value["version"]) is not int or value["version"] != (2 if value.get("draft") else 1)
                     or any(not isinstance(value[key], str) or not value[key] for key in
                            ("task_id", "repository", "base", "head_ref", "candidate_sha"))
                     or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value["candidate_sha"])
@@ -213,7 +217,7 @@ def reserved_pr_branch(store: Store, identity: dict[str, Any]) -> str | None:
     """Recover the exact reserved branch, or hold if another authority owns an unresolved write."""
     branch = None
     for value in _creation_intents(store, str(identity["task_id"])).values():
-        if all(value[key] == item for key, item in identity.items()):
+        if value.get("draft") == identity.get("draft") and all(value.get(key) == item for key, item in identity.items()):
             if branch is not None:
                 raise RuntimeError("pr_creation_history_invalid: multiple intents match the same authority")
             branch = value["head_ref"]
@@ -229,12 +233,12 @@ def pr_creation_consumed(store: Store, identity: dict[str, Any]) -> bool:
 def reserve_pr_creation(store: Store, identity: dict[str, Any]) -> str:
     """Consume one external-write reservation in the existing ledger before starting any process."""
     from .exact_delivery import digest
-    if set(identity) != _CREATION_FIELDS or store.get_task(str(identity.get("task_id"))) is None:
+    if set(identity) != _creation_fields(identity) or store.get_task(str(identity.get("task_id"))) is None:
         raise RuntimeError("pr_creation_identity_invalid")
     with store.conn.atomic():
         if pr_creation_consumed(store, identity):
             raise RuntimeError("pr_creation_outcome_unknown: exact hosted metadata must reconcile the retained intent")
-        value = {"version": 1, **identity}
+        value = {"version": 2 if identity.get("draft") else 1, **identity}
         value["intent_digest"] = digest(value)
         intent_id = record_audit(store, PR_CREATION_INTENT, value)
         _creation_intents(store, str(identity["task_id"]))
