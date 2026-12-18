@@ -40,6 +40,24 @@ def command_snapshot(provider: str, command: Sequence[str], aliases: Sequence[Se
             "alias_digests": sorted({digest, *(command_digest(c) for c in aliases)})}
 
 
+def attach_model_evidence(
+    snapshot: dict,
+    *,
+    requested_model: str | None = None,
+    verified_effective_model: str | None = None,
+    model_policy: dict | None = None,
+) -> dict:
+    """Attach optional model-bound receipt fields without mutating the base command snapshot."""
+    enriched = dict(snapshot)
+    if requested_model is not None:
+        enriched["requested_model"] = requested_model
+    if verified_effective_model is not None:
+        enriched["verified_effective_model"] = verified_effective_model
+    if model_policy is not None:
+        enriched["model_policy"] = model_policy
+    return enriched
+
+
 def note_review_identity(snapshot: dict) -> None:
     _review_identity.set(snapshot)
 
@@ -137,10 +155,19 @@ def implementation_identity(store: Store, task_id: str, candidate_sha: str) -> d
             result = None
             if identities and len({r["command_digest"] for r in identities}) == 1:
                 origins = sorted({(o["execution_id"], o["candidate_sha"]) for r in identities for o in r["origins"]})
+                req_models = [r.get("requested_model") for r in identities if isinstance(r.get("requested_model"), str) and r.get("requested_model")]
+                eff_models = [r.get("verified_effective_model") for r in identities if isinstance(r.get("verified_effective_model"), str) and r.get("verified_effective_model")]
+                policies = [r.get("model_policy") for r in identities if isinstance(r.get("model_policy"), dict)]
                 result = {"provider": candidate["produced_by"], "command_digest": identities[0]["command_digest"],
                           "alias_digests": sorted({a for r in identities for a in r["alias_digests"]}),
                           "execution_ids": [execution for execution, _ in origins],
                           "origins": [{"execution_id": execution, "candidate_sha": origin} for execution, origin in origins]}
+                if len(req_models) == len(identities) and len(set(req_models)) == 1:
+                    result["requested_model"] = req_models[0]
+                if len(eff_models) == len(identities) and len(set(eff_models)) == 1:
+                    result["verified_effective_model"] = eff_models[0]
+                if len(policies) == len(identities) and len({json.dumps(p, sort_keys=True) for p in policies}) == 1:
+                    result["model_policy"] = policies[0]
             memo[sha] = result
             return result
         finally:
@@ -153,9 +180,10 @@ def implementation_identity(store: Store, task_id: str, candidate_sha: str) -> d
 class _ImplementationLineage:
     """Project verified operation ancestry without inferring provider accounts."""
 
-    def __init__(self, store: Store, task: str):
+    def __init__(self, store: Store, task: str, *, root_candidate: str | None = None):
         from . import provider_operations as operations
         self.store, self.task, self.operations = store, task, operations
+        self.root_candidate = root_candidate
         self.history = operations._history(store)
         self.origins: dict[str, dict] = {}
         self.visiting: set[str] = set()
@@ -199,8 +227,14 @@ class _ImplementationLineage:
 
     def _check_direct(self, value: dict, sha: str) -> None:
         expected = {"provider", "command_digest", "alias_digests", "task_id", "candidate_sha", "execution_id"}
-        if set(value) != expected or not valid_command_snapshot(value):
+        optional = {"requested_model", "verified_effective_model", "model_policy"}
+        if not expected <= set(value) or (set(value) - expected) - optional or not valid_command_snapshot(value):
             raise ValueError("invalid direct identity")
+        for key in ("requested_model", "verified_effective_model"):
+            if key in value and (not isinstance(value[key], str) or not value[key].strip()):
+                raise ValueError("invalid direct model identity")
+        if "model_policy" in value and not isinstance(value["model_policy"], dict):
+            raise ValueError("invalid direct model policy")
         candidate = self.store.conn.execute("SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (self.task, sha)).fetchone()
         if candidate is None or candidate["produced_by"] != value["provider"]:
             raise ValueError("candidate producer mismatch")
@@ -224,7 +258,7 @@ class _ImplementationLineage:
         matches = [row for row in self.history if row["event"] == "intent"
                    and row["execution_id"] == origin["execution_id"]]
         if not matches:
-            if self._has_governed_or_repair_history():
+            if self._has_governed_or_repair_history() and not self._is_superseded_legacy_origin(origin):
                 raise ValueError("incomplete governed implementation history")
             self.origins[origin["execution_id"]] = {
                 **origin, "provider": identity["provider"], "command_digest": identity["command_digest"],
@@ -277,6 +311,66 @@ class _ImplementationLineage:
             {key: value for key, value in proof.items() if key != "receipt_digest"}
         ):
             raise ValueError("invalid implementation executable qualification digest")
+
+    def _is_superseded_legacy_origin(self, origin: dict) -> bool:
+        """Allow a pre-governed ancestor explicitly superseded before governed IMPLEMENT began while keeping it in origins."""
+        from .recovery import _candidate_superseded
+
+        sha = origin.get("candidate_sha")
+        execution_id = origin.get("execution_id")
+        if not isinstance(sha, str) or not isinstance(execution_id, str):
+            return False
+        if self.root_candidate is None or _candidate_superseded(self.store, self.task, self.root_candidate):
+            return False
+        if not _candidate_superseded(self.store, self.task, sha):
+            return False
+        qual = self.store.conn.execute(
+            "SELECT 1 FROM audit_events WHERE event_type='provider.dispatch_qualification' "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.execution_id')=? LIMIT 1",
+            (execution_id,),
+        ).fetchone()
+        if qual is not None:
+            return False
+        gov_row = self.store.conn.execute(
+            "SELECT MIN(rowid) AS earliest_rowid, MIN(created_at) AS earliest_ts FROM audit_events "
+            "WHERE json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND ("
+            "  (event_type=? AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.event')='intent' "
+            "   AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.inputs.role')='IMPLEMENT') "
+            "  OR event_type=? "
+            "  OR (event_type='provider.dispatch_qualification' "
+            "      AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.inputs.role')='IMPLEMENT')"
+            ")",
+            (self.task, self.operations.EVENT, self.operations.AUTH_EVENT),
+        ).fetchone()
+        if gov_row is None or gov_row["earliest_rowid"] is None or gov_row["earliest_ts"] is None:
+            return False
+        earliest_rowid = int(gov_row["earliest_rowid"])
+        earliest_ts = float(gov_row["earliest_ts"])
+        superseded_before = False
+        for row in self.store.conn.execute(
+            "SELECT payload FROM audit_events WHERE event_type='task.baseline_advanced' "
+            "AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.task_id')=? "
+            "AND rowid < ?",
+            (self.task, earliest_rowid),
+        ).fetchall():
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            items = payload.get("superseded_candidates") if isinstance(payload, dict) else None
+            if isinstance(items, list) and sha in items:
+                superseded_before = True
+                break
+        if not superseded_before:
+            return False
+        exec_row = self.store.conn.execute(
+            "SELECT started_at FROM executions WHERE id=? AND task_id=?",
+            (execution_id, self.task),
+        ).fetchone()
+        if exec_row is None or exec_row["started_at"] is None:
+            return False
+        return float(exec_row["started_at"]) < earliest_ts
 
     def _has_governed_or_repair_history(self) -> bool:
         if any(row["event"] == "intent" and row["task_id"] == self.task
@@ -372,9 +466,13 @@ def require_independent_implementation_lineage(
     """Governed review rejects every recorded contributor, including failed attempts."""
     from .provider_operations import OperationRefusal
     try:
+        from .recovery import _candidate_superseded
+
         if not valid_command_snapshot(reviewer):
             raise ValueError("invalid reviewer")
-        lineage = _ImplementationLineage(store, task)
+        if _candidate_superseded(store, task, candidate):
+            raise ValueError("superseded candidate")
+        lineage = _ImplementationLineage(store, task, root_candidate=candidate)
         identity = lineage.candidate(candidate)
         origins = sorted(lineage.origins.values(), key=lambda row: row["execution_id"])
         providers = sorted({row["provider"].casefold() for row in origins})

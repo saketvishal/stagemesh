@@ -76,6 +76,20 @@ class ProviderSpec:
     review_command: str | None = None
     recovery_setup_actions: tuple[tuple[str, str], ...] = ()
     operator_models: tuple[str, ...] = ()  # operator input, never an entitlement or runtime model pin
+    models: tuple[str, ...] = ()  # ordered authorized models for autonomous model routing/fallback
+    role_models: tuple[tuple[str, tuple[str, ...]], ...] = ()  # per-role ordered authorized models
+    model_aliases: tuple[tuple[str, str], ...] = ()  # explicit alias -> canonical model map
+    model_flag: str | None = None  # optional CLI option (--model / -m)
+
+    def models_for_role(self, role: str) -> tuple[str, ...]:
+        key = role.strip().upper()
+        for configured_role, entries in self.role_models:
+            if configured_role == key:
+                return entries
+        return self.models
+
+    def alias_map(self) -> dict[str, str]:
+        return dict(self.model_aliases)
 
 
 @dataclass(frozen=True)
@@ -197,13 +211,14 @@ def _adverse_review_policy(data: dict[str, object]) -> AdverseReviewPolicy:
 
 def _planning_gate_policy(
     data: dict[str, object], known_providers: set[str], governance_profile: str | None = None
-) -> tuple[bool, bool, str | None, str | None]:
+) -> tuple[bool, bool, str | None, str | None, bool]:
     """Opt-in planning policy; absent means no pre-implementation gate."""
     unknown = set(data) - {
         "require_approved_spec",
         "require_plan_challenge",
         "planner_provider",
         "challenger_provider",
+        "allow_same_provider_model_independence",
         "approval_authority",  # parsed separately by _approval_authority
     }
     if unknown:
@@ -211,6 +226,11 @@ def _planning_gate_policy(
     governed = governance_profile == "governed-sdd"
     require_spec = data.get("require_approved_spec", governed)
     require_challenge = data.get("require_plan_challenge", governed)
+    allow_same_provider_models = data.get("allow_same_provider_model_independence", False)
+    if not isinstance(allow_same_provider_models, bool):
+        raise ConfigValidationError(
+            "planning_gate.allow_same_provider_model_independence must be a boolean"
+        )
     planner_provider = _string(data.get("planner_provider"))
     challenger_provider = _string(data.get("challenger_provider"))
     for field_name, provider in (
@@ -237,6 +257,10 @@ def _planning_gate_policy(
         raise ConfigValidationError(
             "planning_gate.require_plan_challenge requires require_approved_spec=true"
         )
+    if allow_same_provider_models and not require_challenge:
+        raise ConfigValidationError(
+            "planning_gate.allow_same_provider_model_independence requires require_plan_challenge=true"
+        )
     if (planner_provider or challenger_provider) and not require_spec:
         raise ConfigValidationError(
             "planning_gate provider roles require require_approved_spec=true"
@@ -258,7 +282,8 @@ def _planning_gate_policy(
                 f"planning_gate.{field_name} references unknown provider: {provider}"
             )
     if (
-        planner_provider is not None
+        not allow_same_provider_models
+        and planner_provider is not None
         and challenger_provider is not None
         and planner_provider.casefold() == challenger_provider.casefold()
     ):
@@ -269,7 +294,7 @@ def _planning_gate_policy(
         raise ConfigValidationError(
             "governance_profile governed-sdd requires distinct planning_gate planner_provider and challenger_provider"
         )
-    return require_spec, require_challenge, planner_provider, challenger_provider
+    return require_spec, require_challenge, planner_provider, challenger_provider, allow_same_provider_models
 
 
 def _approval_authority(data: dict[str, object]) -> ApprovalAuthority | None:
@@ -485,6 +510,7 @@ class StageMeshConfig:
     providers_explicit: bool
     governance_profile: str | None = None
     require_independent_review: bool = True
+    allow_same_provider_model_independence: bool = False
     integration_ref: str | None = None
     provider_pools: dict[str, tuple[str, ...]] = field(default_factory=dict)
     provider_failure_cooldown_seconds: float = 900.0
@@ -505,6 +531,7 @@ class StageMeshConfig:
     require_plan_challenge: bool = False
     planner_provider: str | None = None
     challenger_provider: str | None = None
+    planning_allow_same_provider_model_independence: bool = False
     approval_authority: ApprovalAuthority | None = None  # None: legacy approval behavior
     research: ResearchConfig | None = None
     driver: DriverInstallConfig | None = None
@@ -574,6 +601,9 @@ def load_config(
     require_review = routing_data.get("require_independent_review", True)
     if not isinstance(require_review, bool):
         raise ConfigValidationError("routing.require_independent_review must be a boolean")
+    allow_same_provider_models = routing_data.get("allow_same_provider_model_independence", False)
+    if not isinstance(allow_same_provider_models, bool):
+        raise ConfigValidationError("routing.allow_same_provider_model_independence must be a boolean")
     if governance_profile == "governed-sdd" and not require_review:
         raise ConfigValidationError(
             "governance_profile governed-sdd requires routing.require_independent_review=true"
@@ -627,6 +657,7 @@ def load_config(
         require_plan_challenge,
         planner_provider,
         challenger_provider,
+        planning_allow_same_provider_models,
     ) = _planning_gate_policy(
         _optional_mapping(data, "planning_gate"), known, governance_profile
     )
@@ -665,6 +696,7 @@ def load_config(
         providers_explicit=providers_explicit,
         governance_profile=governance_profile,
         require_independent_review=require_review,
+        allow_same_provider_model_independence=allow_same_provider_models,
         integration_ref=integration_ref,
         provider_pools=provider_pools,
         provider_failure_cooldown_seconds=float(cooldown),
@@ -685,6 +717,7 @@ def load_config(
         require_plan_challenge=require_plan_challenge,
         planner_provider=planner_provider,
         challenger_provider=challenger_provider,
+        planning_allow_same_provider_model_independence=planning_allow_same_provider_models,
         approval_authority=approval_authority,
         research=_research_config(_optional_mapping(data, "research"), known),
         driver=_driver_install_config(_optional_mapping(data, "driver")) if "driver" in data else None,
@@ -789,6 +822,7 @@ def _parse_providers(data: dict[str, object]) -> tuple[dict[str, str], dict[str,
             unknown = set(value) - {
                 "command", "capabilities", "priority", "weight", "max_concurrency", "implement_command", "review_command",
                 "commands", "recovery_setup_actions", "operator_models",
+                "models", "role_models", "model_aliases", "model_flag",
             }
             if unknown:
                 raise ConfigValidationError(f"provider {name} has unsupported keys: {', '.join(sorted(unknown))}")
@@ -806,6 +840,10 @@ def _parse_providers(data: dict[str, object]) -> tuple[dict[str, str], dict[str,
                 max_concurrency=_provider_int(name, "max_concurrency", value.get("max_concurrency"), minimum=1),
                 recovery_setup_actions=_recovery_setup_actions(name, value.get("recovery_setup_actions")),
                 operator_models=_operator_models(name, value.get("operator_models")),
+                models=_operator_models(name, value.get("models")),
+                role_models=_role_models(name, value.get("role_models")),
+                model_aliases=_model_aliases(name, value.get("model_aliases")),
+                model_flag=_model_flag(name, value.get("model_flag")),
             )
         else:
             command = _string(value)
@@ -828,6 +866,59 @@ def _operator_models(name: str, value: object) -> tuple[str, ...]:
             raise ConfigValidationError(f"provider {name} operator_models contains a duplicate model ID")
         models.append(model)
     return tuple(models)
+
+
+_MODEL_ROLES = frozenset({"PLANNER", "CHALLENGER", "IMPLEMENT", "REVIEW", "REVIEW_ADVERSE", "REMEDIATION"})
+
+
+def _role_models(name: str, value: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise ConfigValidationError(f"provider {name} role_models must be an object keyed by role")
+    entries: list[tuple[str, tuple[str, ...]]] = []
+    for raw_role, raw_models in value.items():
+        role = str(raw_role).strip().upper()
+        if role not in _MODEL_ROLES:
+            raise ConfigValidationError(
+                f"provider {name} role_models has unsupported role {raw_role!r} (use {', '.join(sorted(_MODEL_ROLES))})"
+            )
+        parsed = _operator_models(name, raw_models)
+        if not parsed:
+            raise ConfigValidationError(f"provider {name} role_models.{role} must be a non-empty list of model IDs")
+        entries.append((role, parsed))
+    return tuple(sorted(entries))
+
+
+def _model_aliases(name: str, value: object) -> tuple[tuple[str, str], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise ConfigValidationError(f"provider {name} model_aliases must be an object mapping alias to canonical model ID")
+    entries: list[tuple[str, str]] = []
+    for raw_alias, raw_target in value.items():
+        if (
+            not isinstance(raw_alias, str) or not raw_alias.strip() or len(raw_alias) > 128
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+\-]*", raw_alias)
+            or not isinstance(raw_target, str) or not raw_target.strip() or len(raw_target) > 128
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+\-]*", raw_target)
+        ):
+            raise ConfigValidationError(f"provider {name} model_aliases must map valid model IDs")
+        entries.append((raw_alias, raw_target))
+    alias_dict = dict(entries)
+    from .provider_models import canonical_model_id
+    for alias in alias_dict:
+        if canonical_model_id(alias, alias_dict) is None:
+            raise ConfigValidationError(f"provider {name} model_aliases contains a cyclic or overlong alias chain")
+    return tuple(sorted(entries))
+
+
+def _model_flag(name: str, value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in {"--model", "-m"}:
+        raise ConfigValidationError(f"provider {name} model_flag must be '--model' or '-m'")
+    return value
 
 
 def _recovery_setup_actions(name: str, value: object) -> tuple[tuple[str, str], ...]:

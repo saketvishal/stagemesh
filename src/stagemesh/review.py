@@ -5,6 +5,7 @@ import inspect
 import json
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -429,12 +430,19 @@ def validate_role_evidence(
     if errors:
         return errors
     actors = {"implementer": implementer, **evidence}
+    model_keys = ("requested_model", "verified_effective_model", "model_policy")
     for role, item in actors.items():
         for other, other_item in actors.items():
-            if role < other and not _independent_commands(
-                str(item.get("provider")), str(other_item.get("provider")), item, other_item,
-            ):
-                errors.append(f"{role} and {other} must have distinct command identities")
+            if role < other:
+                require_verified = any(k in item or k in other_item for k in model_keys)
+                if not _independent_commands(
+                    str(item.get("provider")),
+                    str(other_item.get("provider")),
+                    item,
+                    other_item,
+                    require_verified_model_for_same_provider=require_verified,
+                ):
+                    errors.append(f"{role} and {other} must have distinct command identities")
     errors.extend(command_alias_errors({role: str(item.get("command")) for role, item in actors.items()}))
     return errors
 
@@ -499,12 +507,94 @@ def _review_pair_verified(
         return False
     if set(normal["alias_digests"]) & set(adverse["alias_digests"]):
         return False
+    if _same_provider(str(normal.get("provider", "")), str(adverse.get("provider", ""))) and not same_provider_role_pair_verified(
+        normal, adverse, payload
+    ):
+        return False
     if validate_role_evidence(roles, candidate_sha=candidate_sha, policy=policy,
                               implementer={**frozen, "command": payload["implementer_command"]}):
         return False
     # A copied execution ID cannot relabel a previous adverse invocation as normal.
     return any(p.get("review_role") == ROLE_NORMAL and _payload_role(p, ROLE_NORMAL) == normal
                for p in store.bound_evidence_payloads(task_id, candidate_sha, EvidenceKind.REVIEW, contract_hash))
+
+
+def _valid_role_model_policy(policy: object, provider: str) -> tuple[tuple[str, ...], dict[str, str]] | None:
+    if (
+        not isinstance(policy, dict)
+        or policy.get("allow_same_provider_model_independence") is not True
+        or not isinstance(policy.get("provider"), str)
+        or not _same_provider(policy["provider"], provider)
+        or not isinstance(policy.get("authorized_models"), list)
+        or not policy["authorized_models"]
+        or not all(isinstance(m, str) and m.strip() for m in policy["authorized_models"])
+    ):
+        return None
+    raw_aliases = policy.get("model_aliases")
+    if raw_aliases is not None and (
+        not isinstance(raw_aliases, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_aliases.items())
+    ):
+        return None
+    return tuple(policy["authorized_models"]), dict(raw_aliases or {})
+
+
+def same_provider_role_pair_verified(
+    normal: Mapping[str, object],
+    adverse: Mapping[str, object],
+    payload: Mapping[str, object] | None = None,
+) -> bool:
+    """Shared verification for same-provider normal+adverse pairs used by both adverse_gate and efficiency.
+
+    Always enforces the frozen per-role `model_policy` recorded at execution time; never allows callers to
+    retroactively authorize a pair lacking frozen policy evidence, and evaluates both roles' policies independently.
+    """
+    from .provider_models import canonical_model_id, models_are_distinct
+
+    provider = str(adverse.get("provider") or "")
+    if not _same_provider(str(normal.get("provider") or ""), provider):
+        return True
+    if payload is None or payload.get("adverse_role_independence_basis") != "same_provider_distinct_verified_model":
+        return False
+    normal_pol = _valid_role_model_policy(normal.get("model_policy"), provider)
+    adverse_pol = _valid_role_model_policy(adverse.get("model_policy"), provider)
+    if normal_pol is None or adverse_pol is None:
+        return False
+    normal_allowed, normal_aliases = normal_pol
+    adverse_allowed, adverse_aliases = adverse_pol
+    norm_req = normal.get("requested_model") if isinstance(normal.get("requested_model"), str) else None
+    norm_eff = normal.get("verified_effective_model") if isinstance(normal.get("verified_effective_model"), str) else None
+    adv_req = adverse.get("requested_model") if isinstance(adverse.get("requested_model"), str) else None
+    adv_eff = adverse.get("verified_effective_model") if isinstance(adverse.get("verified_effective_model"), str) else None
+    ok_normal, _ = models_are_distinct(
+        norm_req, norm_eff, adv_req, adv_eff,
+        aliases=normal_aliases,
+        require_verified_effective=True,
+        authorized_models=normal_allowed,
+    )
+    if not ok_normal:
+        return False
+    ok_adverse, _ = models_are_distinct(
+        norm_req, norm_eff, adv_req, adv_eff,
+        aliases=adverse_aliases,
+        require_verified_effective=True,
+        authorized_models=adverse_allowed,
+    )
+    if not ok_adverse:
+        return False
+    # Also ensure each role's own resolved canonical model (under its own frozen policy) does not collide with the other's.
+    own_norm_eff = canonical_model_id(norm_eff, normal_aliases)
+    own_adv_eff = canonical_model_id(adv_eff, adverse_aliases)
+    own_norm_req = canonical_model_id(norm_req, normal_aliases)
+    own_adv_req = canonical_model_id(adv_req, adverse_aliases)
+    if None in (own_norm_eff, own_adv_eff, own_norm_req, own_adv_req):
+        return False
+    return (
+        own_norm_eff != own_adv_eff
+        and own_norm_req != own_adv_req
+        and own_norm_eff != own_adv_req
+        and own_adv_eff != own_norm_req
+    )
 
 
 def adverse_outcome(adverse: dict[str, object], policy: AdverseReviewPolicy) -> str:
@@ -814,8 +904,17 @@ def _same_provider(left: str, right: str) -> bool:
 
 
 def _independent_commands(
-    implementer: str | None, reviewer: str, implementation_identity: object, review_identity: object,
+    implementer: str | None,
+    reviewer: str,
+    implementation_identity: object,
+    review_identity: object,
+    *,
+    require_verified_model_for_same_provider: bool = False,
+    aliases: dict[str, str] | None = None,
+    authorized_models: tuple[str, ...] = (),
 ) -> bool:
+    from .provider_models import models_are_distinct
+
     if not implementer or not reviewer:
         return False
     if (
@@ -824,7 +923,72 @@ def _independent_commands(
         and _same_provider(implementation_identity["provider"], implementer)
         and _same_provider(review_identity["provider"], reviewer)
     ):
-        return not set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"])
+        if set(implementation_identity["alias_digests"]).intersection(review_identity["alias_digests"]):
+            return False
+        if _same_provider(implementer, reviewer) and require_verified_model_for_same_provider:
+            from .provider_models import canonical_model_id
+
+            impl_pol = _valid_role_model_policy(implementation_identity.get("model_policy"), implementer)
+            rev_pol = _valid_role_model_policy(review_identity.get("model_policy"), reviewer)
+            if impl_pol is None or rev_pol is None:
+                return False
+            impl_allowed, impl_aliases = impl_pol
+            rev_allowed, rev_aliases = rev_pol
+            impl_req = implementation_identity.get("requested_model")
+            impl_eff = implementation_identity.get("verified_effective_model")
+            rev_req = review_identity.get("requested_model")
+            rev_eff = review_identity.get("verified_effective_model")
+            impl_req_s = impl_req if isinstance(impl_req, str) else None
+            impl_eff_s = impl_eff if isinstance(impl_eff, str) else None
+            rev_req_s = rev_req if isinstance(rev_req, str) else None
+            rev_eff_s = rev_eff if isinstance(rev_eff, str) else None
+            ok_impl, _ = models_are_distinct(
+                impl_req_s,
+                impl_eff_s,
+                rev_req_s,
+                rev_eff_s,
+                aliases=impl_aliases,
+                require_verified_effective=True,
+                authorized_models=impl_allowed,
+            )
+            if not ok_impl:
+                return False
+            ok_rev, _ = models_are_distinct(
+                impl_req_s,
+                impl_eff_s,
+                rev_req_s,
+                rev_eff_s,
+                aliases=rev_aliases,
+                require_verified_effective=True,
+                authorized_models=rev_allowed,
+            )
+            if not ok_rev:
+                return False
+            if authorized_models:
+                ok_live, _ = models_are_distinct(
+                    impl_req_s,
+                    impl_eff_s,
+                    rev_req_s,
+                    rev_eff_s,
+                    aliases=aliases,
+                    require_verified_effective=True,
+                    authorized_models=authorized_models,
+                )
+                if not ok_live:
+                    return False
+            own_impl_eff = canonical_model_id(impl_eff_s, impl_aliases)
+            own_rev_eff = canonical_model_id(rev_eff_s, rev_aliases)
+            own_impl_req = canonical_model_id(impl_req_s, impl_aliases)
+            own_rev_req = canonical_model_id(rev_req_s, rev_aliases)
+            if None in (own_impl_eff, own_rev_eff, own_impl_req, own_rev_req):
+                return False
+            return (
+                own_impl_eff != own_rev_eff
+                and own_impl_req != own_rev_req
+                and own_impl_eff != own_rev_req
+                and own_rev_eff != own_impl_req
+            )
+        return True
     return not _same_provider(implementer, reviewer)
 
 
@@ -832,6 +996,23 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
     """Accept executed review by an independent command, including proof for a shared provider."""
     implementer = payload.get("implementer_provider")
     reviewer = payload.get("review_provider")
+    impl_id = payload.get("implementation_command_identity")
+    rev_id = payload.get("review_command_identity")
+    model_keys = ("requested_model", "verified_effective_model", "model_policy")
+    has_model_fields = bool(
+        payload.get("implementer_effective_model")
+        or payload.get("review_effective_model")
+        or (isinstance(impl_id, dict) and any(k in impl_id for k in model_keys))
+        or (isinstance(rev_id, dict) and any(k in rev_id for k in model_keys))
+    )
+    require_verified = payload.get("independence_basis") == "same_provider_distinct_verified_model" or (
+        isinstance(implementer, str)
+        and isinstance(reviewer, str)
+        and _same_provider(implementer, reviewer)
+        and has_model_fields
+    )
+    if require_verified and payload.get("independence_basis") != "same_provider_distinct_verified_model":
+        return False
     return bool(
         payload.get("independent_reviewer") is True
         and payload.get("review_execution_invoked") is True
@@ -839,8 +1020,13 @@ def independent_review_verified(payload: dict[str, object]) -> bool:
         and isinstance(reviewer, str)
         and implementer
         and reviewer
-        and _independent_commands(implementer, reviewer, payload.get("implementation_command_identity"),
-                                  payload.get("review_command_identity"))
+        and _independent_commands(
+            implementer,
+            reviewer,
+            impl_id,
+            rev_id,
+            require_verified_model_for_same_provider=require_verified,
+        )
     )
 
 
@@ -912,15 +1098,155 @@ class Reviewer:
                        and _role_execution_verified(store, task_id, candidate_sha, bound.digest, self.adverse_policy,
                                                    ROLE_NORMAL, _payload_role(p, ROLE_NORMAL))
                        and p["review_roles"][ROLE_NORMAL].get("verdict") == VERDICT_PASS), None)
+        if normal is not None:
+            refresh_excluded = self._model_bound_normal_refresh_exclusions(
+                store, task_id, candidate_sha, project, normal,
+            )
+            if refresh_excluded is not None:
+                return self._review_role(
+                    store, task_id, candidate_sha, project,
+                    role=ROLE_NORMAL,
+                    preferred_providers=preferred_providers,
+                    refresh_model_identity=True,
+                    refresh_excluded_commands=refresh_excluded,
+                )
         return self._review_role(store, task_id, candidate_sha, project,
                                  role=ROLE_ADVERSE if normal else ROLE_NORMAL,
                                  preferred_providers=preferred_providers,
                                  prior_roles={ROLE_NORMAL: normal} if normal else None)
 
+    def _model_bound_normal_refresh_exclusions(
+        self, store: Store, task_id: str, candidate_sha: str, project: Path, normal: Mapping[str, object],
+    ) -> tuple[str, ...] | None:
+        """Return command digests to exclude during a model-bound NORMAL refresh (possibly empty tuple),
+        or None when no refresh should happen. Only authorizes refresh when an unmodeled historic NORMAL
+        review blocks same-provider model-based ADVERSE, no cross-provider ADVERSE reviewer is eligible,
+        and an eligible provider can satisfy both REVIEW_NORMAL and REVIEW_ADVERSE with distinct canonical
+        live-qualified models. Excludes any NORMAL variant whose canonical model would leave no distinct
+        ADVERSE model available."""
+        if self.review_pool is None:
+            return None
+        if not getattr(self.review_pool, "allow_same_provider_model_independence", False):
+            return None
+        model_routing_enabled = getattr(self.review_pool, "_model_routing_enabled", None)
+        if not callable(model_routing_enabled) or not model_routing_enabled():
+            return None
+        normal_provider = str(normal.get("provider") or "")
+        normal_eff = normal.get("verified_effective_model")
+        if (
+            isinstance(normal_eff, str)
+            and normal_eff.strip()
+            and _valid_role_model_policy(normal.get("model_policy"), normal_provider) is not None
+        ):
+            return None  # existing NORMAL receipt already carries verified model-bound identity
+        frozen_implementer = implementation_identity(store, task_id, candidate_sha)
+        if frozen_implementer is None:
+            return None
+        scope_supervisor = getattr(self.review_pool, "supervisor", None)
+        selection_pool = (
+            getattr(self.review_pool, "pool", None)
+            if scope_supervisor is not None and hasattr(self.review_pool, "pool")
+            else self.review_pool
+        )
+        if selection_pool is None or not hasattr(selection_pool, "evaluate") or not hasattr(selection_pool, "eligible_model_adapters"):
+            return None
+        from .domain import Stage
+        from .provider_models import canonical_model_id
+        from .provider_pool import _commands, _governed_review_problem
+        from .review_identity import command_digest
+
+        produced = store.conn.execute(
+            "SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (task_id, candidate_sha)
+        ).fetchone()
+        implementer = str(produced["produced_by"]) if produced is not None else None
+        verdicts = selection_pool.evaluate(
+            store, Stage.REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha, role="REVIEW_ADVERSE",
+        )
+        normal_verdicts = selection_pool.evaluate(
+            store, Stage.REVIEW, task_id, implementer, project=project, candidate_sha=candidate_sha, role="REVIEW",
+        )
+        impl_commands = set(frozen_implementer.get("alias_digests") or ())
+        both_commands = impl_commands | set(normal.get("alias_digests") or ())
+        authority_project = project if project is not None else getattr(selection_pool, "project", None)
+
+        def _usable_variants(ad: object, role_name: str, blocked: set[str]) -> list[object]:
+            variants = selection_pool.eligible_model_adapters(store, Stage.REVIEW, ad, role=role_name)
+            if blocked:
+                variants = [
+                    var for var in variants
+                    if not any(command_digest(cmd) in blocked for cmd in _commands(var, "review"))
+                ]
+            return [
+                var for var in variants
+                if _governed_review_problem(
+                    store, task_id, var, authority_project, candidate_sha, variants=[var],
+                ) is None
+            ]
+
+        eligible_adapters = [
+            selection_pool.adapters[v.provider]
+            for v in verdicts
+            if v.eligible and v.provider in getattr(selection_pool, "adapters", {})
+        ]
+        adverse_eligible_names = {ad.name.casefold() for ad in eligible_adapters}
+        # Priority 1: if any cross-provider ADVERSE reviewer is eligible, reuse historic NORMAL and proceed to ADVERSE.
+        for ad in eligible_adapters:
+            if normal_provider and _same_provider(ad.name, normal_provider):
+                continue
+            if implementer and _same_provider(ad.name, implementer):
+                continue
+            if _usable_variants(ad, "REVIEW_ADVERSE", both_commands):
+                return None
+
+        # Priority 2: refresh NORMAL only if a provider independent of the implementer can execute both
+        # REVIEW and REVIEW_ADVERSE with proven distinct canonical models. Exclude any REVIEW variant
+        # across all REVIEW-eligible providers (including REVIEW-only providers) that would not leave
+        # a distinct REVIEW_ADVERSE model available on that same provider.
+        normal_eligible_adapters = [
+            selection_pool.adapters[v.provider]
+            for v in normal_verdicts
+            if v.eligible and v.provider in getattr(selection_pool, "adapters", {})
+        ]
+        can_refresh = False
+        excluded_for_refresh: set[str] = set()
+        for ad in normal_eligible_adapters:
+            normal_variants = _usable_variants(ad, "REVIEW", impl_commands)
+            if implementer and _same_provider(ad.name, implementer):
+                for var in normal_variants:
+                    for cmd in _commands(var, "review"):
+                        excluded_for_refresh.add(command_digest(cmd))
+                continue
+            aliases = ad.alias_map() if hasattr(ad, "alias_map") else {}
+            adverse_models = (
+                {
+                    canonical_model_id(req, aliases)
+                    for var in _usable_variants(ad, "REVIEW_ADVERSE", impl_commands)
+                    for req in (var.requested_model_for("review") if hasattr(var, "requested_model_for") else None,)
+                    if isinstance(req, str) and req.strip()
+                }
+                if ad.name.casefold() in adverse_eligible_names
+                else set()
+            )
+            for var in normal_variants:
+                req = var.requested_model_for("review") if hasattr(var, "requested_model_for") else None
+                if not isinstance(req, str) or not req.strip():
+                    for cmd in _commands(var, "review"):
+                        excluded_for_refresh.add(command_digest(cmd))
+                    continue
+                m_n = canonical_model_id(req, aliases)
+                if any(m_a != m_n for m_a in adverse_models):
+                    can_refresh = True
+                else:
+                    for cmd in _commands(var, "review"):
+                        excluded_for_refresh.add(command_digest(cmd))
+        return tuple(sorted(excluded_for_refresh)) if can_refresh else None
+
     def _review_role(
         self, store: Store, task_id: str, candidate_sha: str, project: Path, *,
         role: str | None = None, prior_roles: dict | None = None,
         preferred_providers: tuple[str, ...] = (),
+        refresh_model_identity: bool = False,
+        refresh_excluded_commands: tuple[str, ...] = (),
     ) -> EvidenceStatus:
         require_frozen_workload_selection(project, store, task_id)
         execution_id: str | None = None
@@ -940,7 +1266,9 @@ class Reviewer:
                 )
 
         from . import provider_review_operations
-        review_operation_token = provider_review_operations.enter_review(store, project, task_id, candidate_sha, role)
+        review_operation_token = provider_review_operations.enter_review(
+            store, project, task_id, candidate_sha, role, refresh_model_identity=refresh_model_identity,
+        )
         try:
             produced = store.conn.execute(
                 "SELECT produced_by FROM candidates WHERE task_id=? AND sha=?", (task_id, candidate_sha)
@@ -956,6 +1284,8 @@ class Reviewer:
                     excluded_commands = set(frozen_implementer["alias_digests"])
                     if normal:
                         excluded_commands.update(normal["alias_digests"])
+                    if refresh_excluded_commands:
+                        excluded_commands.update(refresh_excluded_commands)
                     select_review = self.review_pool.review_adapter
                     try:
                         parameters = inspect.signature(select_review).parameters.values()
@@ -977,11 +1307,29 @@ class Reviewer:
                     if selection_pool is None:
                         adapter, verdicts = None, []
                     else:
+                        prior_role_kwargs: dict[str, object] = {}
+                        try:
+                            sel_params = list(inspect.signature(selection_pool.review_adapter).parameters.values())
+                        except (AttributeError, TypeError, ValueError):
+                            sel_params = []
+                        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sel_params)
+                        param_names = {p.name for p in sel_params}
+                        if normal and isinstance(normal.get("provider"), str) and normal["provider"]:
+                            if has_varkw or "prior_role_providers" in param_names:
+                                prior_role_kwargs["prior_role_providers"] = (str(normal["provider"]),)
+                            if has_varkw or "prior_role_identities" in param_names:
+                                prior_role_kwargs["prior_role_identities"] = (normal,)
+                        if has_varkw or "review_role" in param_names:
+                            if role == ROLE_ADVERSE:
+                                prior_role_kwargs["review_role"] = "REVIEW_ADVERSE"
+                            elif role == ROLE_NORMAL and refresh_model_identity:
+                                prior_role_kwargs["review_role"] = "REVIEW"
                         adapter, verdicts = selection_pool.review_adapter(
                             store, task_id, candidate_sha, implementer,
                             **_pool_project_context(selection_pool, project),
                             excluded_command_digests=tuple(excluded_commands),
                             preferred_providers=preferred_providers,
+                            **prior_role_kwargs,
                         )
                         if selection_pool is not self.review_pool and adapter is not None:
                             from .autonomy.review_adapter import ScopedReviewAdapter
@@ -1022,6 +1370,9 @@ class Reviewer:
                 review_payload["local_single_review"] = True
             role_findings: list[dict[str, str]] = []
             final_identity: dict | None = None
+            provider_aliases: dict[str, str] = {}
+            authorized_models: tuple[str, ...] = ()
+            model_routing_active = False
             reviewer_candidates = _reviewer_candidates(adapter, considered, reviewer_provider)
             approval = check_accountable_approval(
                 store, project, task_id, BOUNDARY_REVIEW, candidate_sha=candidate_sha, reviewers=reviewer_candidates
@@ -1281,8 +1632,40 @@ class Reviewer:
                         review_payload["review_attempts"] = attempt + 1
                         if not valid_command_snapshot(final_identity) or not _same_provider(str(final_identity.get("provider", "")), str(final_provider)):
                             final_identity = None
-                        independent = _independent_commands(implementer, final_provider, frozen_implementer, final_identity)
+                        model_routing_active = bool(
+                            self.review_pool is not None
+                            and getattr(self.review_pool, "_model_routing_enabled", None)
+                            and self.review_pool._model_routing_enabled()
+                        )
+                        provider_aliases: dict[str, str] = {}
+                        authorized_models: tuple[str, ...] = ()
+                        if self.review_pool is not None and final_provider in self.review_pool.adapters:
+                            pool_adapter = self.review_pool.adapters[final_provider]
+                            if hasattr(pool_adapter, "alias_map"):
+                                provider_aliases = pool_adapter.alias_map()
+                            models_list: list[str] = list(getattr(pool_adapter, "models", ()))
+                            for _, role_entries in getattr(pool_adapter, "role_models", ()):
+                                models_list.extend(role_entries)
+                            authorized_models = tuple(dict.fromkeys(models_list))
+                        require_verified_model = bool(same_provider and model_routing_active)
+                        independent = _independent_commands(
+                            implementer,
+                            final_provider,
+                            frozen_implementer,
+                            final_identity,
+                            require_verified_model_for_same_provider=require_verified_model,
+                            aliases=provider_aliases,
+                            authorized_models=authorized_models,
+                        )
                         review_payload["independent_reviewer"] = independent
+                        if independent:
+                            review_payload["independence_basis"] = (
+                                "same_provider_distinct_verified_model"
+                                if (same_provider and require_verified_model)
+                                else "same_provider_distinct_command"
+                                if same_provider
+                                else "independent_provider"
+                            )
                         verdict = classify_review_response(response)
                         if verdict.kind in {VERDICT_PASS, VERDICT_FAIL_WITH_FINDINGS} and browser_requirement is not None:
                             receipt = browser_review_receipt(response, browser_requirement)
@@ -1318,10 +1701,24 @@ class Reviewer:
                             break  # a provider outage was already walked through every eligible reviewer
                     review_payload["review_verdict"] = verdict.kind
                     if frozen_implementer is not None and final_identity is not None:
-                        review_payload["implementation_command_identity"] = {
-                            key: frozen_implementer[key] for key in ("provider", "command_digest", "alias_digests")
+                        impl_id_payload = {
+                            key: frozen_implementer[key]
+                            for key in (
+                                "provider",
+                                "command_digest",
+                                "alias_digests",
+                                "requested_model",
+                                "verified_effective_model",
+                                "model_policy",
+                            )
+                            if key in frozen_implementer
                         }
+                        review_payload["implementation_command_identity"] = impl_id_payload
                         review_payload["review_command_identity"] = final_identity
+                        if isinstance(frozen_implementer.get("verified_effective_model"), str):
+                            review_payload["implementer_effective_model"] = frozen_implementer["verified_effective_model"]
+                        if isinstance(final_identity.get("verified_effective_model"), str):
+                            review_payload["review_effective_model"] = final_identity["verified_effective_model"]
                     role_findings = [dict(item) for item in verdict.findings]
                     if self.require_independent and not independent:
                         # The answering provider is (or fell back to) the implementer: its verdict, PASS or FAIL, is void.
@@ -1378,9 +1775,26 @@ class Reviewer:
                 review_payload["implementer_execution_id"] = frozen_implementer["execution_ids"][0] if frozen_implementer else None
                 review_payload["implementer_origin_candidate"] = frozen_implementer["origins"][0]["candidate_sha"] if frozen_implementer else None
                 digest = final_identity.get("command_digest", "") if final_identity else ""
+                role_model_policy = (
+                    {
+                        "allow_same_provider_model_independence": True,
+                        "provider": str(reviewer_provider),
+                        "authorized_models": list(authorized_models),
+                        "model_aliases": dict(provider_aliases),
+                    }
+                    if (
+                        authorized_models
+                        and self.review_pool is not None
+                        and getattr(self.review_pool, "allow_same_provider_model_independence", False)
+                    )
+                    else None
+                )
                 review_payload["review_roles"] = {**(prior_roles or {}), role: {
                     "role": role, "provider": reviewer_provider, "command": "sha256:" + digest,
                     "command_digest": digest, "alias_digests": final_identity.get("alias_digests", []) if final_identity else [],
+                    **({"requested_model": final_identity["requested_model"]} if final_identity and final_identity.get("requested_model") else {}),
+                    **({"verified_effective_model": final_identity["verified_effective_model"]} if final_identity and final_identity.get("verified_effective_model") else {}),
+                    **({"model_policy": role_model_policy} if role_model_policy is not None else {}),
                     "candidate_sha": candidate_sha, "contract_hash": review_payload.get("contract_hash"),
                     "policy_digest": self.adverse_policy.digest(),
                     "verdict": review_payload.get("review_verdict", VERDICT_REVIEW_INCOMPLETE), "findings": role_findings,
@@ -1391,6 +1805,42 @@ class Reviewer:
                         review_payload["review_roles"], candidate_sha=candidate_sha, policy=self.adverse_policy,
                         implementer={**(frozen_implementer or {}), "command": review_payload["implementer_command"]},
                     )
+                    normal_role = review_payload["review_roles"].get(ROLE_NORMAL)
+                    adverse_role = review_payload["review_roles"].get(ROLE_ADVERSE)
+                    if (
+                        isinstance(normal_role, dict) and isinstance(adverse_role, dict)
+                        and _same_provider(str(normal_role.get("provider", "")), str(adverse_role.get("provider", "")))
+                        and model_routing_active
+                    ):
+                        from .provider_models import models_are_distinct
+
+                        distinct_roles, role_reason = models_are_distinct(
+                            normal_role.get("requested_model"),
+                            normal_role.get("verified_effective_model"),
+                            adverse_role.get("requested_model"),
+                            adverse_role.get("verified_effective_model"),
+                            aliases=provider_aliases,
+                            require_verified_effective=True,
+                            authorized_models=authorized_models,
+                        )
+                        if not distinct_roles:
+                            errors = [*errors, f"adverse_role_not_independent:{role_reason}"]
+                        elif authorized_models and getattr(self.review_pool, "allow_same_provider_model_independence", False):
+                            review_payload["adverse_role_independence_basis"] = "same_provider_distinct_verified_model"
+                            review_payload["adverse_role_model_policy"] = {
+                                "allow_same_provider_model_independence": True,
+                                "provider": str(adverse_role.get("provider", "")),
+                                "authorized_models": list(authorized_models),
+                                "model_aliases": dict(provider_aliases),
+                            }
+                            if not same_provider_role_pair_verified(normal_role, adverse_role, review_payload):
+                                review_payload.pop("adverse_role_independence_basis", None)
+                                review_payload.pop("adverse_role_model_policy", None)
+                                errors = [*errors, "adverse_role_not_independent:frozen_role_policy_mismatch"]
+                        else:
+                            errors = [*errors, "adverse_role_not_independent:same_provider_policy_disabled"]
+                    elif isinstance(normal_role, dict) and isinstance(adverse_role, dict):
+                        review_payload["adverse_role_independence_basis"] = "independent_provider"
                     if errors:
                         review_payload["role_evidence_errors"] = errors
                         infrastructure_failure = "review_role_identity_unavailable"

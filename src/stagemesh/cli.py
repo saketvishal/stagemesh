@@ -1299,6 +1299,7 @@ def _build_coordinator(
             require_live_acceptance=live_acceptance is not None,
             live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
             block_unproven=live_acceptance == LIVE_ACCEPTANCE_REQUIRED,
+            allow_same_provider_model_independence=config.allow_same_provider_model_independence,
         )
         staged = config.routing_mode == RoutingMode.STAGED
         task_stage = None
@@ -4955,6 +4956,7 @@ def command_capacity(args: argparse.Namespace) -> int:
         require_live_acceptance=True,
         block_unproven=bool(getattr(args, "require_live_acceptance", False)),
         live_acceptance_ttl_seconds=config.live_acceptance_ttl_seconds,
+        allow_same_provider_model_independence=config.allow_same_provider_model_independence,
     )
     impl = pool.evaluate(store, IMPLEMENT, args.task)
     review = pool.evaluate(store, REVIEW, args.task, implementer=implementer)

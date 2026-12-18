@@ -66,6 +66,7 @@ class ExecutionResult:
 
 _QUOTA = re.compile(
     r"weekly limit|usage limit|usage cap|plan limit|capacity exhausted|"
+    r"hit your [^\n]{0,30}limit|\b\d+-hour limit|hourly limit|session limit|"
     r"rate[_ ]limit|quota exceeded|exceeded your current quota|too many requests|"
     r"\b429\b|insufficient_quota|overloaded_error|rate_limit_error|"
     r"credit balance|out of credits|insufficient credits|resource_exhausted|quota exhausted|usage limit reached|"
@@ -80,6 +81,15 @@ _PAYMENT_EXHAUSTED = re.compile(
 )
 _RETRY = re.compile(r"(?i)(?:resets\s+[^\n]{1,80}|retry[- ]after[:\s]+[^\n]{1,40})")
 TOOL_EXECUTION_FAILURE = "tool_execution_failure"
+MODEL_UNAVAILABLE = "model_unavailable"
+_MODEL_UNAVAILABLE = re.compile(
+    r"model_not_found|model_unavailable|model\s+not\s+found|unknown\s+model|"
+    r"invalid\s+model|unsupported\s+model|model\s+is\s+not\s+supported|"
+    r"model\s+is\s+unavailable|model\s+is\s+deprecated|"
+    r"do\s+not\s+have\s+access\s+to\s+(?:the\s+)?model|"
+    r"model[^\n]{0,60}(?:does\s+not\s+exist|not\s+available|not\s+enabled|not\s+supported|unavailable)",
+    re.IGNORECASE,
+)
 _TOOL_FAILURE = re.compile(
     r"npm ERR!\s+Missing script|"
     r"browser executable doesn't exist|"
@@ -140,7 +150,7 @@ def classify_failure(
     if any(m in combined for m in [
         "unauthorized", "authentication", "not logged in", "login required",
         "invalid api key", "auth failure", "missing credentials", "authenticate",
-        "invalid_api_key", "authentication_error", "forbidden", "401", "403",
+        "invalid_api_key", "authentication_error", "401",
         "please log in", "please login", "please sign in", "log in again", "session has expired", "session expired",
         "not authenticated", "please run /login",
     ]):
@@ -154,6 +164,12 @@ def classify_failure(
         "connection reset", "overloaded", "server_error", "timed out", "timeout"
     ]):
         return True, "transient_provider_failure"
+
+    if any(m in combined for m in ["forbidden", "403"]):
+        return True, "authentication_failure"
+
+    if _MODEL_UNAVAILABLE.search(combined):
+        return True, MODEL_UNAVAILABLE
 
     return False, "implementation_failure"
 

@@ -1241,6 +1241,10 @@ def test_inherited_implementer_lineage_survives_candidate_derivation(lifecycle) 
         "candidate.implementation_identity_derived",
         {"task_id": lifecycle.task_id, "kind": "rebase", "candidate_sha": DERIVED, "from_candidate": CANDIDATE},
     )
+    lifecycle.store.add_audit_event(
+        "integration.rebased",
+        {"task_id": lifecycle.task_id, "candidate_sha": DERIVED, "from_candidate": CANDIDATE, "onto": BASELINE},
+    )
     for boundary in (BOUNDARY_REVIEW, BOUNDARY_INTEGRATION, BOUNDARY_PROMOTION):
         decision = lifecycle.check(boundary, candidate_sha=DERIVED)
         _blocked(decision, APPROVAL_ROLE_CONFLICT)
