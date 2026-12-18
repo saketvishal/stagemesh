@@ -25,6 +25,7 @@ from stagemesh.process_identity import process_identity
 from stagemesh.provider_acceptance import (
     DEFAULT_LIVE_ACCEPTANCE_TTL_SECONDS,
     LiveProviderSmokeResult,
+    _smoke_command_fingerprints,
     live_provider_readiness,
     provider_command_fingerprint,
     record_live_provider_acceptance,
@@ -1329,6 +1330,7 @@ def test_quota_refresh_waits_for_a_callable_authorized_unpaused_cli(tmp_path, mo
         return LiveProviderSmokeResult(
             "PASS", adapter.name, ExecutionStatus.SUCCEEDED, None,
             True, True, False, True, True, True, None,
+            command_fingerprints=_smoke_command_fingerprints(adapter),
         )
 
     monkeypatch.setattr("stagemesh.provider_acceptance.run_live_provider_smoke", smoke)
