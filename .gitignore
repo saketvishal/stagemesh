@@ -5,6 +5,7 @@ __pycache__/
 .mypy_cache/
 .tmp-install/
 .stagemesh/*
+!.stagemesh/accepted-capabilities.json
 !.stagemesh/quality-policy.json
 !.stagemesh/agent-policy.json
 dist/

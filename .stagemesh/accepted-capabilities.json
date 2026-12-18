@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "registry_id": "stagemesh-accepted-capabilities/1",
+  "capabilities": [
+    {
+      "id": "CAP-CI-001",
+      "area": "ci",
+      "introduced_by": "83a1afc / 3e5dd25 / 7dd2e32 (audited CI validation plans and post-merge dedup)",
+      "observable_behavior": "Hosted CI computes exact-diff validation plans, keeps required job names and mandatory quality/invariant steps unconditional, and avoids duplicate post-merge full runs.",
+      "positive_targets": [
+        "tests/test_ci_workflow_policy.py::test_protected_jobs_compute_and_publish_exact_diff_plan_without_renaming",
+        "tests/test_ci_workflow_policy.py::test_pr_merge_group_schedule_and_manual_runs_avoid_post_merge_duplicate"
+      ],
+      "negative_targets": [
+        "tests/test_ci_workflow_policy.py::test_mandatory_steps_never_depend_on_focused_mode"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-CI-002",
+      "area": "ci",
+      "introduced_by": "3e4ec44 / da3db22 (bounded Windows platform regression and complete Linux coverage)",
+      "observable_behavior": "Full mode executes one authoritative regression per OS with complete test taxonomy accounting and fails closed on unknown or duplicate test classifications.",
+      "positive_targets": [
+        "tests/test_ci_workflow_policy.py::test_full_mode_has_one_authoritative_regression_and_published_evidence"
+      ],
+      "negative_targets": [
+        "tests/test_regression_architecture_acceptance.py::test_unknown_tier_classification_fails_closed",
+        "tests/test_regression_architecture_acceptance.py::test_duplicate_classification_fails_closed"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-PROV-001",
+      "area": "provider",
+      "introduced_by": "provider_catalog.py / provider_pool.py (provider-neutral adapter registry and failover)",
+      "observable_behavior": "Provider quota exhaustion falls through to the next eligible provider without hardcoding provider names, while ordinary implementation defects do not silently skip providers.",
+      "positive_targets": [
+        "tests/test_provider_pool.py::test_weekly_limit_falls_through_to_the_next_provider_without_naming_it"
+      ],
+      "negative_targets": [
+        "tests/test_provider_pool.py::test_ordinary_implementation_error_does_not_skip_to_the_next_provider"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-PLAN-001",
+      "area": "planning",
+      "introduced_by": "spec_planning.py (governed planning spec, challenge, and accountable approval)",
+      "observable_behavior": "Version-2 accountable planning approvals validate strictly against frozen spec/challenge/contract/baseline bindings and reject malformed or incomplete artifacts.",
+      "positive_targets": [
+        "tests/test_accountable_planning_approval.py::test_version_two_artifact_validates_with_and_without_challenge"
+      ],
+      "negative_targets": [
+        "tests/test_accountable_planning_approval.py::test_artifact_rejects_malformed_fields",
+        "tests/test_accountable_planning_approval.py::test_artifact_rejects_missing_key_and_non_object_and_challenge_shape"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-VAL-001",
+      "area": "validation",
+      "introduced_by": "contracts.py / validation.py (scoped validation and executable contract invariants)",
+      "observable_behavior": "Deterministic validation executes real required tests and command invariants while failing closed on failing or ambiguous executable invariants.",
+      "positive_targets": [
+        "tests/test_invariant_semantics.py::test_validator_executes_real_gates_not_prose"
+      ],
+      "negative_targets": [
+        "tests/test_invariant_semantics.py::test_executable_invariant_failure_is_not_silently_dropped",
+        "tests/test_invariant_semantics.py::test_ambiguous_legacy_invariant_fails_closed"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REV-001",
+      "area": "review",
+      "introduced_by": "review.py / review_identity.py (independent review roles and bound identities)",
+      "observable_behavior": "Independent review requires distinct normal and adverse role executions bound to the candidate, refusing a single execution as a complete pair.",
+      "positive_targets": [
+        "tests/test_distinct_review_roles.py::test_two_distinct_role_invocations_earn_bound_pair"
+      ],
+      "negative_targets": [
+        "tests/test_distinct_review_roles.py::test_one_executed_adverse_review_is_not_a_distinct_normal_adverse_pair"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-REC-001",
+      "area": "recovery",
+      "introduced_by": "69798a5 / provider_operations.py (acceptance durability and resumable operation ledger)",
+      "observable_behavior": "Task recovery preserves durable operation state across restarts, blocks unknown intents after reopen, and refuses input mutation from minting new operations.",
+      "positive_targets": [
+        "tests/test_provider_operations.py::test_prior_candidate_allows_review_retry_but_new_candidate_prevents_it"
+      ],
+      "negative_targets": [
+        "tests/test_provider_operations.py::test_unknown_intent_blocks_after_reopen_and_provider_change",
+        "tests/test_provider_operations.py::test_input_mutation_does_not_mint_an_operation"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    },
+    {
+      "id": "CAP-DEL-001",
+      "area": "delivery",
+      "introduced_by": "ca9a3ee / exact_delivery.py (governed exact delivery and policy freeze)",
+      "observable_behavior": "Governed delivery freezes policy idempotently across reopen, refuses host/repository mismatches, and refuses reusing frozen policy after authority drift.",
+      "positive_targets": [
+        "tests/test_exact_delivery.py::test_policy_freeze_is_idempotent_and_survives_reopen"
+      ],
+      "negative_targets": [
+        "tests/test_exact_delivery.py::test_governed_merge_refuses_host_mismatch",
+        "tests/test_exact_delivery.py::test_current_authority_drift_cannot_reuse_frozen_policy"
+      ],
+      "platforms": ["linux", "windows"],
+      "status": "active"
+    }
+  ]
+}
