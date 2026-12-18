@@ -20,6 +20,7 @@ import stagemesh.cli as cli_module
 from stagemesh.capacity import CapacityKind
 from stagemesh.domain import ExecutionStatus
 from stagemesh.git import GitError
+from stagemesh.git_identity import GitIdentityError
 from stagemesh.persistence import Store
 from stagemesh.process_identity import process_identity
 from stagemesh.provider_acceptance import (
@@ -1948,3 +1949,30 @@ def test_linux_direct_script_readiness_binds_interpreter_symlink_target(tmp_path
         interpreter.symlink_to("/bin/sh")
         with pytest.raises(OperationRefusal, match="provider_qualification_command_changed"):
             acceptance.require_dispatch_readiness(store, adapter.name, "review", adapter=adapter)
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (GitError("Permission denied"), "provider_smoke_git_permission_denied"),
+        (GitError("init failed"), "provider_smoke_git_error"),
+        (GitIdentityError("private identity"), "provider_smoke_git_identity_invalid"),
+    ],
+)
+def test_fixture_setup_failure_is_reported_before_dispatch(monkeypatch, error, reason) -> None:
+    def fail_setup(project: Path) -> None:
+        raise error
+
+    monkeypatch.setattr("stagemesh.provider_acceptance._prepare_smoke_project", fail_setup)
+    adapter = SimpleNamespace(
+        name="fixture", capabilities={"code", "review"},
+        check_capacity=lambda: CapacityKind.AVAILABLE,
+    )
+    result = run_live_provider_smoke(adapter, timeout_seconds=12)
+    assert result.status == "FAIL"
+    assert result.failure_reason == reason
+    assert result.execution_status == ExecutionStatus.FAILED
+    assert not result.implementation_checked and not result.review_checked
+    assert not result.implementation_ready and not result.review_ready
+    assert result.candidate_sha is None
+    assert result.timeout_seconds == 12
